@@ -5,6 +5,25 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 本项目遵循语义化版本（SemVer）规范，记录各正式版本的新增功能、架构变更、安全加固与缺陷修复。
 
+## [1.1.1] - 2026-12-02
+
+### English Summary
+
+#### Fixed
+- **Zero-Rate-Limit GitHub Release Fallback (`src/server/updater/updater.ts`, `scripts/update-plugin.mjs`)**:
+  - When unauthenticated `api.github.com` requests hit HTTP `403` / `429` rate limits (common on shared proxy/VPN egress IPs), both the Sidecar updater and standalone CLI now automatically fall back to `https://github.com/<repo>/releases/latest` (302 tag resolution) + direct `SHA256SUMS.txt` manifest fetch, preserving full SHA-256 fail-closed verification and HTTPS GitHub allowlist invariants.
+  - Added optional `AGY_COLAB_GITHUB_TOKEN` / `GITHUB_TOKEN` / `GH_TOKEN` bearer auth strictly scoped to `https://api.github.com`.
+- **Clean Windows `ProxyAgent` Shutdown (`scripts/update-plugin.mjs`)**:
+  - Always cancels unread error response bodies and exits via `process.exitCode` instead of hard `process.exit(1)`, eliminating Node 22 / libuv `UV_HANDLE_CLOSING` assertion noise on Windows when a proxied request fails.
+
+### 中文更新摘要
+
+#### 问题修复
+- **插件更新器支持 GitHub API `403 / 429` 自动降级（`src/server/updater/updater.ts`、`scripts/update-plugin.mjs`）**：
+  - 共享代理 / VPN 出口访问未鉴权 `api.github.com` 遇到 `HTTP 403 / 429` 限流时，Sidecar 面板与独立 CLI 更新器现自动降级通过无 API 限流的 `github.com/<repo>/releases/latest` 302 跳转 + `SHA256SUMS.txt` 直连清单解析最新版本，同时完整保留 SHA-256 强制校验与 HTTPS 白名单防线；亦支持通过 `AGY_COLAB_GITHUB_TOKEN` / `GITHUB_TOKEN` / `GH_TOKEN` 提升 API 额度。
+- **修复 Windows 下 CLI 更新器代理报错退出时的 libuv 句柄断言（`scripts/update-plugin.mjs`）**：
+  - 出错路径统一释放响应体并改用 `process.exitCode = 1` 优雅退出，避免 Node 22 + `undici` `ProxyAgent` 触发 `UV_HANDLE_CLOSING` 断言。
+
 ## [1.1.0] - 2026-12-02
 
 ### English Summary
