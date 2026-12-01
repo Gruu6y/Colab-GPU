@@ -1,0 +1,294 @@
+import React, { useEffect, useState } from 'react';
+import type { PoolTask, RuntimeView, TaskStatus, TaskStepStatus } from '../types';
+
+interface TaskPipelineProps {
+  tasks: PoolTask[];
+  runtimes: RuntimeView[];
+}
+
+function statusMeta(status: TaskStatus): { label: string; badgeCls: string; defaultText: string } {
+  switch (status) {
+    case 'running':
+      return { label: '进行中', badgeCls: 'race', defaultText: '任务执行中' };
+    case 'done':
+      return { label: '已完成', badgeCls: 'ok', defaultText: '任务已完成' };
+    case 'failed':
+      return { label: '执行异常', badgeCls: 'crit', defaultText: '执行出现异常' };
+    case 'queued':
+    default:
+      return { label: '排队中', badgeCls: 'muted', defaultText: '等待执行' };
+  }
+}
+
+function stepGlyph(status: TaskStepStatus): string {
+  switch (status) {
+    case 'done':
+      return '✓';
+    case 'running':
+      return '●';
+    case 'failed':
+      return '✕';
+    case 'pending':
+    default:
+      return '○';
+  }
+}
+
+function formatClockHm(iso?: string): string {
+  if (!iso) return '--:--';
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return '--:--';
+  const d = new Date(ts);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+function formatDurationShort(totalMinutes: number): string {
+  const rounded = Math.max(1, Math.round(totalMinutes));
+  if (rounded < 60) return `${rounded}m`;
+  const h = Math.floor(rounded / 60);
+  const m = rounded % 60;
+  return m > 0 ? `${h}h ${m}m` : `${h}h`;
+}
+
+function formatDurationMinutes(startIso?: string, endIso?: string, nowMs = Date.now()): string | null {
+  if (!startIso) return null;
+  const startMs = Date.parse(startIso);
+  if (!Number.isFinite(startMs)) return null;
+  const endMs = endIso ? Date.parse(endIso) : nowMs;
+  if (!Number.isFinite(endMs) || endMs < startMs) return null;
+  const totalMin = Math.floor((endMs - startMs) / 60_000);
+  if (totalMin < 1) return '<1 分钟';
+  if (totalMin < 60) return `${totalMin} 分钟`;
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  return m > 0 ? `${h}h ${m}m` : `${h}h`;
+}
+
+function formatEtaBadge(
+  task: PoolTask,
+  nowMs: number
+): { label: string; tone: 'normal' | 'overdue' | 'missing' } | null {
+  const estMin =
+    typeof task.estimatedMinutes === 'number' && Number.isFinite(task.estimatedMinutes) && task.estimatedMinutes > 0
+      ? task.estimatedMinutes
+      : undefined;
+
+  if (task.status === 'running') {
+    if (task.estimatedFinishAt) {
+      const targetMs = Date.parse(task.estimatedFinishAt);
+      if (Number.isFinite(targetMs)) {
+        const diffMin = Math.round((targetMs - nowMs) / 60_000);
+        const hm = formatClockHm(task.estimatedFinishAt);
+        if (diffMin > 0) {
+          return { label: `预计 ${hm} 完成（剩 ${formatDurationShort(diffMin)}）`, tone: 'normal' };
+        }
+        if (diffMin === 0) {
+          return { label: `预计 ${hm} 完成（即将完成）`, tone: 'normal' };
+        }
+        return {
+          label: `已超预估 ${formatDurationShort(Math.abs(diffMin))}（原预计 ${hm}）`,
+          tone: 'overdue',
+        };
+      }
+    }
+    if (estMin !== undefined) {
+      return { label: `预计耗时 ${formatDurationShort(estMin)}`, tone: 'normal' };
+    }
+    return { label: '待 Agent 补报 ETA', tone: 'missing' };
+  }
+
+  if (task.status === 'queued') {
+    if (task.estimatedFinishAt) {
+      const targetMs = Date.parse(task.estimatedFinishAt);
+      if (Number.isFinite(targetMs)) {
+        const hm = formatClockHm(task.estimatedFinishAt);
+        const dur = estMin !== undefined ? ` · 约 ${formatDurationShort(estMin)}` : '';
+        return { label: `预计 ${hm} 完成${dur}`, tone: 'normal' };
+      }
+    }
+    if (estMin !== undefined) {
+      return { label: `预计耗时 ${formatDurationShort(estMin)}`, tone: 'normal' };
+    }
+    return { label: '待 Agent 补报 ETA', tone: 'missing' };
+  }
+
+  if (estMin !== undefined) {
+    return { label: `原预估 ${formatDurationShort(estMin)}`, tone: 'normal' };
+  }
+  return null;
+}
+
+export const TaskPipeline: React.FC<TaskPipelineProps> = ({ tasks, runtimes }) => {
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const hasActiveTasks = tasks.some((t) => t.status === 'running' || t.status === 'queued');
+
+  useEffect(() => {
+    if (!hasActiveTasks) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, [hasActiveTasks]);
+
+  const runtimesLoaded = Array.isArray(runtimes);
+  const runtimeByEndpoint = new Map((runtimesLoaded ? runtimes : []).map((rt) => [rt.endpoint, rt]));
+
+  const runningCount = tasks.filter((t) => t.status === 'running').length;
+  const queuedCount = tasks.filter((t) => t.status === 'queued').length;
+  const failedCount = tasks.filter((t) => t.status === 'failed').length;
+  const doneCount = tasks.filter((t) => t.status === 'done').length;
+
+  return (
+    <section className="task-board" aria-label="任务池进展列表">
+      <div className="task-board-head">
+        <div className="panel-title">
+          <span>📋 任务池</span>
+          {tasks.length === 0 ? (
+            <span className="badge muted tabular">0 条</span>
+          ) : (
+            <>
+              {runningCount > 0 && <span className="badge race tabular">进行中 {runningCount}</span>}
+              {queuedCount > 0 && <span className="badge tabular">排队 {queuedCount}</span>}
+              {failedCount > 0 && <span className="badge crit tabular">异常 {failedCount}</span>}
+              {doneCount > 0 && <span className="badge ok tabular">已完成 {doneCount}</span>}
+            </>
+          )}
+        </div>
+        <span className="task-board-hint">只读进展视图</span>
+      </div>
+
+      {tasks.length === 0 ? (
+        <div className="empty-state">
+          <div style={{ fontWeight: 600, fontSize: 13.5, marginBottom: 4 }}>暂无任务</div>
+          <div style={{ fontSize: 12, color: 'var(--text-3)' }}>
+            在对话中与 Agent 协商好任务后，进展会自动展示在这里
+          </div>
+        </div>
+      ) : (
+        <div className="task-list">
+          {tasks.map((task) => {
+            const meta = statusMeta(task.status);
+            const pct = Math.max(0, Math.min(100, Math.round(task.progress)));
+            const liveRt = task.assignedEndpoint ? runtimeByEndpoint.get(task.assignedEndpoint) : undefined;
+            const gpuOffline =
+              runtimesLoaded &&
+              task.status === 'running' &&
+              Boolean(task.assignedEndpoint) &&
+              !liveRt;
+            const gpuLabel = task.assignedGpu || liveRt?.accelerator;
+            const acctLabel = task.accountLabel || liveRt?.accountLabel;
+            const liveUtil =
+              liveRt?.resources?.gpuUtilPct !== null && liveRt?.resources?.gpuUtilPct !== undefined
+                ? `GPU ${Math.round(liveRt.resources.gpuUtilPct)}%`
+                : null;
+            const gpuParts = [gpuLabel, acctLabel, liveUtil].filter((x): x is string => Boolean(x));
+
+            const runStartIso = task.startedAt || task.createdAt;
+            const elapsed =
+              task.status === 'running'
+                ? formatDurationMinutes(runStartIso, undefined, nowMs)
+                : task.status === 'done'
+                  ? formatDurationMinutes(runStartIso, task.finishedAt || task.updatedAt, nowMs)
+                  : null;
+            const clockHm = formatClockHm(task.updatedAt);
+            const timeText = elapsed
+              ? `${task.status === 'done' ? '耗时' : '已跑'} ${elapsed} · ${clockHm}`
+              : `更新 ${clockHm}`;
+            const etaBadge = formatEtaBadge(task, nowMs);
+            const progressMsg = task.statusText || meta.defaultText;
+
+            const doneSteps = task.steps.filter((s) => s.status === 'done').length;
+
+            return (
+              <article key={task.id} className={`task-card ${task.status}`}>
+                <div className="task-card-head">
+                  <div className="task-card-head-left">
+                    <span className={`badge ${meta.badgeCls}`}>{meta.label}</span>
+                    <h3 className="task-card-title" title={task.title}>
+                      {task.title}
+                    </h3>
+                    {task.sourceAgent && <span className="badge muted">{task.sourceAgent}</span>}
+                  </div>
+                  <div className="task-card-head-right">
+                    {gpuOffline && (
+                      <span
+                        className="badge crit"
+                        title={`未在当前活跃卡池中检测到关联端点 ${task.assignedEndpoint}`}
+                      >
+                        ⚠️ 关联 GPU 已离线
+                      </span>
+                    )}
+                    {gpuParts.length > 0 && (
+                      <span className="task-gpu-pill tabular" title={task.assignedEndpoint || gpuParts.join(' · ')}>
+                        {gpuParts.join(' · ')}
+                      </span>
+                    )}
+                    {etaBadge && (
+                      <span
+                        className={`task-eta-pill tabular${etaBadge.tone === 'overdue' ? ' overdue' : etaBadge.tone === 'missing' ? ' missing' : ''}`}
+                      >
+                        {etaBadge.label}
+                      </span>
+                    )}
+                    <span className="task-time tabular">{timeText}</span>
+                  </div>
+                </div>
+
+                {task.summary && <div className="task-card-summary">{task.summary}</div>}
+
+                <div className="task-progress-block">
+                  <div className="task-progress-track" aria-hidden="true">
+                    <div className={`task-progress-fill ${task.status}`} style={{ width: `${pct}%` }} />
+                  </div>
+                  <div className="task-progress-meta">
+                    <span className="task-progress-msg" title={progressMsg}>
+                      {progressMsg}
+                    </span>
+                    <span className="task-progress-pct tabular">
+                      {task.steps.length > 0 ? `${doneSteps}/${task.steps.length} 步 · ` : ''}
+                      {pct}%
+                    </span>
+                  </div>
+                </div>
+
+                {task.steps.length > 0 && (
+                  <div className="task-step-list">
+                    {task.steps.map((step) => {
+                      const tag =
+                        step.assignedGpu ||
+                        (typeof step.minVramGb === 'number' && step.minVramGb > 0
+                          ? `≥${step.minVramGb}G`
+                          : null);
+                      return (
+                        <div key={step.id} className={`task-step-row ${step.status}`}>
+                          <span className="task-step-glyph" aria-hidden="true">
+                            {stepGlyph(step.status)}
+                          </span>
+                          <span className="task-step-name" title={step.name}>
+                            {step.name}
+                          </span>
+                          <span className="task-step-meta tabular">
+                            {tag && <span className="task-step-tag">{tag}</span>}
+                            {typeof step.estMinutes === 'number' && step.estMinutes > 0 && (
+                              <span className="task-step-est">~{formatDurationShort(step.estMinutes)}</span>
+                            )}
+                            {step.note && (
+                              <span className="task-step-note" title={step.note}>
+                                {step.note}
+                              </span>
+                            )}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </article>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+};

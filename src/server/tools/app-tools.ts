@@ -1,0 +1,658 @@
+import { registerAppTool } from '@modelcontextprotocol/ext-apps/server';
+import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { z } from 'zod';
+import type { ColabApiClient, ListedAssignment } from '../colab/api.js';
+import type { AuthManager } from '../colab/auth.js';
+import type { RaceManager } from '../colab/racer.js';
+import { testProxyConnectivity } from '../net/http.js';
+import {
+  globalProxyPool,
+  LEGACY_DEFAULT_NODE_ID,
+  normalizeProxyPoolNodes,
+  validateProxyUrl,
+  type ProxyNodeConfig,
+} from '../net/proxy-pool.js';
+import type { DashboardCache } from '../state/dashboard-cache.js';
+import {
+  importLegacyAccount,
+  removeLegacySessionByEndpoint,
+  scanLegacyAccounts,
+} from '../state/legacy-sync.js';
+import type { PluginStore } from '../state/store.js';
+import { buildLiveDashboard } from './dashboard.js';
+
+const proxyNodeInputSchema = z.object({
+  id: z.string().optional(),
+  name: z.string().optional(),
+  url: z.string(),
+  enabled: z.boolean().optional(),
+});
+
+const proxyPoolStrategySchema = z.enum(['per_account', 'fastest', 'round_robin']);
+
+function proxyPoolsMatch(
+  incoming: Array<{ id?: string; name?: string; url: string; enabled?: boolean }>,
+  saved: ProxyNodeConfig[]
+): boolean {
+  if (incoming.length !== saved.length) return false;
+  for (let i = 0; i < incoming.length; i += 1) {
+    const raw = incoming[i];
+    const s = saved[i];
+    const check = validateProxyUrl(raw.url);
+    if (!check.ok || check.normalized !== s.url) return false;
+    const enabled = typeof raw.enabled === 'boolean' ? raw.enabled : true;
+    if (enabled !== s.enabled) return false;
+    if (raw.id && raw.id.trim() && raw.id.trim() !== s.id) return false;
+  }
+  return true;
+}
+
+export function registerAppOnlyTools(
+  server: McpServer,
+  appUri: string,
+  store: PluginStore,
+  auth: AuthManager,
+  api: ColabApiClient,
+  cache?: DashboardCache,
+  racer?: RaceManager,
+  serverBuildId?: string
+): void {
+  const appMeta = {
+    ui: {
+      resourceUri: appUri,
+      visibility: ['app'] as ('app' | 'model')[],
+    },
+  };
+
+  registerAppTool(
+    server,
+    'app_get_dashboard',
+    {
+      title: 'Get Colab Dashboard State',
+      description: 'Aggregated dashboard state for the Colab GPU UI.',
+      inputSchema: {},
+      _meta: appMeta,
+    },
+    async () => {
+      const data = await buildLiveDashboard(store, auth, api, cache, racer, { serverBuildId });
+      return {
+        content: [{ type: 'text', text: `Live dashboard: ${data.accounts.length} accounts, ${data.runtimes.length} runtimes` }],
+        structuredContent: {
+          ...data,
+          activeRace: racer?.getSnapshot() ?? null,
+        } as unknown as Record<string, unknown>,
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
+    'app_refresh_dashboard',
+    {
+      title: 'Force Refresh Colab Dashboard State',
+      description: 'Force a fresh aggregated dashboard fetch bypassing the 3-second cooldown cache.',
+      inputSchema: {},
+      _meta: appMeta,
+    },
+    async () => {
+      const data = await buildLiveDashboard(store, auth, api, cache, racer, {
+        force: true,
+        serverBuildId,
+      });
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `Live dashboard refreshed: ${data.accounts.length} accounts, ${data.runtimes.length} runtimes`,
+          },
+        ],
+        structuredContent: {
+          ...data,
+          activeRace: racer?.getSnapshot() ?? null,
+        } as unknown as Record<string, unknown>,
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
+    'app_set_config',
+    {
+      title: 'Update Plugin Config',
+      description: 'Persist proxy pool, UI mode, and guardrail settings immediately.',
+      inputSchema: {
+        proxyUrl: z.string().optional(),
+        proxyEnabled: z.boolean().optional(),
+        proxyPool: z.array(proxyNodeInputSchema).optional(),
+        proxyPoolStrategy: proxyPoolStrategySchema.optional(),
+        pollIntervalSec: z.number().optional(),
+        idleAlertMinutes: z.number().optional(),
+        defaultStrategy: z.enum(['worry_free', 'economy']).optional(),
+        defaultUrgency: z.enum(['urgent', 'normal', 'relaxed']).optional(),
+      },
+      _meta: appMeta,
+    },
+    async (args) => {
+      const { proxyPool: rawProxyPool, ...restArgs } = args;
+      const normalizedPool =
+        rawProxyPool !== undefined
+          ? normalizeProxyPoolNodes(rawProxyPool, { strict: true })
+          : undefined;
+      const config = await store.updateConfig({
+        ...restArgs,
+        ...(normalizedPool !== undefined ? { proxyPool: normalizedPool } : {}),
+      });
+      if (args.proxyEnabled === false) {
+        globalProxyPool.recycleNode();
+      }
+      cache?.invalidateAll();
+      const proxyPoolStatus = globalProxyPool.getSnapshot(config);
+      return {
+        content: [{ type: 'text', text: 'Config saved.' }],
+        structuredContent: { config, proxyPoolStatus } as unknown as Record<string, unknown>,
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
+    'app_test_proxy_pool',
+    {
+      title: 'Probe Proxy Pool Health',
+      description: 'Probe all proxy pool nodes concurrently via isolated ephemeral proxy agents.',
+      inputSchema: {
+        proxyEnabled: z.boolean().optional(),
+        proxyUrl: z.string().optional(),
+        proxyPool: z.array(proxyNodeInputSchema).optional(),
+        proxyPoolStrategy: proxyPoolStrategySchema.optional(),
+      },
+      _meta: appMeta,
+    },
+    async (args) => {
+      const current = await store.getConfig();
+      const enabled = typeof args.proxyEnabled === 'boolean' ? args.proxyEnabled : current.proxyEnabled;
+      const strategy = args.proxyPoolStrategy ?? current.proxyPoolStrategy;
+      const proxyUrl = typeof args.proxyUrl === 'string' ? args.proxyUrl.trim() : current.proxyUrl;
+
+      let overrideNodes: ProxyNodeConfig[] | undefined;
+      if (args.proxyPool !== undefined) {
+        if (args.proxyPool.length > 0) {
+          const matchesSaved =
+            proxyPoolsMatch(args.proxyPool, current.proxyPool) &&
+            proxyUrl === current.proxyUrl &&
+            enabled === current.proxyEnabled;
+          if (!matchesSaved) {
+            overrideNodes = args.proxyPool.map((n, idx) => ({
+              id: n.id?.trim() || `draft-${idx + 1}`,
+              name: n.name?.trim() || '',
+              url: n.url,
+              enabled: typeof n.enabled === 'boolean' ? n.enabled : true,
+            }));
+          }
+        } else if (proxyUrl && (proxyUrl !== current.proxyUrl || current.proxyPool.length > 0)) {
+          overrideNodes = [
+            {
+              id: LEGACY_DEFAULT_NODE_ID,
+              name: '默认代理',
+              url: proxyUrl,
+              enabled: true,
+            },
+          ];
+        } else if (current.proxyPool.length > 0 && !proxyUrl) {
+          overrideNodes = [];
+        }
+      } else if (args.proxyUrl !== undefined && proxyUrl !== current.proxyUrl && current.proxyPool.length === 0) {
+        overrideNodes = proxyUrl
+          ? [
+              {
+                id: LEGACY_DEFAULT_NODE_ID,
+                name: '默认代理',
+                url: proxyUrl,
+                enabled: true,
+              },
+            ]
+          : [];
+      }
+
+      const probeConfig = {
+        proxyEnabled: enabled,
+        proxyUrl,
+        proxyPool: current.proxyPool,
+        proxyPoolStrategy: strategy,
+      };
+      const result = await globalProxyPool.probeProxyPool(probeConfig, overrideNodes);
+      const enabledCount = result.nodes.filter((n) => n.enabled).length;
+
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `代理池测速完成：${result.healthyCount}/${result.totalCount} 节点健康`,
+          },
+        ],
+        structuredContent: {
+          nodes: result.nodes,
+          healthyCount: result.healthyCount,
+          enabledCount,
+          totalCount: result.totalCount,
+          strategy,
+          enabled,
+        } as unknown as Record<string, unknown>,
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
+    'app_test_proxy',
+    {
+      title: 'Test Proxy Connectivity',
+      description: 'Probe Google OAuth2 and Colab /tun/m latency via an isolated ephemeral proxy agent.',
+      inputSchema: {
+        proxyUrl: z.string().optional(),
+        proxyEnabled: z.boolean().optional(),
+      },
+      _meta: appMeta,
+    },
+    async (args) => {
+      const current = await store.getConfig();
+      const proxyEnabled =
+        typeof args.proxyEnabled === 'boolean' ? args.proxyEnabled : current.proxyEnabled;
+      const rawProxyUrl = typeof args.proxyUrl === 'string' ? args.proxyUrl.trim() : current.proxyUrl;
+      let normalizedProxyUrl = rawProxyUrl;
+      if (proxyEnabled && rawProxyUrl) {
+        const validation = validateProxyUrl(rawProxyUrl);
+        if (!validation.ok) {
+          throw new Error(validation.error);
+        }
+        normalizedProxyUrl = validation.normalized;
+      }
+      const target = {
+        proxyUrl: normalizedProxyUrl,
+        proxyEnabled,
+        proxyPool: current.proxyPool,
+        proxyPoolStrategy: current.proxyPoolStrategy,
+      };
+      const report = await testProxyConnectivity(target);
+      return {
+        content: [{ type: 'text', text: report.overallOk ? 'Proxy reachable' : 'Proxy probe failed' }],
+        structuredContent: { report } as unknown as Record<string, unknown>,
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
+    'app_oauth_start',
+    {
+      title: 'Start Google OAuth Login',
+      description: 'Generate PKCE Google OAuth authorization URL without GCP console setup.',
+      inputSchema: {},
+      _meta: appMeta,
+    },
+    async () => {
+      const session = auth.startOAuthLogin();
+      return {
+        content: [{ type: 'text', text: session.authUrl }],
+        structuredContent: session as unknown as Record<string, unknown>,
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
+    'app_oauth_complete',
+    {
+      title: 'Complete Google OAuth Login',
+      description: 'Exchange pasted authorization code for isolated credentials and verify CCU balance.',
+      inputSchema: {
+        loginId: z.string(),
+        code: z.string(),
+        label: z.string().optional(),
+        note: z.string().optional(),
+      },
+      _meta: appMeta,
+    },
+    async (args) => {
+      const account = await auth.completeOAuthLogin(args);
+      cache?.invalidateAccount(account.id);
+      const ccu = await api.getCcuInfo(account.id).catch(() => null);
+      return {
+        content: [{ type: 'text', text: `Logged in ${account.email}` }],
+        structuredContent: { account, ccu } as unknown as Record<string, unknown>,
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
+    'app_legacy_scan',
+    {
+      title: 'Scan Legacy Colab Accounts',
+      description: 'Discover existing ~/.colab-accounts and ~/.colab-cinema ADC credentials.',
+      inputSchema: {},
+      _meta: appMeta,
+    },
+    async () => {
+      const existing = await store.listAccounts();
+      const discovered = scanLegacyAccounts(existing);
+      return {
+        content: [{ type: 'text', text: `Found ${discovered.length} legacy account(s)` }],
+        structuredContent: { discovered } as unknown as Record<string, unknown>,
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
+    'app_legacy_import',
+    {
+      title: 'Import Legacy Colab Account',
+      description: 'Import an existing isolated ADC account folder into agy-colab.',
+      inputSchema: {
+        dirPath: z.string(),
+        label: z.string().optional(),
+        note: z.string().optional(),
+      },
+      _meta: appMeta,
+    },
+    async (args) => {
+      const account = await importLegacyAccount(store, auth, args);
+      cache?.invalidateAccount(account.id);
+      const ccu = await api.getCcuInfo(account.id).catch(() => null);
+      return {
+        content: [{ type: 'text', text: `Imported ${account.label}` }],
+        structuredContent: { account, ccu } as unknown as Record<string, unknown>,
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
+    'app_account_update',
+    {
+      title: 'Update Account Metadata',
+      description: 'Update account display label, tier tag, or personal note.',
+      inputSchema: {
+        accountId: z.string(),
+        label: z.string().optional(),
+        note: z.string().optional(),
+        tierTag: z.string().optional(),
+      },
+      _meta: appMeta,
+    },
+    async (args) => {
+      const account = await store.updateAccountMeta(args.accountId, {
+        label: args.label,
+        note: args.note,
+        tierTag: args.tierTag,
+      });
+      if (!account) {
+        throw new Error(`账号不存在: ${args.accountId}`);
+      }
+      cache?.invalidateAll();
+      return {
+        content: [{ type: 'text', text: `Updated ${account.label}` }],
+        structuredContent: { account } as unknown as Record<string, unknown>,
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
+    'app_account_remove',
+    {
+      title: 'Remove Account',
+      description: 'Remove an account from agy-colab (fail-closed if active GPU exists or live check fails unless force=true).',
+      inputSchema: {
+        accountId: z.string(),
+        force: z.boolean().optional(),
+      },
+      _meta: appMeta,
+    },
+    async (args) => {
+      const force = Boolean(args.force);
+      let active: ListedAssignment[] | null = null;
+      try {
+        active = await api.listAssignments(args.accountId);
+      } catch (err) {
+        if (!force) {
+          const detail = err instanceof Error ? err.message : String(err || '未知错误');
+          throw new Error(
+            `无法核验该账号是否有在跑 GPU（网络/授权异常），已中止删除；若确认无活跃卡请传入 force: true（原因：${detail}）`
+          );
+        }
+      }
+      if (active && active.length > 0) {
+        throw new Error(`该账号仍有 ${active.length} 张活跃 GPU 运行中，已锁定禁止移除，请先停机！`);
+      }
+      const removed = await store.removeAccount(args.accountId);
+      auth.invalidateToken(args.accountId);
+      cache?.invalidateAccount(args.accountId);
+      return {
+        content: [{ type: 'text', text: removed ? 'Account removed' : 'Account not found' }],
+        structuredContent: { removed } as unknown as Record<string, unknown>,
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
+    'app_add_balance_batch',
+    {
+      title: 'Record Manual CU Balance Batch',
+      description: 'Manually add a 90-day CU credit batch for an account in the local balance ledger.',
+      inputSchema: {
+        accountId: z.string().min(1),
+        amountCu: z.number().positive(),
+        grantedAt: z.string().optional(),
+      },
+      _meta: appMeta,
+    },
+    async (args) => {
+      const { batch, summary } = await store.addManualBalanceBatch(
+        args.accountId,
+        args.amountCu,
+        args.grantedAt
+      );
+      cache?.invalidateAccount(args.accountId);
+      cache?.invalidateAll();
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `已为账号 ${args.accountId} 录入 ${batch.initialCu} CU 批次（到期 ${batch.expiresAt.slice(0, 10)}）`,
+          },
+        ],
+        structuredContent: { batch, summary } as unknown as Record<string, unknown>,
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
+    'app_stop_runtime',
+    {
+      title: 'Stop and Verify Runtime',
+      description: 'Unassign a named or [?] ghost endpoint directly via Colab API and verify removal.',
+      inputSchema: {
+        accountId: z.string(),
+        endpoint: z.string(),
+      },
+      _meta: appMeta,
+    },
+    async (args) => {
+      const result = await api.stopAndVerify(args.accountId, args.endpoint);
+      if (result.stopped) {
+        await store.removeLease(args.endpoint);
+        const meta = await store.getAccountMeta(args.accountId);
+        if (meta?.legacySessionsPath) {
+          removeLegacySessionByEndpoint(meta.legacySessionsPath, args.endpoint);
+        }
+      }
+      cache?.invalidateEndpoint(args.endpoint);
+      cache?.invalidateAccount(args.accountId);
+      cache?.invalidateAll();
+      return {
+        content: [
+          {
+            type: 'text',
+            text: result.stopped
+              ? `已停机并核验释放 ${args.endpoint}（剩余 ${result.remainingCount} 张卡）`
+              : `停机后仍检测到 ${args.endpoint}，请重试`,
+          },
+        ],
+        structuredContent: result as unknown as Record<string, unknown>,
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
+    'app_update_lease',
+    {
+      title: 'Update Runtime Lease Owner',
+      description: 'Persist session/project owner tag for an active runtime endpoint.',
+      inputSchema: {
+        endpoint: z.string(),
+        owner: z.string(),
+        note: z.string().optional(),
+      },
+      _meta: appMeta,
+    },
+    async (args) => {
+      const leases = await store.updateLease(args.endpoint, args.owner, args.note || '');
+      cache?.invalidateAll();
+      return {
+        content: [{ type: 'text', text: `Lease updated for ${args.endpoint}` }],
+        structuredContent: { leases } as unknown as Record<string, unknown>,
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
+    'app_snooze_idle',
+    {
+      title: 'Snooze or Resume Idle-Burn Alert',
+      description: 'Persist a temporary idle-burn snooze window (default 60 minutes) for a runtime in leases.json.',
+      inputSchema: {
+        endpoint: z.string(),
+        snoozeMinutes: z.number().int().min(0).max(720).nullable().optional(),
+        owner: z.string().optional(),
+        sessionName: z.string().optional(),
+        accountId: z.string().optional(),
+      },
+      _meta: appMeta,
+    },
+    async (args) => {
+      const minutes = args.snoozeMinutes === undefined ? 60 : args.snoozeMinutes;
+      const res = await store.setLeaseSnooze(args.endpoint, minutes, {
+        owner: args.owner,
+        sessionName: args.sessionName,
+        accountId: args.accountId,
+      });
+      cache?.invalidateAll();
+      return {
+        content: [
+          {
+            type: 'text',
+            text: res.snoozeUntil
+              ? `Snoozed idle alert for ${args.endpoint} until ${res.snoozeUntil}`
+              : `Resumed idle alert for ${args.endpoint}`,
+          },
+        ],
+        structuredContent: {
+          endpoint: args.endpoint,
+          snoozeUntil: res.snoozeUntil,
+          keepConfirmed: Boolean(res.snoozeUntil),
+        } as unknown as Record<string, unknown>,
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
+    'app_race_start',
+    {
+      title: 'Start Emergency GPU Race',
+      description: 'Start backend risk-controlled concurrent GPU grab job for selected cards and count.',
+      inputSchema: {
+        specs: z.array(z.enum(['T4', 'L4', 'A100_40', 'A100_80', 'H100', 'G4'])).min(1).optional(),
+        minVramGb: z.number().optional(),
+        count: z.number().int().min(1).max(8).optional(),
+        accountId: z.string().optional(),
+      },
+      _meta: appMeta,
+    },
+    async (args) => {
+      if (!racer) {
+        throw new Error('抢卡引擎尚未初始化');
+      }
+      const race = await racer.start({
+        specs: args.specs,
+        minVramGb: args.minVramGb,
+        count: args.count,
+        accountId: args.accountId,
+      });
+      return {
+        content: [{ type: 'text', text: race.statusMessage }],
+        structuredContent: { race } as unknown as Record<string, unknown>,
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
+    'app_race_status',
+    {
+      title: 'Get Emergency GPU Race Status',
+      description: 'Poll the current backend GPU grab job snapshot.',
+      inputSchema: {},
+      _meta: appMeta,
+    },
+    async () => {
+      const race = racer?.getSnapshot() ?? null;
+      return {
+        content: [{ type: 'text', text: race ? race.statusMessage : 'idle' }],
+        structuredContent: { race } as unknown as Record<string, unknown>,
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
+    'app_race_stop',
+    {
+      title: 'Stop Emergency GPU Race',
+      description: 'Abort the running GPU grab job and run double-pass orphan cleanup.',
+      inputSchema: {},
+      _meta: appMeta,
+    },
+    async () => {
+      const race = racer ? await racer.stop() : null;
+      return {
+        content: [{ type: 'text', text: race ? race.statusMessage : '已停止' }],
+        structuredContent: { race } as unknown as Record<string, unknown>,
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
+    'app_race_dismiss',
+    {
+      title: 'Dismiss Finished Race Banner',
+      description: 'Clear finished race snapshot when idle.',
+      inputSchema: {},
+      _meta: appMeta,
+    },
+    async () => {
+      const race = racer ? racer.dismiss() : null;
+      return {
+        content: [{ type: 'text', text: 'dismissed' }],
+        structuredContent: { race } as unknown as Record<string, unknown>,
+      };
+    }
+  );
+}

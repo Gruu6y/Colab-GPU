@@ -1,0 +1,59 @@
+{
+  "name": "agy-colab-plugin",
+  "version": "1.0.0",
+  "description": "Colab GPU (agy-colab) — Direct Google Colab GPU Orchestrator, Multi-Exit Proxy Pool, Multi-Signal Idle-Burn Watchdog & Agent Task Cockpit for Antigravity.",
+  "license": "GPL-3.0-only",
+  "author": "Gruu6y",
+  "private": true,
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Gruu6y/Colab-GPU.git"
+  },
+  "homepage": "https://github.com/Gruu6y/Colab-GPU#readme",
+  "bugs": {
+    "url": "https://github.com/Gruu6y/Colab-GPU/issues"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "keywords": [
+    "antigravity",
+    "google-colab",
+    "gpu",
+    "mcp",
+    "mcp-app",
+    "mcp-server",
+    "proxy-pool",
+    "ai-agents"
+  ],
+  "scripts": {
+    "build:ui": "vite build",
+    "build:server": "esbuild src/server/index.ts --bundle --platform=node --format=esm --packages=external --outfile=dist/server.mjs",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.server.json --noEmit",
+    "build": "npm run build:ui && npm run build:server",
+    "install:plugin": "node scripts/install-plugin.mjs",
+    "package:release": "node scripts/package-release.mjs",
+    "version:check": "node scripts/check-version.mjs",
+    "test:gates": "node --test tests/gates.test.mjs",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.1",
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "undici": "^7.10.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.10",
+    "@types/react": "^19.0.10",
+    "@types/react-dom": "^19.0.4",
+    "@vitejs/plugin-react": "^4.3.4",
+    "esbuild": "^0.25.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "typescript": "^5.7.3",
+    "vite": "^6.2.0",
+    "vite-plugin-singlefile": "^2.0.3"
+  }
+}

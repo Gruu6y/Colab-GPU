@@ -1,0 +1,94 @@
+name: Bug Report / 缺陷反馈
+description: Report a Colab API, GPU racer, proxy pool, idle watchdog, Task Pool, or Sidecar UI issue / 反馈抢卡、代理池、防空烧、任务池或面板异常
+title: "[Bug] "
+labels: ["type/bug", "status/needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **Security & Redaction Reminder / 安全与脱敏提醒**
+        > - **Never paste OAuth refresh tokens, `proxyToken`, proxy `user:pass` credentials, or private host paths.** / **严禁粘贴 OAuth Refresh Token、Runtime Proxy Token、代理账密或个人私密路径。**
+        > - Please verify you toggled `agy-colab` off/on in Plugins Manager after upgrading so the updated `server.mjs` and UI are active. / 更新插件后请确认已在 Plugins Manager 中开关重载过。
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System / 操作系统
+      options:
+        - Windows 11
+        - Windows 10
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Linux
+        - Other / 其他
+    validations:
+      required: true
+
+  - type: input
+    id: plugin_version
+    attributes:
+      label: Colab GPU (`agy-colab`) Version / 插件版本
+      description: Check `plugin.json` or GitHub Releases tag / 查看 `plugin.json` 或发布标签
+      placeholder: "v1.0.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: harness
+    attributes:
+      label: Host Harness / 宿主环境
+      options:
+        - Google Antigravity
+        - Other MCP Host (please specify in details) / 其他宿主
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected Area / 涉及模块
+      options:
+        - Concurrent GPU Racer / 并发抢卡引擎
+        - Multi-Exit Proxy Pool / 多出口代理池
+        - Multi-Account OAuth & CU Ledger / 多账号登录与算力账本
+        - Idle-Burn Watchdog & Snooze / 防空烧告警与静音
+        - Ready-Card Leases & Task Pool / 原子租约与任务池
+        - Sidecar UI / 安装脚本 / 其他
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro_steps
+    attributes:
+      label: Steps to Reproduce / 复现步骤
+      placeholder: |
+        1. Configure ...
+        2. Trigger ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs. Actual Behavior / 预期与实际表现
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs_screenshots
+    attributes:
+      label: Redacted Logs or Screenshots / 脱敏日志或截图
+      description: Redact any email prefixes, proxy credentials, or tokens before pasting. / 提交前请对邮箱、代理账密或 Token 脱敏。
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Pre-submission Confirmation / 提交前确认
+      options:
+        - label: I searched existing Issues to confirm this is not a duplicate and verified it reproduces on the latest release. / 已排查非重复且在最新版本可复现。
+          required: true
+        - label: "Redaction check: I removed all tokens, proxy passwords, and sensitive paths." / 确认已清除全部令牌与代理账密。
+          required: true

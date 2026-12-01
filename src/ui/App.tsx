@@ -1,0 +1,1161 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AccountStrip } from './components/AccountStrip';
+import { AuthProxyModal, type SettingsModalTab } from './components/AuthProxyModal';
+import { ConfirmDialog } from './components/ConfirmDialog';
+import { RaceArena, type StartRaceInput } from './components/RaceArena';
+import { RuntimeCard } from './components/RuntimeCard';
+import { StatusBeacon } from './components/StatusBeacon';
+import { TaskPipeline } from './components/TaskPipeline';
+import { EXPECTED_PROTOCOL_VERSION, mcpClient } from './lib/mcp-client';
+import {
+  createClientSyncTracker,
+  GPU_CATALOG,
+  isRuntimeSnoozed,
+  mergeLiveSnapshotWithGuard,
+  normalizeDashboardSnapshot,
+} from './lib/scheduler';
+import type {
+  ActiveRaceState,
+  AppPage,
+  DashboardSnapshot,
+  GpuCandidateId,
+  PluginConfig,
+  RuntimeView,
+  VramTierGb,
+} from './types';
+
+const SPEC_PRIORITY_ORDER: GpuCandidateId[] = ['G4', 'H100', 'A100_80', 'A100_40', 'L4', 'T4'];
+
+const DEFAULT_LIVE_CONFIG: PluginConfig = {
+  proxyUrl: 'http://127.0.0.1:7897',
+  proxyEnabled: false,
+  proxyPool: [],
+  proxyPoolStrategy: 'per_account',
+  uiMode: 'live',
+  pollIntervalSec: 30,
+  idleAlertMinutes: 15,
+  defaultStrategy: 'worry_free',
+  defaultUrgency: 'normal',
+};
+
+const EMPTY_LIVE_SNAPSHOT: DashboardSnapshot = {
+  protocolVersion: EXPECTED_PROTOCOL_VERSION,
+  mode: 'live',
+  config: DEFAULT_LIVE_CONFIG,
+  accounts: [],
+  runtimes: [],
+  tasks: [],
+  alerts: [],
+  totals: {
+    totalBalance: 0,
+    totalHourlyBurn: 0,
+    activeRuntimeCount: 0,
+    inUseCount: 0,
+    readyCount: 0,
+    idleBurnCount: 0,
+    ghostCount: 0,
+  },
+  fetchedAt: new Date(0).toISOString(),
+};
+
+function getDiskBuildId(): string | null {
+  if (typeof window === 'undefined') return null;
+  const raw = (window as unknown as { __AGY_DISK_BUILD_ID__?: unknown }).__AGY_DISK_BUILD_ID__;
+  return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : null;
+}
+
+function formatSpecLabel(specs: GpuCandidateId[]): string {
+  const unique = SPEC_PRIORITY_ORDER.filter((id) => specs.includes(id));
+  if (unique.length === 0) return '未选卡型';
+  if (unique.length <= 3) {
+    return unique
+      .map((id) =>
+        id === 'A100_40' ? 'A100 40G' : id === 'A100_80' ? 'A100 80G' : GPU_CATALOG[id].shortLabel
+      )
+      .join(' / ');
+  }
+  const head = unique
+    .slice(0, 2)
+    .map((id) =>
+      id === 'A100_40' ? 'A100 40G' : id === 'A100_80' ? 'A100 80G' : GPU_CATALOG[id].shortLabel
+    )
+    .join(' / ');
+  return `${head} 等${unique.length}种`;
+}
+
+function minVramForSpecs(specs: GpuCandidateId[]): VramTierGb {
+  const minGb = Math.min(...specs.map((id) => GPU_CATALOG[id]?.vramGb ?? 80));
+  if (minGb >= 96) return 96;
+  if (minGb >= 80) return 80;
+  if (minGb >= 40) return 40;
+  if (minGb >= 24) return 24;
+  return 16;
+}
+
+function formatSnoozeDurationLabel(minutes: number): string {
+  if (minutes >= 60 && minutes % 60 === 0) {
+    return `${minutes / 60} 小时`;
+  }
+  return `${minutes} 分钟`;
+}
+
+const PENDING_NOTES_KEY = 'agy-colab:pending-notes';
+
+function readPendingNotes(): Record<string, string> {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return {};
+    const raw = window.localStorage.getItem(PENDING_NOTES_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === 'string') out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writePendingNotes(map: Record<string, string>): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    if (Object.keys(map).length === 0) {
+      window.localStorage.removeItem(PENDING_NOTES_KEY);
+    } else {
+      window.localStorage.setItem(PENDING_NOTES_KEY, JSON.stringify(map));
+    }
+  } catch {
+    // ignore storage errors in restricted webviews
+  }
+}
+
+export const App: React.FC = () => {
+  const isEmbeddedHost = useMemo(() => mcpClient.isEmbedded(), []);
+  const [connectingHost, setConnectingHost] = useState<boolean>(isEmbeddedHost);
+  const [hostConnectError, setHostConnectError] = useState<string | null>(null);
+  const [reconnecting, setReconnecting] = useState<boolean>(false);
+  const [hostConnected, setHostConnected] = useState(false);
+  const [activePage, setActivePage] = useState<AppPage>('pools');
+  const [dashboard, setDashboard] = useState<DashboardSnapshot>(EMPTY_LIVE_SNAPSHOT);
+  const [race, setRace] = useState<ActiveRaceState | null>(null);
+  const [racerExpanded, setRacerExpanded] = useState(false);
+  const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [backgroundSyncing, setBackgroundSyncing] = useState(false);
+  const [lastPollError, setLastPollError] = useState<string | null>(null);
+  const [stopBusy, setStopBusy] = useState(false);
+  const [raceBusy, setRaceBusy] = useState(false);
+  const [confirmRuntime, setConfirmRuntime] = useState<RuntimeView | null>(null);
+  const [modalState, setModalState] = useState<{ open: boolean; tab: SettingsModalTab }>({
+    open: false,
+    tab: 'oauth',
+  });
+  const [toast, setToast] = useState<string | null>(null);
+  const [backendStale, setBackendStale] = useState(false);
+  const toastTimer = useRef<number | null>(null);
+  const syncTrackerRef = useRef(createClientSyncTracker());
+  const lastLiveSnapRef = useRef<DashboardSnapshot | null>(null);
+  const pollBackoffRef = useRef(0);
+  const fetchSeqRef = useRef(0);
+  const pendingNotesRef = useRef<Record<string, string>>(readPendingNotes());
+  const flushingPendingRef = useRef(false);
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    if (toastTimer.current) window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => setToast(null), 3600);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimer.current) window.clearTimeout(toastTimer.current);
+    };
+  }, []);
+
+  const applyPendingNotesAndDetectStale = useCallback(
+    (
+      rawSnap: Partial<DashboardSnapshot> | null | undefined,
+      merged: DashboardSnapshot
+    ): DashboardSnapshot => {
+      const diskBuildId = getDiskBuildId();
+      const isStale =
+        !rawSnap ||
+        rawSnap.protocolVersion !== EXPECTED_PROTOCOL_VERSION ||
+        Boolean(diskBuildId && rawSnap.serverBuildId && rawSnap.serverBuildId !== diskBuildId);
+      setBackendStale(isStale);
+
+      const pending = { ...pendingNotesRef.current };
+      const pendingEntries = Object.entries(pending);
+      if (pendingEntries.length === 0) {
+        return merged;
+      }
+
+      if (!isStale && mcpClient.isHostConnected() && !flushingPendingRef.current) {
+        flushingPendingRef.current = true;
+        void Promise.allSettled(
+          pendingEntries.map(async ([accountId, note]) => {
+            const res = await mcpClient.callTool<{ account?: { note?: string } }>(
+              'app_account_update',
+              { accountId, note }
+            );
+            if (
+              res?.account &&
+              'note' in res.account &&
+              pendingNotesRef.current[accountId] === note
+            ) {
+              delete pendingNotesRef.current[accountId];
+            }
+          })
+        )
+          .then(() => {
+            writePendingNotes(pendingNotesRef.current);
+          })
+          .finally(() => {
+            flushingPendingRef.current = false;
+          });
+      }
+
+      return {
+        ...merged,
+        accounts: merged.accounts.map((a) =>
+          a.id in pending ? { ...a, note: pending[a.id] } : a
+        ),
+      };
+    },
+    []
+  );
+
+  const fetchLive = useCallback(
+    async (opts?: { silent?: boolean; force?: boolean }): Promise<boolean> => {
+      if (!mcpClient.isHostConnected()) return false;
+      const seq = ++fetchSeqRef.current;
+      const silent = Boolean(opts?.silent);
+      const force = Boolean(opts?.force);
+      if (silent) {
+        setBackgroundSyncing(true);
+      } else {
+        setLoading(true);
+      }
+      try {
+        const rawSnap = force ? await mcpClient.refreshDashboard() : await mcpClient.getDashboard();
+        if (seq !== fetchSeqRef.current) return false;
+        const normalized = normalizeDashboardSnapshot(rawSnap, DEFAULT_LIVE_CONFIG);
+        const guarded = mergeLiveSnapshotWithGuard(
+          lastLiveSnapRef.current,
+          normalized,
+          syncTrackerRef.current
+        );
+        const finalSnap = applyPendingNotesAndDetectStale(rawSnap, guarded);
+        lastLiveSnapRef.current = finalSnap;
+        pollBackoffRef.current = 0;
+        setLastPollError(null);
+        setHostConnectError(null);
+        setDashboard(finalSnap);
+        if (rawSnap.activeRace !== undefined) setRace(rawSnap.activeRace);
+        return true;
+      } catch (err) {
+        if (seq !== fetchSeqRef.current) return false;
+        const msg = err instanceof Error ? err.message : String(err);
+        pollBackoffRef.current = Math.min(3, pollBackoffRef.current + 1);
+        setLastPollError(msg);
+        if (!silent) {
+          showToast(`刷新受阻，暂保留上次数据: ${msg}`);
+        }
+        return false;
+      } finally {
+        if (silent) {
+          setBackgroundSyncing(false);
+        } else {
+          setLoading(false);
+        }
+      }
+    },
+    [applyPendingNotesAndDetectStale, showToast]
+  );
+
+  useEffect(() => {
+    void mcpClient.init({
+      onThemeChange: (nextTheme) => {
+        document.documentElement.setAttribute('data-theme', nextTheme);
+      },
+      onHostConnected: (connected, _canOpenLink, connectError) => {
+        setHostConnected(connected);
+        if (connected) {
+          const seq = ++fetchSeqRef.current;
+          void mcpClient
+            .getDashboard()
+            .then((rawSnap) => {
+              if (seq !== fetchSeqRef.current) return;
+              const snap = normalizeDashboardSnapshot(rawSnap, DEFAULT_LIVE_CONFIG);
+              const guarded = mergeLiveSnapshotWithGuard(
+                lastLiveSnapRef.current,
+                snap,
+                syncTrackerRef.current
+              );
+              const finalSnap = applyPendingNotesAndDetectStale(rawSnap, guarded);
+              lastLiveSnapRef.current = finalSnap;
+              pollBackoffRef.current = 0;
+              setLastPollError(null);
+              setDashboard(finalSnap);
+              if (rawSnap.activeRace !== undefined) setRace(rawSnap.activeRace);
+              setHostConnectError(null);
+              setConnectingHost(false);
+            })
+            .catch((err) => {
+              if (seq !== fetchSeqRef.current) return;
+              const msg = err instanceof Error ? err.message : String(err);
+              pollBackoffRef.current = Math.min(3, pollBackoffRef.current + 1);
+              setLastPollError(msg);
+              setHostConnectError(`已连接宿主，但首次拉取状态失败：${msg}`);
+              setConnectingHost(false);
+              showToast(`初始化拉取失败: ${msg}`);
+            });
+        } else {
+          if (mcpClient.isEmbedded()) {
+            setHostConnectError(
+              connectError || '连接 Antigravity 宿主超时，请点击「重连宿主」重试'
+            );
+          } else {
+            setHostConnectError(null);
+          }
+          setConnectingHost(false);
+        }
+      },
+      onToolDashboard: (rawSnap) => {
+        fetchSeqRef.current += 1;
+        setConnectingHost(false);
+        setHostConnectError(null);
+        const snap = normalizeDashboardSnapshot(rawSnap, DEFAULT_LIVE_CONFIG);
+        const guarded = mergeLiveSnapshotWithGuard(
+          lastLiveSnapRef.current,
+          snap,
+          syncTrackerRef.current
+        );
+        const finalSnap = applyPendingNotesAndDetectStale(rawSnap, guarded);
+        lastLiveSnapRef.current = finalSnap;
+        pollBackoffRef.current = 0;
+        setLastPollError(null);
+        setDashboard(finalSnap);
+        if (rawSnap.activeRace !== undefined) setRace(rawSnap.activeRace);
+      },
+    });
+  }, [applyPendingNotesAndDetectStale, showToast]);
+
+  // Calm serial polling in live mode with visibility pause + exponential backoff
+  useEffect(() => {
+    if (!hostConnected) return;
+    const rawSec = dashboard.config?.pollIntervalSec;
+    const baseSec =
+      typeof rawSec === 'number' && Number.isFinite(rawSec)
+        ? rawSec === 0
+          ? 0
+          : rawSec === 10
+            ? 30
+            : Math.max(15, rawSec)
+        : 30;
+
+    if (baseSec === 0) return;
+
+    let cancelled = false;
+    let timerId: number | null = null;
+
+    const scheduleNext = () => {
+      if (cancelled || (typeof document !== 'undefined' && document.hidden)) return;
+      const delaySec = Math.min(180, baseSec * Math.pow(2, pollBackoffRef.current));
+      timerId = window.setTimeout(async () => {
+        if (cancelled) return;
+        await fetchLive({ silent: true });
+        if (!cancelled) scheduleNext();
+      }, delaySec * 1000);
+    };
+
+    const onVisibility = () => {
+      if (cancelled) return;
+      if (document.hidden) {
+        if (timerId !== null) {
+          window.clearTimeout(timerId);
+          timerId = null;
+        }
+      } else {
+        const lastAt = Date.parse(lastLiveSnapRef.current?.fetchedAt || '');
+        const staleAgeMs = Number.isFinite(lastAt) ? Date.now() - lastAt : Infinity;
+        if (staleAgeMs > 15000) {
+          void fetchLive({ silent: true }).finally(() => {
+            if (!cancelled) scheduleNext();
+          });
+        } else {
+          scheduleNext();
+        }
+      }
+    };
+
+    scheduleNext();
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [hostConnected, dashboard.config?.pollIntervalSec, fetchLive]);
+
+  // Live backend race job polling while active
+  const isLiveRaceRunning = Boolean(
+    hostConnected && race && (race.status === 'running' || race.status === 'cleaning')
+  );
+  const raceWonCountRef = useRef(0);
+  useEffect(() => {
+    raceWonCountRef.current = race?.wonCount ?? 0;
+  }, [race?.wonCount]);
+
+  useEffect(() => {
+    if (!isLiveRaceRunning) return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const res = await mcpClient.callTool<{ race: ActiveRaceState | null }>(
+          'app_race_status',
+          {}
+        );
+        if (cancelled) return;
+        const nextRace = res?.race ?? null;
+        if (nextRace) {
+          const gained = nextRace.wonCount > raceWonCountRef.current;
+          const finished = nextRace.status !== 'running' && nextRace.status !== 'cleaning';
+          setRace(nextRace);
+          if (gained || finished) {
+            void fetchLive({ silent: true });
+          }
+          if (finished && nextRace.status === 'completed') {
+            showToast(nextRace.statusMessage);
+          }
+        }
+      } catch {
+        // tolerate single poll failure while racing
+      }
+    };
+    const timer = window.setInterval(() => void poll(), 1500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [isLiveRaceRunning, fetchLive, showToast]);
+
+  const handleReconnectHost = async () => {
+    if (reconnecting) return;
+    setReconnecting(true);
+    try {
+      if (mcpClient.isHostConnected()) {
+        const ok = await fetchLive({ silent: false, force: true });
+        if (ok) {
+          setHostConnectError(null);
+          showToast('已同步最新 Colab 状态');
+        }
+        return;
+      }
+
+      const ok = await mcpClient.reconnect();
+      if (ok) {
+        showToast('已重新连接到 Antigravity 宿主');
+      } else {
+        const msg = mcpClient.getLastConnectError() || '仍未连接到 Antigravity 宿主';
+        setHostConnectError(msg);
+        showToast(`重连宿主失败: ${msg}`);
+      }
+    } finally {
+      setReconnecting(false);
+    }
+  };
+
+  const handleToggleKeepConfirmed = async (
+    endpoint: string,
+    keep: boolean,
+    snoozeMinutes = 60
+  ) => {
+    if (!hostConnected) {
+      showToast('尚未连接到 Antigravity 宿主，请先点击「重连宿主」');
+      return;
+    }
+    const target = dashboard.runtimes.find((r) => r.endpoint === endpoint);
+    const targetName = target?.sessionName || endpoint;
+    const effectiveMinutes = keep
+      ? Math.max(1, Math.min(720, Math.round(snoozeMinutes || 60)))
+      : 0;
+    const nextSnoozeUntil = keep
+      ? new Date(Date.now() + effectiveMinutes * 60_000).toISOString()
+      : null;
+    fetchSeqRef.current += 1;
+
+    const patchRuntime = (snap: DashboardSnapshot): DashboardSnapshot => ({
+      ...snap,
+      runtimes: snap.runtimes.map((r) =>
+        r.endpoint === endpoint
+          ? { ...r, keepConfirmed: keep, snoozeUntil: nextSnoozeUntil }
+          : r
+      ),
+    });
+    setDashboard((prev) => patchRuntime(prev));
+    if (lastLiveSnapRef.current) {
+      lastLiveSnapRef.current = patchRuntime(lastLiveSnapRef.current);
+    }
+
+    try {
+      await mcpClient.callTool('app_snooze_idle', {
+        endpoint,
+        snoozeMinutes: effectiveMinutes,
+        owner: target?.owner,
+        sessionName: target?.sessionName,
+        accountId: target?.accountId,
+      });
+      showToast(
+        keep
+          ? `已静默保留 ${targetName} ${formatSnoozeDurationLabel(effectiveMinutes)}，到期若仍空置会再次提醒`
+          : `已恢复 ${targetName} 空烧提醒`
+      );
+      void fetchLive({ silent: true });
+    } catch (err) {
+      showToast(
+        `${keep ? '保留' : '恢复提醒'}写入失败，正在同步真实状态: ${err instanceof Error ? err.message : String(err)}`
+      );
+      void fetchLive({ silent: true });
+    }
+  };
+
+  const handleRefresh = async () => {
+    if (!hostConnected) {
+      if (isEmbeddedHost) {
+        await handleReconnectHost();
+      } else {
+        showToast('尚未连接到 Antigravity 宿主，请在 Antigravity 插件侧边栏打开');
+      }
+      return;
+    }
+    const ok = await fetchLive({ silent: false, force: true });
+    if (ok) showToast('已拉取最新 Colab 状态');
+  };
+
+  const handleUpdateAccountNote = async (accountId: string, note: string) => {
+    if (!hostConnected) {
+      showToast('尚未连接到 Antigravity 宿主，请先点击「重连宿主」');
+      return;
+    }
+    const cleanNote = note.trim();
+    fetchSeqRef.current += 1;
+
+    setDashboard((prev) => ({
+      ...prev,
+      accounts: prev.accounts.map((a) => (a.id === accountId ? { ...a, note: cleanNote } : a)),
+    }));
+    if (lastLiveSnapRef.current) {
+      lastLiveSnapRef.current = {
+        ...lastLiveSnapRef.current,
+        accounts: lastLiveSnapRef.current.accounts.map((a) =>
+          a.id === accountId ? { ...a, note: cleanNote } : a
+        ),
+      };
+    }
+
+    try {
+      const res = await mcpClient.callTool<{ account?: { note?: string } }>(
+        'app_account_update',
+        {
+          accountId,
+          note: cleanNote,
+        }
+      );
+      if (res?.account && 'note' in res.account) {
+        delete pendingNotesRef.current[accountId];
+        writePendingNotes(pendingNotesRef.current);
+        await fetchLive({ force: true });
+        showToast('备注已保存');
+      } else {
+        pendingNotesRef.current[accountId] = cleanNote;
+        writePendingNotes(pendingNotesRef.current);
+        setBackendStale(true);
+        showToast('备注已暂存；重载 agy-colab 插件后将自动写入磁盘');
+      }
+    } catch (err) {
+      showToast(`更新失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleRenameAccount = async (accountId: string, label: string) => {
+    const cleanLabel = label.trim();
+    if (!cleanLabel) {
+      throw new Error('账号别名不能为空');
+    }
+    if (!hostConnected) {
+      const err = new Error('尚未连接到 Antigravity 宿主，请先点击「重连宿主」');
+      showToast(err.message);
+      throw err;
+    }
+    fetchSeqRef.current += 1;
+
+    setDashboard((prev) => ({
+      ...prev,
+      accounts: prev.accounts.map((a) => (a.id === accountId ? { ...a, label: cleanLabel } : a)),
+    }));
+    if (lastLiveSnapRef.current) {
+      lastLiveSnapRef.current = {
+        ...lastLiveSnapRef.current,
+        accounts: lastLiveSnapRef.current.accounts.map((a) =>
+          a.id === accountId ? { ...a, label: cleanLabel } : a
+        ),
+      };
+    }
+    try {
+      await mcpClient.callTool<{ account?: { label?: string } }>('app_account_update', {
+        accountId,
+        label: cleanLabel,
+      });
+      await fetchLive({ silent: true, force: true });
+      showToast(`账号别名已更新为「${cleanLabel}」`);
+    } catch (err) {
+      void fetchLive({ silent: true });
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast(`重命名失败: ${msg}`);
+      throw err;
+    }
+  };
+
+  const handleRemoveAccount = async (accountId: string) => {
+    if (!hostConnected) {
+      const err = new Error('尚未连接到 Antigravity 宿主，请先点击「重连宿主」');
+      showToast(err.message);
+      throw err;
+    }
+    const target = dashboard.accounts.find((a) => a.id === accountId);
+    const targetLabel = target?.label || accountId;
+    fetchSeqRef.current += 1;
+
+    try {
+      await mcpClient.callTool<{ removed?: boolean }>('app_account_remove', { accountId });
+      if (accountId in pendingNotesRef.current) {
+        delete pendingNotesRef.current[accountId];
+        writePendingNotes(pendingNotesRef.current);
+      }
+      if (selectedAccountId === accountId) {
+        setSelectedAccountId(null);
+      }
+      await fetchLive({ force: true });
+      showToast(`已移除账号 ${targetLabel}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast(`移除账号失败: ${msg}`);
+      throw err;
+    }
+  };
+
+  const handleStartRace = async (input: StartRaceInput) => {
+    const specs = SPEC_PRIORITY_ORDER.filter((id) => input.specs.includes(id));
+    if (specs.length === 0) {
+      showToast('请至少选择一种要抢的显卡');
+      return;
+    }
+    if (!hostConnected) {
+      showToast('尚未连接到 Antigravity 宿主，请先点击「重连宿主」');
+      return;
+    }
+    const minVramGb = minVramForSpecs(specs);
+
+    setRaceBusy(true);
+    try {
+      const res = await mcpClient.callTool<{ race: ActiveRaceState }>('app_race_start', {
+        specs,
+        minVramGb,
+        count: input.count,
+        ...(input.accountId ? { accountId: input.accountId } : {}),
+      });
+      if (res?.race) {
+        setRace(res.race);
+        setRacerExpanded(false);
+      }
+    } catch (err) {
+      showToast(`启动抢卡失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setRaceBusy(false);
+    }
+  };
+
+  const handleStopRace = async () => {
+    if (!hostConnected) {
+      showToast('尚未连接到 Antigravity 宿主，请先点击「重连宿主」');
+      return;
+    }
+    try {
+      const res = await mcpClient.callTool<{ race: ActiveRaceState | null }>('app_race_stop', {});
+      setRace(res?.race ?? null);
+      void fetchLive({ silent: true });
+    } catch (err) {
+      showToast(`停止失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleDismissRace = async () => {
+    if (hostConnected) {
+      await mcpClient.callTool('app_race_dismiss', {}).catch(() => {});
+    }
+    setRace(null);
+  };
+
+  const handleConfirmStop = async (rt: RuntimeView) => {
+    if (!hostConnected) {
+      showToast('尚未连接到 Antigravity 宿主，请先点击「重连宿主」');
+      return;
+    }
+    setStopBusy(true);
+    fetchSeqRef.current += 1;
+    try {
+      const res = await mcpClient.callTool<{ stopped: boolean; remainingCount: number }>(
+        'app_stop_runtime',
+        { accountId: rt.accountId, endpoint: rt.endpoint }
+      );
+      if (res.stopped) {
+        delete syncTrackerRef.current.idleSinceMs[rt.endpoint];
+        delete syncTrackerRef.current.lastResourcesAtMs[rt.endpoint];
+        if (lastLiveSnapRef.current) {
+          lastLiveSnapRef.current = {
+            ...lastLiveSnapRef.current,
+            runtimes: lastLiveSnapRef.current.runtimes.filter((r) => r.endpoint !== rt.endpoint),
+          };
+        }
+      }
+      showToast(res.stopped ? `已停机并核验释放 ${rt.sessionName}` : '停机核验未归零，请重试');
+      setConfirmRuntime(null);
+      await fetchLive({ force: true });
+    } catch (err) {
+      showToast(`停机失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setStopBusy(false);
+    }
+  };
+
+  const handleUpdateLease = async (endpoint: string, owner: string) => {
+    if (!hostConnected) {
+      showToast('尚未连接到 Antigravity 宿主，请先点击「重连宿主」');
+      return;
+    }
+    fetchSeqRef.current += 1;
+    try {
+      await mcpClient.callTool('app_update_lease', { endpoint, owner });
+      await fetchLive({ force: true });
+      showToast(`已更新归属标签：${owner}`);
+    } catch (err) {
+      showToast(`更新归属失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  if (connectingHost) {
+    return (
+      <div className="app-shell">
+        <div
+          className="empty-state"
+          style={{
+            margin: '48px auto',
+            maxWidth: 420,
+            padding: '28px 20px',
+          }}
+        >
+          <div
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 8,
+              fontWeight: 600,
+              fontSize: 14,
+              marginBottom: 8,
+            }}
+          >
+            <span className="status-dot race" />
+            <span>正在连接 Antigravity 宿主…</span>
+          </div>
+          <div style={{ fontSize: 12, color: 'var(--text-3)' }}>
+            正在建立 MCP 通道并同步 Colab 账号池、卡池与代理池状态
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const visibleRuntimes = selectedAccountId
+    ? dashboard.runtimes.filter((r) => r.accountId === selectedAccountId)
+    : dashboard.runtimes;
+
+  const tasks = dashboard.tasks || [];
+  const runningTaskCount = tasks.filter((t) => t.status === 'running').length;
+  const queuedTaskCount = tasks.filter((t) => t.status === 'queued').length;
+  const readyPoolCount =
+    typeof dashboard.totals.readyCount === 'number'
+      ? dashboard.totals.readyCount
+      : dashboard.runtimes.filter(
+          (rt) =>
+            !rt.isGhost && rt.leaseState === 'ready' && !(rt.idleReason && !isRuntimeSnoozed(rt))
+        ).length;
+
+  const proxyPool = dashboard.proxyPoolStatus;
+  const proxyEnabled = Boolean(dashboard.config?.proxyEnabled);
+  const proxySummaryText = !proxyEnabled
+    ? '直连'
+    : proxyPool && proxyPool.enabledCount > 0
+      ? `代理池 ${proxyPool.healthyCount}/${proxyPool.enabledCount} 健康`
+      : '代理开';
+  const proxyPillCls = !proxyEnabled
+    ? ''
+    : proxyPool && proxyPool.enabledCount > 0
+      ? proxyPool.healthyCount === 0
+        ? 'crit'
+        : proxyPool.healthyCount < proxyPool.enabledCount
+          ? 'run'
+          : 'ok'
+      : 'ok';
+
+  const kpiHealthText =
+    dashboard.totals.ghostCount > 0
+      ? `${dashboard.totals.ghostCount} 张幽灵卡!`
+      : dashboard.totals.idleBurnCount > 0
+        ? `${dashboard.totals.idleBurnCount} 张疑似空烧`
+        : dashboard.totals.activeRuntimeCount === 0
+          ? `暂无在跑实例 · ${proxySummaryText}`
+          : readyPoolCount > 0 && dashboard.totals.inUseCount === 0
+            ? `${readyPoolCount} 张待用就绪 · ${proxySummaryText}`
+            : readyPoolCount > 0
+              ? `运行正常 (含 ${readyPoolCount} 待用)`
+              : `运行正常 · ${proxySummaryText}`;
+
+  const boundTasksForConfirm = confirmRuntime
+    ? tasks.filter(
+        (t) => t.status === 'running' && t.assignedEndpoint === confirmRuntime.endpoint
+      )
+    : [];
+
+  return (
+    <div className="app-shell">
+      <StatusBeacon
+        activePage={activePage}
+        hostConnected={hostConnected}
+        loading={loading}
+        backgroundSyncing={backgroundSyncing}
+        backendStale={backendStale}
+        fetchedAt={dashboard.fetchedAt}
+        syncSummary={dashboard.syncSummary}
+        pollIntervalSec={dashboard.config?.pollIntervalSec}
+        lastPollError={lastPollError}
+        totals={dashboard.totals}
+        proxyPoolStatus={dashboard.proxyPoolStatus ?? null}
+        runningTaskCount={runningTaskCount}
+        queuedTaskCount={queuedTaskCount}
+        totalTaskCount={tasks.length}
+        race={race}
+        racerOpen={racerExpanded}
+        alerts={dashboard.alerts}
+        onChangePage={setActivePage}
+        onRefresh={() => void handleRefresh()}
+        onToggleRacer={() => {
+          const isFinishedRace = Boolean(
+            race && race.status !== 'running' && race.status !== 'cleaning'
+          );
+          if (isFinishedRace) {
+            void handleDismissRace();
+            setRacerExpanded(true);
+            return;
+          }
+          setRacerExpanded((v) => !v);
+        }}
+        onOpenSettings={() =>
+          setModalState({
+            open: true,
+            tab: dashboard.accounts.length === 0 ? 'import' : 'accounts',
+          })
+        }
+        onEmergencyStopAlert={(alert) => {
+          setActivePage('pools');
+          const target = dashboard.runtimes.find((r) => r.endpoint === alert.endpoint);
+          if (target) setConfirmRuntime(target);
+        }}
+      />
+
+      {!hostConnected && !isEmbeddedHost && (
+        <div className="alert-banner warning">
+          <div className="alert-inner">
+            <div className="alert-text">
+              <strong>ℹ 未连接到 Antigravity MCP 宿主</strong>
+              <span>
+                当前在独立浏览器中打开，无法调用真实后端服务；请在 Antigravity 插件侧边栏内打开以管理 Colab 账号与卡池。
+              </span>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {hostConnectError && isEmbeddedHost && (
+        <div className="alert-banner warning">
+          <div className="alert-inner">
+            <div className="alert-text">
+              <strong>⚠ 宿主连接异常</strong>
+              <span>{hostConnectError}</span>
+            </div>
+            <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={reconnecting}
+                onClick={() => void handleReconnectHost()}
+              >
+                {reconnecting ? '重连中…' : '↻ 重连宿主'}
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setHostConnectError(null)}
+              >
+                忽略
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <RaceArena
+        accounts={dashboard.accounts}
+        race={race}
+        expanded={racerExpanded}
+        busy={raceBusy}
+        onClose={() => setRacerExpanded(false)}
+        onStartRace={(input) => void handleStartRace(input)}
+        onStopRace={() => void handleStopRace()}
+        onDismissRace={() => void handleDismissRace()}
+      />
+
+      {activePage === 'pools' ? (
+        <main className="main-layout">
+          <div className="left-rail">
+            <AccountStrip
+              accounts={dashboard.accounts}
+              selectedAccountId={selectedAccountId}
+              totalBalance={dashboard.totals.totalBalance}
+              backendStale={backendStale}
+              onSelectAccount={setSelectedAccountId}
+              onOpenAuthModal={() => setModalState({ open: true, tab: 'oauth' })}
+              onOpenAccountManageModal={() => setModalState({ open: true, tab: 'accounts' })}
+              onUpdateAccountNote={handleUpdateAccountNote}
+              onRefresh={() => void handleRefresh()}
+            />
+          </div>
+
+          <div className="right-stage">
+            <section className="kpi-grid">
+              <div className="kpi-card">
+                <div className="kpi-label">总可用算力</div>
+                <div className="kpi-val tabular">
+                  {Number(dashboard.totals.totalBalance || 0).toFixed(1)} CU
+                </div>
+              </div>
+              <div className="kpi-card">
+                <div className="kpi-label">当前烧费速率</div>
+                <div
+                  className="kpi-val tabular"
+                  style={{
+                    color:
+                      dashboard.totals.totalHourlyBurn > 0 ? 'var(--st-run)' : 'var(--st-idle)',
+                  }}
+                >
+                  {Number(dashboard.totals.totalHourlyBurn || 0).toFixed(2)} CU/hr
+                </div>
+              </div>
+              <div className="kpi-card">
+                <div className="kpi-label">卡池 · 在用 / 待用</div>
+                <div className="kpi-val tabular">
+                  {dashboard.totals.activeRuntimeCount === 0
+                    ? '0 张'
+                    : readyPoolCount > 0
+                      ? `在用 ${dashboard.totals.inUseCount} · 待用 ${readyPoolCount}`
+                      : `${dashboard.totals.inUseCount} / ${dashboard.totals.activeRuntimeCount} 张`}
+                </div>
+              </div>
+              <div className="kpi-card">
+                <div className="kpi-label">空烧 / 幽灵核查</div>
+                <div
+                  className="kpi-val tabular"
+                  style={{
+                    fontSize: 13.5,
+                    marginTop: 5,
+                    color:
+                      dashboard.totals.ghostCount > 0
+                        ? 'var(--st-crit)'
+                        : dashboard.totals.idleBurnCount > 0
+                          ? 'var(--st-run)'
+                          : 'var(--st-idle)',
+                  }}
+                >
+                  {kpiHealthText}
+                </div>
+              </div>
+            </section>
+
+            <div className="pool-section-head">
+              <div className="panel-title">
+                <span>🔥 卡池 · 当前计费 GPU</span>
+                <span className="badge ok tabular">在用 {dashboard.totals.inUseCount}</span>
+                {readyPoolCount > 0 && (
+                  <span className="badge race tabular">待用 {readyPoolCount}</span>
+                )}
+                {dashboard.totals.idleBurnCount > 0 && (
+                  <span className="badge run tabular">
+                    疑似空烧 {dashboard.totals.idleBurnCount}
+                  </span>
+                )}
+                {dashboard.totals.ghostCount > 0 && (
+                  <span className="badge crit tabular">幽灵卡 {dashboard.totals.ghostCount}</span>
+                )}
+                <button
+                  type="button"
+                  className={`badge ${proxyPillCls} tabular`}
+                  style={{ cursor: 'pointer' }}
+                  title="点击配置多代理池与全池测速"
+                  onClick={() => setModalState({ open: true, tab: 'proxy' })}
+                >
+                  {proxySummaryText}
+                </button>
+              </div>
+              {selectedAccountId && (
+                <button
+                  type="button"
+                  className="chip active"
+                  onClick={() => setSelectedAccountId(null)}
+                >
+                  仅看选定账号 · 点此看全卡池 ✕
+                </button>
+              )}
+            </div>
+
+            {visibleRuntimes.length === 0 ? (
+              <div className="empty-state">
+                <div style={{ fontWeight: 600, fontSize: 13.5, marginBottom: 4 }}>
+                  当前没有正在计费的 GPU 实例
+                </div>
+                <div style={{ fontSize: 12, color: 'var(--text-3)', marginBottom: 10 }}>
+                  {dashboard.accounts.length === 0
+                    ? '先点击上方「⚙ 设置」一键导入 ~/.colab-accounts 或登录新 Google 账号，即可看到真实余额与卡况。'
+                    : '0 CU/hr 空闲安全状态 · 需要立即用卡时可点击上方「⚡ 抢卡」按显存梯度快速抢卡。'}
+                </div>
+                {dashboard.accounts.length === 0 ? (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => setModalState({ open: true, tab: 'import' })}
+                  >
+                    导入本机账号 / 登录 Google
+                  </button>
+                ) : (
+                  <div
+                    style={{ display: 'flex', justifyContent: 'center', gap: 8, flexWrap: 'wrap' }}
+                  >
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => setActivePage('tasks')}
+                    >
+                      📋 前往任务池
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => setRacerExpanded(true)}
+                    >
+                      ⚡ 手动抢卡
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="runtime-grid">
+                {visibleRuntimes.map((rt) => (
+                  <RuntimeCard
+                    key={rt.endpoint}
+                    runtime={rt}
+                    idleAlertMinutes={dashboard.config?.idleAlertMinutes}
+                    onRequestStop={(target) => setConfirmRuntime(target)}
+                    onUpdateLease={(ep, owner) => void handleUpdateLease(ep, owner)}
+                    onToggleKeepConfirmed={(ep, keep, mins) =>
+                      void handleToggleKeepConfirmed(ep, keep, mins)
+                    }
+                  />
+                ))}
+              </div>
+            )}
+          </div>
+        </main>
+      ) : (
+        <main className="tasks-layout">
+          <div className="pool-context-strip">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <span className="badge tabular">
+                账号池 {dashboard.accounts.length} 号 ·{' '}
+                {Number(dashboard.totals.totalBalance || 0).toFixed(1)} CU
+              </span>
+              <span className="badge tabular">卡池 在用 {dashboard.totals.inUseCount} 张</span>
+              {readyPoolCount > 0 && (
+                <span className="badge race tabular">待用 {readyPoolCount} 张</span>
+              )}
+              {dashboard.totals.idleBurnCount > 0 && (
+                <span className="badge run tabular">
+                  ⚠ {dashboard.totals.idleBurnCount} 张疑似空烧
+                </span>
+              )}
+            </div>
+            <button type="button" className="btn" onClick={() => setActivePage('pools')}>
+              查看账号池 &amp; 卡池 →
+            </button>
+          </div>
+
+          <TaskPipeline tasks={tasks} runtimes={dashboard.runtimes} />
+        </main>
+      )}
+
+      <AuthProxyModal
+        open={modalState.open}
+        initialTab={modalState.tab}
+        config={dashboard.config || DEFAULT_LIVE_CONFIG}
+        accounts={dashboard.accounts}
+        proxyPoolStatus={dashboard.proxyPoolStatus ?? null}
+        onClose={() => setModalState((s) => ({ ...s, open: false }))}
+        onConfigUpdated={(nextCfg) => {
+          setDashboard((prev) => {
+            const mergedCfg: PluginConfig = {
+              ...DEFAULT_LIVE_CONFIG,
+              ...prev.config,
+              ...(nextCfg || {}),
+            };
+            return {
+              ...prev,
+              config: mergedCfg,
+            };
+          });
+          if (hostConnected) {
+            void fetchLive({ silent: true, force: true });
+          }
+        }}
+        onUpdateAccountNote={handleUpdateAccountNote}
+        onRenameAccount={handleRenameAccount}
+        onRemoveAccount={handleRemoveAccount}
+        onAccountAdded={(msg) => {
+          showToast(msg);
+          if (hostConnected) {
+            void fetchLive({ force: true });
+          }
+        }}
+      />
+
+      <ConfirmDialog
+        runtime={confirmRuntime}
+        boundTasks={boundTasksForConfirm}
+        busy={stopBusy}
+        onCancel={() => setConfirmRuntime(null)}
+        onConfirm={(rt) => void handleConfirmStop(rt)}
+      />
+
+      {toast && <div className="toast">{toast}</div>}
+    </div>
+  );
+};

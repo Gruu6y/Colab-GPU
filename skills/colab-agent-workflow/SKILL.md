@@ -1,0 +1,147 @@
+---
+name: colab-agent-workflow
+description: >-
+  Use this skill whenever an Agent works with Google Colab GPUs via the
+  agy-colab MCP plugin — checking CU balances and active runtimes, discovering
+  and claiming READY GPUs, renewing proxyToken on jobs running over 50 minutes,
+  tracking user-negotiated tasks with mandatory ETA and 5–8 minute heartbeats
+  in the Colab Task Pool, and safely releasing or stopping GPUs when finished.
+---
+
+# Colab GPU Agent Collaboration Protocol (`agy-colab`)
+
+Follow this protocol whenever you allocate, run jobs on, monitor, or release Google Colab GPUs through the `agy-colab` MCP server.
+
+## Tool Quick Reference
+
+| Tool | Purpose | Key Inputs |
+| :--- | :--- | :--- |
+| `colab_open_panel` | Open or refresh the Colab GPU side pane / global UI | *(none)* |
+| `colab_status` | Live CU balances, burn rate, active GPUs, VRAM/GPU util, `[READY/待用]`, `[GHOST]` | `accountId?` |
+| `colab_discover_ready_cards` | List pre-allocated `READY` GPUs available to claim | `minVramGb?`, `accountId?` |
+| `colab_claim_card` | Atomically claim a `READY` GPU (`ready -> in_use`) and get proxy credentials | `owner` **(req)**, `endpoint?`, `sessionName?`, `minVramGb?`, `note?` |
+| `colab_refresh_card_token` | Renew an expiring runtime `proxyToken` without stopping the GPU | `endpoint` **(req)**, `accountId?` |
+| `colab_release_card` | Return your GPU to `READY` standby or stop/unassign billing completely | `endpoint` **(req)**, `action?: "ready" \| "stop"` |
+| `colab_task_create` | Drop a user-negotiated task into the read-only Task Pool | `title` **(req)**, `estimatedMinutes` **(req > 0)**, `estimatedFinishAt?`, `steps?`, `assignedEndpoint?` |
+| `colab_task_update` | Send progress heartbeat, update steps, and dynamically revise ETA | `id` **(req)**, `status?`, `progress?`, `statusText?`, `estimatedMinutes?`, `estimatedFinishAt?`, `stepUpdates?` |
+| `colab_task_list` | Inspect tasks currently in the Task Pool | `status?: "queued" \| "running" \| "done" \| "failed"` |
+| `colab_task_remove` | Remove a cancelled or obsolete task | `id` **(req)** |
+
+---
+
+## End-to-End Workflow
+
+### 1. Check Status & Discover Ready GPUs
+
+1. Call `colab_status` to inspect account CU balances, current hourly burn, active runtimes, and any `[GHOST]` or idle alerts.
+2. Call `colab_discover_ready_cards` (pass `minVramGb` when your workload needs a minimum VRAM tier, e.g. `24`, `40`, `80`, or `96`) to see pre-allocated `READY` (待用) cards.
+3. If no suitable `READY` GPU is available:
+   - Tell the user what VRAM/GPU spec is needed and invite them to grab one in the Colab GPU panel (call `colab_open_panel` if helpful so they can use **⚡ 抢卡**).
+   - Do **not** attempt to hijack an `in_use` GPU owned by another Agent or user session.
+
+### 2. Claim a Ready GPU
+
+Call `colab_claim_card` to atomically claim a `READY` card and mark it `in_use`:
+
+```json
+{
+  "endpoint": "m-s-xxxxxxxx",
+  "owner": "video-render-agent",
+  "note": "EP09 60s rendering pipeline"
+}
+```
+
+- Always pass a clear, identifiable `owner` (your Agent/task name) and concise `note`.
+- If you omit `endpoint` and `sessionName`, `colab_claim_card` picks the smallest `READY` GPU satisfying `minVramGb`.
+- Record the returned `card` connection fields in working memory (never print raw tokens to chat or task notes): `endpoint`, `sessionName`, `accountId`, `accountLabel`, `accelerator`, `vramTotalGb`, `proxyUrl`, `proxyToken`, `tokenExpiresInSeconds`, and `legacyConfigDir`.
+- **Conflict handling**: Claiming is atomic. If another Agent claimed the card first, `colab_claim_card` throws a conflict error — re-run `colab_discover_ready_cards` and pick another card (or report to the user if none remain).
+
+### 3. Drop Negotiated Tasks into the Read-Only Task Pool (Mandatory ETA)
+
+The panel's Task Pool is a **read-only live tracker for the user**. Only create tasks that have been **negotiated and agreed with the user** (check `colab_task_list` first to avoid duplicates).
+
+```json
+{
+  "id": "ep09-render",
+  "title": "EP09 60s 短片渲染",
+  "sourceAgent": "video-render-agent",
+  "summary": "音频预处理 + 主体扩散渲染 + 合成回传",
+  "status": "running",
+  "statusText": "已认领 G4 96G，开始第 1 步音频预处理",
+  "assignedEndpoint": "m-s-xxxxxxxx",
+  "assignedGpu": "G4 96G",
+  "accountLabel": "cinema",
+  "estimatedMinutes": 45,
+  "steps": [
+    { "id": "s1", "name": "音频预处理", "status": "running", "estMinutes": 10 },
+    { "id": "s2", "name": "主体渲染", "status": "pending", "minVramGb": 80, "estMinutes": 30 },
+    { "id": "s3", "name": "合成与回传", "status": "pending", "estMinutes": 5 }
+  ]
+}
+```
+
+Rules for `colab_task_create`:
+- **ETA is mandatory**: You **must** provide a positive `estimatedMinutes` (and optionally a valid ISO 8601 `estimatedFinishAt` if you have a fixed deadline/timestamp; malformed timestamps are rejected).
+- **Per-step estimates**: Include `estMinutes` on `steps` whenever a task has multiple phases so the user can see where time is spent.
+- **Bind the GPU endpoint**: Always set `assignedEndpoint` (matching the claimed `card.endpoint`) as soon as a card is claimed, so the idle-burn watchdog links your task heartbeats to that GPU.
+- Re-calling `colab_task_create` with the same `id` upserts cleanly without erasing `createdAt` or existing ETA unless new ETA fields are supplied.
+
+### 4. Heartbeat Progress & Dynamically Revise ETA Every 5–8 Minutes
+
+During any GPU job lasting more than a few minutes, call `colab_task_update` every **5–8 minutes** (and at every step transition):
+
+```json
+{
+  "id": "ep09-render",
+  "progress": 55,
+  "statusText": "主体渲染 6/10 镜完成 · 平均 3.2m/镜",
+  "estimatedMinutes": 18,
+  "stepUpdates": [
+    { "id": "s1", "status": "done", "note": "已回传" },
+    { "id": "s2", "status": "running", "assignedGpu": "G4 96G", "note": "6/10 镜" }
+  ]
+}
+```
+
+Why this heartbeat cadence is critical:
+- **Prevents false `IDLE_BURN` alerts**: The `agy-colab` telemetry watchdog treats a GPU with a bound `running` task whose `updatedAt` is `< 10 minutes` old as actively managed. CPU-bound preprocessing, dataset uploads, model downloads, or steady-VRAM inference steps (`vram_resident`) will falsely trigger idle-burn warnings if you go silent for >10 minutes.
+- **Keeps ETA honest**: Whenever real throughput is slower or faster than initially assumed, pass updated `estimatedMinutes` (remaining duration — auto-recalculates `estimatedFinishAt` for `running` tasks) or an explicit ISO 8601 `estimatedFinishAt`.
+- **Progress preservation**: Updating only `note` / `assignedGpu` / `estMinutes` in `stepUpdates` without changing a step's `status` preserves your fine-grained `progress` value.
+
+### 5. Renew `proxyToken` on Long-Running Jobs (>50 Minutes)
+
+Colab runtime proxy tokens typically expire after **~60 minutes** (`tokenExpiresInSeconds` ≈ `3600`).
+
+- For any job expected to run **>50 minutes** (or whenever remaining token lifetime drops to **<= 10 minutes**, or immediately upon a proxy `401` / `403` error):
+  1. Call `colab_refresh_card_token` with `{ "endpoint": "<your-endpoint>" }` (and `accountId` if known).
+  2. Replace your client's `proxyToken` (and `proxyUrl` if changed) with the freshly returned values and track the new `tokenExpiresInSeconds`.
+- Do **not** stop or re-allocate the runtime just because a proxy token expired — `colab_refresh_card_token` renews access to the same live GPU runtime without interrupting running kernels or losing VRAM/disk state.
+
+### 6. Finalize the Task & Release or Stop the GPU
+
+When the workload completes (or terminates on an unrecoverable error):
+
+1. **Close out the Task Pool entry** via `colab_task_update`:
+   - On success: set `status: "done"`, `progress: 100`, final `statusText`, mark steps `done`, and clear GPU binding (`assignedEndpoint: null`, `assignedGpu: null`).
+   - On failure: set `status: "failed"`, record the exact error in `statusText` and the failed step's `note`, and clear GPU binding if you are releasing the card.
+2. **Release or stop the GPU** via `colab_release_card`:
+   - **Default when all GPU work is finished — stop billing**:
+     ```json
+     { "endpoint": "m-s-xxxxxxxx", "action": "stop" }
+     ```
+     Verify the response reports `stopped: true` (if not, retry or alert the user immediately so the GPU does not keep burning CU).
+   - **Return to `READY` standby ONLY when appropriate**:
+     ```json
+     { "endpoint": "m-s-xxxxxxxx", "action": "ready" }
+     ```
+     Use `action: "ready"` only when another queued Agent/task will claim the GPU immediately or when the user explicitly asked to keep the GPU warm. Note that `READY` cards **still burn CU** and trigger `ready_timeout` alerts after 20–30 minutes.
+
+---
+
+## Safety Rules (Non-Negotiable)
+
+1. **Never kill, stop, or steal another Agent's `in_use` GPU.** Only call `colab_release_card` on endpoints you claimed yourself (or an endpoint the user explicitly asked you to stop after confirming its owner via `colab_status`).
+2. **Respect claim atomicity.** Never force-use a GPU whose `colab_claim_card` failed with a conflict error.
+3. **Report errors and overruns honestly.** Never fake progress, suppress CUDA/OOM/network errors, or leave stale optimistic ETAs in the Task Pool. Mark failed steps `failed` with real diagnostics and revise `estimatedMinutes` / `estimatedFinishAt` promptly when a run slips.
+4. **Never leak credentials.** Never paste `proxyToken`, OAuth `refresh_token`, or `client_secret` into `statusText`, `note`, `summary`, or user-visible output.
+5. **Never leave finished GPUs burning.** Always pair task completion or cancellation with an explicit `colab_release_card` (`stop` unless handoff/standby was explicitly requested) and confirm stop verification succeeded.

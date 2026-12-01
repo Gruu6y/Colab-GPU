@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: GitHub Discussions — Q&A, Ideas & Workflows / 社区问答与玩法交流
+    url: https://github.com/Gruu6y/Colab-GPU/discussions
+    about: Ask usage questions, share multi-account proxy routing tips, or brainstorm workflows here. / 日常使用交流、多账号代理方案讨论请移步 Discussions。
+  - name: Roadmap & Harness Support Matrix / 路线图与宿主适配矩阵
+    url: https://github.com/Gruu6y/Colab-GPU/blob/main/docs/ROADMAP.md
+    about: Temporarily Antigravity-first in v1.0.0 — open a Harness Request Issue anytime and we will add your harness promptly! / 当前暂时仅支持 Antigravity，如需支持其他 Harness 请直接提 Issue！

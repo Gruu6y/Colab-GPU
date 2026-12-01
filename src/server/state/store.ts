@@ -1,0 +1,1392 @@
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import type { ProxyNodeConfig, ProxyPoolStrategy } from '../net/proxy-pool.js';
+import {
+  addManualCreditBatch,
+  applyBalanceObservation,
+  summarizeExpiringBatch,
+  type AccountLedgerRecord,
+  type BalanceObservationOptions,
+  type CreditBatch,
+  type ExpiringBatchSummary,
+} from './balance-ledger.js';
+
+export type { ProxyNodeConfig, ProxyPoolStrategy };
+export type UiMode = 'live';
+export type GpuStrategy = 'worry_free' | 'economy';
+export type TaskUrgency = 'urgent' | 'normal' | 'relaxed';
+
+export interface PluginConfig {
+  proxyUrl: string;
+  proxyEnabled: boolean;
+  proxyPool: ProxyNodeConfig[];
+  proxyPoolStrategy: ProxyPoolStrategy;
+  uiMode: UiMode;
+  pollIntervalSec: number;
+  idleAlertMinutes: number;
+  defaultStrategy: GpuStrategy;
+  defaultUrgency: TaskUrgency;
+}
+
+export interface AccountMeta {
+  id: string;
+  label: string;
+  email: string;
+  note?: string;
+  tierTag?: string;
+  source: 'oauth' | 'imported';
+  legacySessionsPath?: string;
+  legacyAdcPath?: string;
+  createdAt: string;
+}
+
+export interface AccountCredentials {
+  type: 'authorized_user';
+  client_id: string;
+  client_secret: string;
+  refresh_token: string;
+  quota_project_id?: string;
+}
+
+export type LeaseState = 'ready' | 'in_use';
+
+export interface LeaseEntry {
+  owner: string;
+  note: string;
+  state?: LeaseState;
+  sessionName?: string;
+  accountId?: string;
+  accelerator?: string;
+  machineShape?: 'High-RAM' | 'Standard';
+  vramGb?: number | null;
+  snoozeUntil?: string | null;
+  readySince?: string;
+  createdAt?: string;
+  updatedAt: string;
+}
+
+export type TaskStatus = 'queued' | 'running' | 'done' | 'failed';
+export type TaskStepStatus = 'pending' | 'running' | 'done' | 'failed';
+
+export interface PoolTaskStep {
+  id: string;
+  name: string;
+  status: TaskStepStatus;
+  note?: string;
+  minVramGb?: number;
+  assignedGpu?: string;
+  estMinutes?: number;
+}
+
+export interface PoolTask {
+  id: string;
+  title: string;
+  summary?: string;
+  sourceAgent?: string;
+  status: TaskStatus;
+  progress: number;
+  statusText?: string;
+  assignedEndpoint?: string;
+  assignedGpu?: string;
+  accountLabel?: string;
+  estimatedMinutes?: number;
+  estimatedFinishAt?: string;
+  steps: PoolTaskStep[];
+  createdAt: string;
+  startedAt?: string;
+  updatedAt: string;
+  finishedAt?: string;
+}
+
+export interface PoolTaskStepInput {
+  id?: string;
+  name: string;
+  status?: TaskStepStatus;
+  note?: string;
+  minVramGb?: number;
+  assignedGpu?: string;
+  estMinutes?: number;
+}
+
+export interface UpsertTaskInput {
+  id?: string;
+  title: string;
+  summary?: string;
+  sourceAgent?: string;
+  status?: TaskStatus;
+  progress?: number;
+  statusText?: string;
+  assignedEndpoint?: string;
+  assignedGpu?: string;
+  accountLabel?: string;
+  estimatedMinutes?: number;
+  estimatedFinishAt?: string;
+  steps?: PoolTaskStepInput[];
+}
+
+export interface TaskStepPatch {
+  id?: string;
+  index?: number;
+  name?: string;
+  status?: TaskStepStatus;
+  note?: string;
+  assignedGpu?: string;
+  estMinutes?: number;
+}
+
+export interface UpdateTaskPatch {
+  title?: string;
+  summary?: string;
+  sourceAgent?: string;
+  status?: TaskStatus;
+  progress?: number;
+  statusText?: string;
+  assignedEndpoint?: string | null;
+  assignedGpu?: string | null;
+  accountLabel?: string | null;
+  estimatedMinutes?: number;
+  estimatedFinishAt?: string;
+  steps?: PoolTaskStepInput[];
+  stepUpdates?: TaskStepPatch[];
+}
+
+const MAX_STORED_TASKS = 50;
+
+const TASK_STATUS_ORDER: Record<TaskStatus, number> = {
+  running: 0,
+  queued: 1,
+  failed: 2,
+  done: 3,
+};
+
+function clampProgress(value: number): number {
+  return Math.max(0, Math.min(100, Math.round(value)));
+}
+
+function normalizeOptionalString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed || undefined;
+}
+
+function normalizePositiveMinutes(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    return undefined;
+  }
+  return Math.max(1, Math.round(value));
+}
+
+function normalizeIsoTimestamp(value: unknown, fieldName = 'estimatedFinishAt'): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'string') {
+    throw new Error(`${fieldName} 格式无效，请提供合法 ISO 8601 时间`);
+  }
+  const clean = value.trim();
+  if (!clean) return undefined;
+  const ms = Date.parse(clean);
+  if (!Number.isFinite(ms)) {
+    throw new Error(`${fieldName} 格式无效，请提供合法 ISO 8601 时间`);
+  }
+  return new Date(ms).toISOString();
+}
+
+function resolveTaskEta(params: {
+  nowMs: number;
+  nextStatus: TaskStatus;
+  incomingMinutes?: number;
+  incomingFinishAt?: string;
+  existingMinutes?: number;
+  existingFinishAt?: string;
+  requireEta: boolean;
+}): { estimatedMinutes?: number; estimatedFinishAt?: string } {
+  const { nowMs, nextStatus, incomingMinutes, incomingFinishAt, existingMinutes, existingFinishAt, requireEta } =
+    params;
+
+  if (incomingFinishAt !== undefined) {
+    const derivedMinutes = Math.round((Date.parse(incomingFinishAt) - nowMs) / 60_000);
+    const estimatedMinutes =
+      incomingMinutes ?? existingMinutes ?? (derivedMinutes > 0 ? derivedMinutes : undefined);
+    return {
+      ...(estimatedMinutes !== undefined ? { estimatedMinutes } : {}),
+      estimatedFinishAt: incomingFinishAt,
+    };
+  }
+
+  if (incomingMinutes !== undefined) {
+    const estimatedFinishAt =
+      nextStatus === 'running'
+        ? new Date(nowMs + incomingMinutes * 60_000).toISOString()
+        : nextStatus === 'queued'
+          ? undefined
+          : existingFinishAt;
+    return {
+      estimatedMinutes: incomingMinutes,
+      ...(estimatedFinishAt !== undefined ? { estimatedFinishAt } : {}),
+    };
+  }
+
+  if (requireEta) {
+    throw new Error('必须上报预估完成时间（请提供正数 estimatedMinutes 或合法 ISO 时间 estimatedFinishAt）');
+  }
+
+  const estimatedMinutes = existingMinutes;
+  const estimatedFinishAt =
+    nextStatus === 'running' && !existingFinishAt && estimatedMinutes !== undefined
+      ? new Date(nowMs + estimatedMinutes * 60_000).toISOString()
+      : existingFinishAt;
+
+  return {
+    ...(estimatedMinutes !== undefined ? { estimatedMinutes } : {}),
+    ...(estimatedFinishAt !== undefined ? { estimatedFinishAt } : {}),
+  };
+}
+
+function inferStatusFromSteps(steps: PoolTaskStep[], fallback: TaskStatus): TaskStatus {
+  if (steps.length === 0) return fallback;
+  if (steps.some((s) => s.status === 'failed')) return 'failed';
+  if (steps.every((s) => s.status === 'done')) return 'done';
+  if (steps.some((s) => s.status === 'running' || s.status === 'done')) return 'running';
+  return fallback;
+}
+
+function computeProgressFromSteps(steps: PoolTaskStep[], status: TaskStatus, fallback = 0): number {
+  if (status === 'done') return 100;
+  if (steps.length > 0) {
+    const doneCount = steps.filter((s) => s.status === 'done').length;
+    const runningCount = steps.filter((s) => s.status === 'running').length;
+    if (doneCount === steps.length) return 100;
+    return Math.min(99, Math.round(((doneCount + runningCount * 0.4) / steps.length) * 100));
+  }
+  if (status === 'running') {
+    return fallback > 0 ? clampProgress(fallback) : 10;
+  }
+  return clampProgress(fallback);
+}
+
+function normalizeSteps(steps?: PoolTaskStepInput[]): PoolTaskStep[] {
+  if (!Array.isArray(steps)) return [];
+  return steps.map((s, idx) => {
+    const note = normalizeOptionalString(s.note);
+    const assignedGpu = normalizeOptionalString(s.assignedGpu);
+    const minVramGb =
+      typeof s.minVramGb === 'number' && Number.isFinite(s.minVramGb) && s.minVramGb > 0
+        ? Math.round(s.minVramGb)
+        : undefined;
+    const estMinutes = normalizePositiveMinutes(s.estMinutes);
+    const status: TaskStepStatus =
+      s.status === 'pending' || s.status === 'running' || s.status === 'done' || s.status === 'failed'
+        ? s.status
+        : 'pending';
+    return {
+      id: normalizeOptionalString(s.id) || `step-${idx + 1}`,
+      name: normalizeOptionalString(s.name) || `步骤 ${idx + 1}`,
+      status,
+      ...(note !== undefined ? { note } : {}),
+      ...(minVramGb !== undefined ? { minVramGb } : {}),
+      ...(assignedGpu !== undefined ? { assignedGpu } : {}),
+      ...(estMinutes !== undefined ? { estMinutes } : {}),
+    };
+  });
+}
+
+function parseTimestampMs(iso?: string): number {
+  if (!iso) return 0;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function compareTasks(a: PoolTask, b: PoolTask): number {
+  const rankDiff = (TASK_STATUS_ORDER[a.status] ?? 9) - (TASK_STATUS_ORDER[b.status] ?? 9);
+  if (rankDiff !== 0) return rankDiff;
+  return parseTimestampMs(b.updatedAt) - parseTimestampMs(a.updatedAt);
+}
+
+function sortAndPruneTasks(tasks: PoolTask[]): PoolTask[] {
+  if (tasks.length <= MAX_STORED_TASKS) {
+    return [...tasks].sort(compareTasks);
+  }
+  const active = tasks.filter((t) => t.status === 'running' || t.status === 'queued');
+  if (active.length >= MAX_STORED_TASKS) {
+    return [...active].sort(compareTasks);
+  }
+  const finished = tasks
+    .filter((t) => t.status === 'done' || t.status === 'failed')
+    .sort((a, b) => parseTimestampMs(b.updatedAt) - parseTimestampMs(a.updatedAt))
+    .slice(0, MAX_STORED_TASKS - active.length);
+  return [...active, ...finished].sort(compareTasks);
+}
+
+export function resolveDataDir(): string {
+  const envDir = (process.env.AGY_COLAB_DATA_DIR || '').trim();
+  if (envDir && !envDir.includes('${')) {
+    return envDir;
+  }
+  return path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-colab');
+}
+
+export function probeTcpPort(host: string, port: number, timeoutMs = 300): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = net.createConnection({ host, port });
+    let settled = false;
+    const done = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(ok);
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once('connect', () => done(true));
+    socket.once('timeout', () => done(false));
+    socket.once('error', () => done(false));
+  });
+}
+
+function readJsonSafe<T>(filePath: string): T | null {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    return JSON.parse(fs.readFileSync(filePath, 'utf8')) as T;
+  } catch {
+    return null;
+  }
+}
+
+let atomicTmpSeq = 0;
+const RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
+function sleepSyncMs(ms: number): void {
+  if (ms <= 0) return;
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    const until = Date.now() + ms;
+    while (Date.now() < until) {
+      // fallback busy wait when SharedArrayBuffer is unavailable
+    }
+  }
+}
+
+export function writeJsonAtomic(filePath: string, data: unknown, options?: { mode?: number }): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${++atomicTmpSeq}.tmp`;
+  const payload = JSON.stringify(data, null, 2) + '\n';
+  fs.writeFileSync(tmpPath, payload, {
+    encoding: 'utf8',
+    ...(options?.mode !== undefined ? { mode: options.mode } : {}),
+  });
+
+  const maxRetries = 5;
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    try {
+      fs.renameSync(tmpPath, filePath);
+      if (options?.mode !== undefined) {
+        try {
+          fs.chmodSync(filePath, options.mode);
+        } catch {
+          // Windows may ignore POSIX permission bits
+        }
+      }
+      return;
+    } catch (err) {
+      lastErr = err;
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code && RETRYABLE_RENAME_CODES.has(code) && attempt < maxRetries) {
+        sleepSyncMs(15 * (attempt + 1));
+        continue;
+      }
+      break;
+    }
+  }
+
+  // Fallback on persistent Windows EPERM/EBUSY/EACCES rename lock
+  const lastCode = (lastErr as NodeJS.ErrnoException | undefined)?.code;
+  if (lastCode && RETRYABLE_RENAME_CODES.has(lastCode)) {
+    try {
+      fs.writeFileSync(filePath, payload, {
+        encoding: 'utf8',
+        ...(options?.mode !== undefined ? { mode: options.mode } : {}),
+      });
+      if (options?.mode !== undefined) {
+        try {
+          fs.chmodSync(filePath, options.mode);
+        } catch {
+          // Windows may ignore POSIX permission bits
+        }
+      }
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // best-effort tmp cleanup
+      }
+      return;
+    } catch {
+      // fall through to cleanup and rethrow
+    }
+  }
+
+  try {
+    if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+  } catch {
+    // best-effort tmp cleanup
+  }
+  throw lastErr;
+}
+
+function fnv1a32(input: string): number {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return hash >>> 0;
+}
+
+function maskProxyUrlForError(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.username || parsed.password) {
+        const auth = parsed.password ? '***:***' : '***';
+        const suffix =
+          parsed.pathname === '/' && !parsed.search && !parsed.hash
+            ? ''
+            : `${parsed.pathname}${parsed.search}${parsed.hash}`;
+        return `${parsed.protocol}//${auth}@${parsed.host}${suffix}`;
+      }
+    } catch {
+      // fall through
+    }
+  }
+  return trimmed.replace(/(\/\/|^)([^/\s]+)@/g, '$1***@');
+}
+
+function validateProxyUrlStrict(
+  raw: string
+): { ok: true; normalized: string } | { ok: false; error: string } {
+  if (typeof raw !== 'string') {
+    return {
+      ok: false,
+      error: '代理地址必须为字符串，请输入以 http:// 或 https:// 开头的完整地址（如 http://127.0.0.1:7897）',
+    };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return {
+      ok: false,
+      error: '代理地址不能为空，请输入以 http:// 或 https:// 开头的完整地址（如 http://127.0.0.1:7897）',
+    };
+  }
+  if (/[\s\u0000-\u001F\u007F]/.test(trimmed)) {
+    return {
+      ok: false,
+      error: '代理地址包含非法空白或控制字符，请检查输入',
+    };
+  }
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
+    return {
+      ok: false,
+      error: '代理地址缺少协议前缀，不能仅填写 host:port，请以 http:// 或 https:// 开头（例如 http://127.0.0.1:7897）',
+    };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return {
+      ok: false,
+      error: '代理地址格式无效，请检查主机名、端口或凭据格式（例如 http://127.0.0.1:7897）',
+    };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    const scheme = parsed.protocol.replace(/:$/, '') || 'unknown';
+    return {
+      ok: false,
+      error: `不支持的代理协议 "${scheme}://"，仅支持 http:// 或 https:// 代理`,
+    };
+  }
+  if (!parsed.hostname) {
+    return {
+      ok: false,
+      error: '代理地址缺少有效主机名（例如 http://127.0.0.1:7897）',
+    };
+  }
+  if (parsed.port === '0') {
+    return {
+      ok: false,
+      error: '代理端口号无效，端口必须在 1-65535 之间',
+    };
+  }
+  const normalized =
+    parsed.pathname === '/' && !parsed.search && !parsed.hash
+      ? parsed.href.endsWith('/')
+        ? parsed.href.slice(0, -1)
+        : parsed.href
+      : parsed.href;
+  return { ok: true, normalized };
+}
+
+function normalizeProxyPoolNodesLocal(
+  nodes: unknown,
+  options?: { strict?: boolean }
+): ProxyNodeConfig[] {
+  const strict = Boolean(options?.strict);
+  if (!Array.isArray(nodes)) {
+    if (strict && nodes !== undefined && nodes !== null) {
+      throw new Error('代理池配置格式无效，应为代理节点数组');
+    }
+    return [];
+  }
+
+  const out: ProxyNodeConfig[] = [];
+  const seenUrls = new Set<string>();
+  const seenIds = new Set<string>();
+
+  for (let i = 0; i < nodes.length; i += 1) {
+    const item = nodes[i];
+    if (item === null || item === undefined) {
+      if (strict) throw new Error(`代理节点 #${i + 1} 为空`);
+      continue;
+    }
+
+    let rawUrl = '';
+    let rawId = '';
+    let rawName = '';
+    let enabled = true;
+
+    if (typeof item === 'string') {
+      rawUrl = item.trim();
+    } else if (typeof item === 'object') {
+      const rec = item as Record<string, unknown>;
+      rawUrl = typeof rec.url === 'string' ? rec.url.trim() : '';
+      rawId = typeof rec.id === 'string' ? rec.id.trim() : '';
+      rawName = typeof rec.name === 'string' ? rec.name.trim() : '';
+      enabled = typeof rec.enabled === 'boolean' ? rec.enabled : true;
+    } else {
+      if (strict) throw new Error(`代理节点 #${i + 1} 格式无效`);
+      continue;
+    }
+
+    if (!rawUrl) {
+      if (strict) throw new Error(`代理节点 #${i + 1} 缺少代理地址`);
+      continue;
+    }
+
+    const check = validateProxyUrlStrict(rawUrl);
+    if (!check.ok) {
+      if (strict) {
+        const label = rawName || `#${i + 1} (${maskProxyUrlForError(rawUrl)})`;
+        throw new Error(`代理池节点 ${label} 无效：${check.error}`);
+      }
+      continue;
+    }
+
+    if (seenUrls.has(check.normalized)) continue;
+    seenUrls.add(check.normalized);
+
+    const baseId = rawId || `proxy-${fnv1a32(check.normalized).toString(16).padStart(8, '0')}`;
+    let id = baseId;
+    let suffix = 2;
+    while (seenIds.has(id)) {
+      id = `${baseId}-${suffix++}`;
+    }
+    seenIds.add(id);
+
+    let defaultName = maskProxyUrlForError(check.normalized);
+    try {
+      const u = new URL(check.normalized);
+      defaultName = u.host || defaultName;
+    } catch {
+      // keep defaultName
+    }
+    const name = rawName || defaultName;
+
+    out.push({
+      id,
+      name,
+      url: check.normalized,
+      enabled,
+    });
+  }
+  return out;
+}
+
+function normalizeProxyPoolStrategy(value: unknown, fallback: ProxyPoolStrategy = 'per_account'): ProxyPoolStrategy {
+  if (value === 'per_account' || value === 'fastest' || value === 'round_robin') {
+    return value;
+  }
+  return fallback;
+}
+
+function normalizePollIntervalSec(value: unknown, fallback = 30): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  const rounded = Math.round(value);
+  if (rounded === 0) return 0;
+  if (rounded === 10) return 30;
+  return Math.min(300, Math.max(15, rounded));
+}
+
+export class PluginStore {
+  readonly dataDir: string;
+  readonly configPath: string;
+  readonly accountsDir: string;
+  readonly leasesPath: string;
+  readonly ledgerPath: string;
+  readonly tasksPath: string;
+  private initPromise: Promise<void> | null = null;
+  private readonly domainLocks = new Map<string, Promise<void>>();
+
+  constructor(dataDir = resolveDataDir()) {
+    this.dataDir = dataDir;
+    this.configPath = path.join(dataDir, 'config.json');
+    this.accountsDir = path.join(dataDir, 'accounts');
+    this.leasesPath = path.join(dataDir, 'leases.json');
+    this.ledgerPath = path.join(dataDir, 'balance-ledger.json');
+    this.tasksPath = path.join(dataDir, 'tasks.json');
+  }
+
+  private async withDomainLock<T>(domain: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.domainLocks.get(domain) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = prev.then(() => current);
+    this.domainLocks.set(domain, tail);
+
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.domainLocks.get(domain) === tail) {
+        this.domainLocks.delete(domain);
+      }
+    }
+  }
+
+  async ensureInitialized(): Promise<void> {
+    if (this.initPromise) return this.initPromise;
+    this.initPromise = (async () => {
+      fs.mkdirSync(this.accountsDir, { recursive: true });
+      if (!fs.existsSync(this.configPath)) {
+        const envProxy =
+          (process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy || '').trim();
+        let proxyUrl = envProxy;
+        let proxyEnabled = Boolean(envProxy);
+        if (!proxyUrl) {
+          const clashOpen = await probeTcpPort('127.0.0.1', 7897, 300);
+          if (clashOpen) {
+            proxyUrl = 'http://127.0.0.1:7897';
+            proxyEnabled = true;
+          } else {
+            proxyUrl = 'http://127.0.0.1:7897';
+            proxyEnabled = false;
+          }
+        }
+        const initialConfig: PluginConfig = {
+          proxyUrl,
+          proxyEnabled,
+          proxyPool: [],
+          proxyPoolStrategy: 'per_account',
+          uiMode: 'live',
+          pollIntervalSec: 30,
+          idleAlertMinutes: 15,
+          defaultStrategy: 'worry_free',
+          defaultUrgency: 'normal',
+        };
+        writeJsonAtomic(this.configPath, initialConfig);
+      }
+      if (!fs.existsSync(this.leasesPath)) {
+        writeJsonAtomic(this.leasesPath, {});
+      }
+      if (!fs.existsSync(this.ledgerPath)) {
+        writeJsonAtomic(this.ledgerPath, {});
+      }
+      if (!fs.existsSync(this.tasksPath)) {
+        writeJsonAtomic(this.tasksPath, []);
+      }
+    })();
+    return this.initPromise;
+  }
+
+  async getConfig(): Promise<PluginConfig> {
+    await this.ensureInitialized();
+    const raw = readJsonSafe<Partial<PluginConfig>>(this.configPath) || {};
+    return {
+      proxyUrl: typeof raw.proxyUrl === 'string' ? raw.proxyUrl : 'http://127.0.0.1:7897',
+      proxyEnabled: typeof raw.proxyEnabled === 'boolean' ? raw.proxyEnabled : false,
+      proxyPool: normalizeProxyPoolNodesLocal(raw.proxyPool),
+      proxyPoolStrategy: normalizeProxyPoolStrategy(raw.proxyPoolStrategy, 'per_account'),
+      uiMode: 'live',
+      pollIntervalSec: normalizePollIntervalSec(raw.pollIntervalSec, 30),
+      idleAlertMinutes:
+        typeof raw.idleAlertMinutes === 'number' && raw.idleAlertMinutes >= 1 && raw.idleAlertMinutes <= 180
+          ? raw.idleAlertMinutes
+          : 15,
+      defaultStrategy: raw.defaultStrategy === 'economy' ? 'economy' : 'worry_free',
+      defaultUrgency:
+        raw.defaultUrgency === 'urgent' || raw.defaultUrgency === 'relaxed' ? raw.defaultUrgency : 'normal',
+    };
+  }
+
+  async updateConfig(patch: Partial<PluginConfig>): Promise<PluginConfig> {
+    return this.withDomainLock('config', async () => {
+      const current = await this.getConfig();
+
+      let nextProxyUrl = current.proxyUrl;
+      if (typeof patch.proxyUrl === 'string') {
+        const trimmed = patch.proxyUrl.trim();
+        if (trimmed) {
+          const check = validateProxyUrlStrict(trimmed);
+          if (!check.ok) {
+            throw new Error(check.error);
+          }
+          nextProxyUrl = check.normalized;
+        } else {
+          nextProxyUrl = '';
+        }
+      }
+
+      let nextProxyPool = current.proxyPool;
+      if (patch.proxyPool !== undefined) {
+        nextProxyPool = normalizeProxyPoolNodesLocal(patch.proxyPool, { strict: true });
+      }
+
+      let nextPoll = current.pollIntervalSec;
+      if (typeof patch.pollIntervalSec === 'number' && Number.isFinite(patch.pollIntervalSec)) {
+        const rounded = Math.round(patch.pollIntervalSec);
+        nextPoll = rounded === 0 ? 0 : Math.min(300, Math.max(15, rounded));
+      }
+
+      const next: PluginConfig = {
+        proxyUrl: nextProxyUrl,
+        proxyEnabled: typeof patch.proxyEnabled === 'boolean' ? patch.proxyEnabled : current.proxyEnabled,
+        proxyPool: nextProxyPool,
+        proxyPoolStrategy: normalizeProxyPoolStrategy(patch.proxyPoolStrategy, current.proxyPoolStrategy),
+        uiMode: 'live',
+        pollIntervalSec: nextPoll,
+        idleAlertMinutes:
+          typeof patch.idleAlertMinutes === 'number' && Number.isFinite(patch.idleAlertMinutes)
+            ? Math.min(180, Math.max(1, Math.round(patch.idleAlertMinutes)))
+            : current.idleAlertMinutes,
+        defaultStrategy:
+          patch.defaultStrategy === 'economy' || patch.defaultStrategy === 'worry_free'
+            ? patch.defaultStrategy
+            : current.defaultStrategy,
+        defaultUrgency:
+          patch.defaultUrgency === 'urgent' || patch.defaultUrgency === 'normal' || patch.defaultUrgency === 'relaxed'
+            ? patch.defaultUrgency
+            : current.defaultUrgency,
+      };
+      writeJsonAtomic(this.configPath, next);
+      return next;
+    });
+  }
+
+  async listAccounts(): Promise<AccountMeta[]> {
+    await this.ensureInitialized();
+    const entries = fs.readdirSync(this.accountsDir, { withFileTypes: true });
+    const out: AccountMeta[] = [];
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue;
+      const meta = readJsonSafe<AccountMeta>(path.join(this.accountsDir, ent.name, 'meta.json'));
+      if (meta && meta.id) {
+        out.push(meta);
+      }
+    }
+    return out.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  }
+
+  async getAccountMeta(accountId: string): Promise<AccountMeta | null> {
+    await this.ensureInitialized();
+    return readJsonSafe<AccountMeta>(path.join(this.accountsDir, sanitizeId(accountId), 'meta.json'));
+  }
+
+  async getAccountCredentials(accountId: string): Promise<AccountCredentials | null> {
+    await this.ensureInitialized();
+    return readJsonSafe<AccountCredentials>(path.join(this.accountsDir, sanitizeId(accountId), 'credentials.json'));
+  }
+
+  async saveAccount(meta: AccountMeta, creds: AccountCredentials): Promise<AccountMeta> {
+    await this.ensureInitialized();
+    const safeId = sanitizeId(meta.id);
+    return this.withDomainLock(`account:${safeId}`, async () => {
+      const cleanMeta: AccountMeta = { ...meta, id: safeId };
+      const dir = path.join(this.accountsDir, safeId);
+      fs.mkdirSync(dir, { recursive: true });
+      writeJsonAtomic(path.join(dir, 'meta.json'), cleanMeta);
+      writeJsonAtomic(path.join(dir, 'credentials.json'), creds, { mode: 0o600 });
+      return cleanMeta;
+    });
+  }
+
+  async updateAccountMeta(
+    accountId: string,
+    patch: Partial<Pick<AccountMeta, 'label' | 'note' | 'email' | 'tierTag'>>
+  ): Promise<AccountMeta | null> {
+    const safeId = sanitizeId(accountId);
+    return this.withDomainLock(`account:${safeId}`, async () => {
+      const existing = await this.getAccountMeta(safeId);
+      if (!existing) return null;
+      const nextTierTag =
+        patch.tierTag !== undefined ? normalizeOptionalString(patch.tierTag) : existing.tierTag;
+      const next: AccountMeta = {
+        ...existing,
+        label: typeof patch.label === 'string' && patch.label.trim() ? patch.label.trim() : existing.label,
+        note: typeof patch.note === 'string' ? patch.note.trim() : existing.note ?? '',
+        email: typeof patch.email === 'string' && patch.email.trim() ? patch.email.trim() : existing.email,
+        ...(nextTierTag !== undefined ? { tierTag: nextTierTag } : {}),
+      };
+      if (patch.tierTag !== undefined && nextTierTag === undefined) {
+        delete next.tierTag;
+      }
+      writeJsonAtomic(path.join(this.accountsDir, safeId, 'meta.json'), next);
+      return next;
+    });
+  }
+
+  async removeAccount(accountId: string): Promise<boolean> {
+    await this.ensureInitialized();
+    const safeId = sanitizeId(accountId);
+    const removedDir = await this.withDomainLock(`account:${safeId}`, async () => {
+      const dir = path.join(this.accountsDir, safeId);
+      if (!fs.existsSync(dir)) return false;
+      fs.rmSync(dir, { recursive: true, force: true });
+      return true;
+    });
+    if (!removedDir) return false;
+    await this.withDomainLock('ledger', async () => {
+      const ledger = readJsonSafe<Record<string, AccountLedgerRecord>>(this.ledgerPath);
+      if (ledger && safeId in ledger) {
+        delete ledger[safeId];
+        writeJsonAtomic(this.ledgerPath, ledger);
+      }
+    });
+    return true;
+  }
+
+  async recordAccountBalance(
+    accountId: string,
+    currentBalance: number,
+    nowMs = Date.now(),
+    options?: BalanceObservationOptions
+  ): Promise<ExpiringBatchSummary | null> {
+    await this.ensureInitialized();
+    const safeId = sanitizeId(accountId);
+    return this.withDomainLock('ledger', async () => {
+      const ledger = readJsonSafe<Record<string, AccountLedgerRecord>>(this.ledgerPath) || {};
+      const { next, changed } = applyBalanceObservation(ledger[safeId], currentBalance, nowMs, options);
+      if (changed) {
+        ledger[safeId] = next;
+        writeJsonAtomic(this.ledgerPath, ledger);
+      }
+      return summarizeExpiringBatch(next, nowMs);
+    });
+  }
+
+  async addManualBalanceBatch(
+    accountId: string,
+    amountCu: number,
+    grantedAtIso?: string,
+    nowMs = Date.now()
+  ): Promise<{ batch: CreditBatch; summary: ExpiringBatchSummary | null }> {
+    await this.ensureInitialized();
+    const safeId = sanitizeId(accountId);
+    return this.withDomainLock('ledger', async () => {
+      const ledger = readJsonSafe<Record<string, AccountLedgerRecord>>(this.ledgerPath) || {};
+      const { next, batch } = addManualCreditBatch(ledger[safeId], amountCu, grantedAtIso, nowMs);
+      ledger[safeId] = next;
+      writeJsonAtomic(this.ledgerPath, ledger);
+      return {
+        batch,
+        summary: summarizeExpiringBatch(next, nowMs),
+      };
+    });
+  }
+
+  async getAccountExpiringBatch(accountId: string, nowMs = Date.now()): Promise<ExpiringBatchSummary | null> {
+    await this.ensureInitialized();
+    const safeId = sanitizeId(accountId);
+    const ledger = readJsonSafe<Record<string, AccountLedgerRecord>>(this.ledgerPath) || {};
+    return summarizeExpiringBatch(ledger[safeId], nowMs);
+  }
+
+  async getLeases(): Promise<Record<string, LeaseEntry>> {
+    await this.ensureInitialized();
+    return readJsonSafe<Record<string, LeaseEntry>>(this.leasesPath) || {};
+  }
+
+  async updateLease(endpoint: string, owner: string, note = ''): Promise<Record<string, LeaseEntry>> {
+    return this.withDomainLock('leases', async () => {
+      const leases = await this.getLeases();
+      const cleanOwner = owner.trim();
+      const cleanNote = note.trim();
+      const existing = leases[endpoint];
+      if (!cleanOwner && !cleanNote) {
+        delete leases[endpoint];
+      } else {
+        const now = new Date().toISOString();
+        const entry: LeaseEntry = {
+          ...(existing || {}),
+          owner: cleanOwner || 'unassigned',
+          note: cleanNote,
+          state: 'in_use',
+          createdAt: existing?.createdAt || now,
+          updatedAt: now,
+        };
+        delete entry.readySince;
+        if (existing?.state === 'ready') {
+          delete entry.snoozeUntil;
+        }
+        leases[endpoint] = entry;
+      }
+      writeJsonAtomic(this.leasesPath, leases);
+      return leases;
+    });
+  }
+
+  async registerReadyCard(params: {
+    endpoint: string;
+    sessionName: string;
+    accountId: string;
+    accelerator: string;
+    machineShape: 'High-RAM' | 'Standard';
+    vramGb?: number | null;
+    note?: string;
+  }): Promise<LeaseEntry> {
+    return this.withDomainLock('leases', async () => {
+      const leases = await this.getLeases();
+      const now = new Date().toISOString();
+      const entry: LeaseEntry = {
+        owner: '待用 · 等待 Agent 认领',
+        note: params.note ?? '手动抢卡待用',
+        state: 'ready',
+        sessionName: params.sessionName,
+        accountId: params.accountId,
+        accelerator: params.accelerator,
+        machineShape: params.machineShape,
+        vramGb: params.vramGb ?? null,
+        readySince: now,
+        createdAt: leases[params.endpoint]?.createdAt || now,
+        updatedAt: now,
+      };
+      leases[params.endpoint] = entry;
+      writeJsonAtomic(this.leasesPath, leases);
+      return entry;
+    });
+  }
+
+  async claimCard(
+    endpoint: string,
+    owner: string,
+    note?: string,
+    fallbackMeta?: Partial<Pick<LeaseEntry, 'sessionName' | 'accountId' | 'accelerator' | 'machineShape' | 'vramGb'>>
+  ): Promise<LeaseEntry> {
+    return this.withDomainLock('leases', async () => {
+      const leases = await this.getLeases();
+      const existing = leases[endpoint];
+      const now = new Date().toISOString();
+      const cleanOwner = owner.trim() || 'agent';
+      const entry: LeaseEntry = {
+        ...(fallbackMeta || {}),
+        ...(existing || {}),
+        owner: cleanOwner,
+        note: note !== undefined ? note.trim() : existing?.note || '',
+        state: 'in_use',
+        createdAt: existing?.createdAt || now,
+        updatedAt: now,
+      };
+      delete entry.snoozeUntil;
+      delete entry.readySince;
+      leases[endpoint] = entry;
+      writeJsonAtomic(this.leasesPath, leases);
+      return entry;
+    });
+  }
+
+  async claimReadyCard(
+    endpoint: string,
+    owner: string,
+    note?: string,
+    fallbackMeta?: Partial<Pick<LeaseEntry, 'sessionName' | 'accountId' | 'accelerator' | 'machineShape' | 'vramGb'>>
+  ): Promise<LeaseEntry> {
+    return this.withDomainLock('leases', async () => {
+      const leases = await this.getLeases();
+      const existing = leases[endpoint];
+      if (existing?.state === 'in_use') {
+        throw new Error(`卡 ${endpoint} 已被 ${existing.owner} 认领`);
+      }
+      const now = new Date().toISOString();
+      const cleanOwner = owner.trim() || 'agent';
+      const entry: LeaseEntry = {
+        ...(fallbackMeta || {}),
+        ...(existing || {}),
+        owner: cleanOwner,
+        note: note !== undefined ? note.trim() : existing?.note || '',
+        state: 'in_use',
+        createdAt: existing?.createdAt || now,
+        updatedAt: now,
+      };
+      delete entry.snoozeUntil;
+      delete entry.readySince;
+      leases[endpoint] = entry;
+      writeJsonAtomic(this.leasesPath, leases);
+      return entry;
+    });
+  }
+
+  async releaseCardToReady(endpoint: string): Promise<LeaseEntry | null> {
+    return this.withDomainLock('leases', async () => {
+      const leases = await this.getLeases();
+      const existing = leases[endpoint];
+      if (!existing) return null;
+      const now = new Date().toISOString();
+      const entry: LeaseEntry = {
+        ...existing,
+        owner: '待用 · 等待 Agent 认领',
+        state: 'ready',
+        readySince: now,
+        updatedAt: now,
+      };
+      delete entry.snoozeUntil;
+      leases[endpoint] = entry;
+      writeJsonAtomic(this.leasesPath, leases);
+      return entry;
+    });
+  }
+
+  async setLeaseSnooze(
+    endpoint: string,
+    snoozeMinutes: number | null,
+    fallbackMeta?: Partial<Pick<LeaseEntry, 'owner' | 'sessionName' | 'accountId'>>
+  ): Promise<{ snoozeUntil: string | null; lease: LeaseEntry | null }> {
+    return this.withDomainLock('leases', async () => {
+      const leases = await this.getLeases();
+      const existing = leases[endpoint];
+      const nowIso = new Date().toISOString();
+      const preservedReadySince =
+        existing?.state === 'ready'
+          ? existing.readySince || existing.createdAt || existing.updatedAt
+          : existing?.readySince;
+
+      if (typeof snoozeMinutes === 'number' && Number.isFinite(snoozeMinutes) && snoozeMinutes > 0) {
+        const snoozeUntil = new Date(Date.now() + Math.round(snoozeMinutes) * 60_000).toISOString();
+        const cleanSession = fallbackMeta?.sessionName?.trim();
+        const cleanAccount = fallbackMeta?.accountId?.trim();
+        const entry: LeaseEntry = {
+          ...(existing || {}),
+          owner: existing?.owner || fallbackMeta?.owner?.trim() || '手动保留',
+          note: existing?.note || '',
+          ...(cleanSession && !existing?.sessionName ? { sessionName: cleanSession } : {}),
+          ...(cleanAccount && !existing?.accountId ? { accountId: cleanAccount } : {}),
+          ...(preservedReadySince ? { readySince: preservedReadySince } : {}),
+          snoozeUntil,
+          createdAt: existing?.createdAt || nowIso,
+          updatedAt: nowIso,
+        };
+        leases[endpoint] = entry;
+        writeJsonAtomic(this.leasesPath, leases);
+        return { snoozeUntil, lease: entry };
+      }
+
+      if (existing) {
+        const nextEntry: LeaseEntry = {
+          ...existing,
+          ...(preservedReadySince ? { readySince: preservedReadySince } : {}),
+          updatedAt: nowIso,
+        };
+        delete nextEntry.snoozeUntil;
+        leases[endpoint] = nextEntry;
+        writeJsonAtomic(this.leasesPath, leases);
+        return { snoozeUntil: null, lease: nextEntry };
+      }
+
+      return { snoozeUntil: null, lease: null };
+    });
+  }
+
+  async removeLease(endpoint: string): Promise<void> {
+    await this.withDomainLock('leases', async () => {
+      const leases = await this.getLeases();
+      if (endpoint in leases) {
+        delete leases[endpoint];
+        writeJsonAtomic(this.leasesPath, leases);
+      }
+    });
+  }
+
+  async pruneMissingLeases(accountId: string, activeEndpoints: Set<string>): Promise<number> {
+    return this.withDomainLock('leases', async () => {
+      const leases = await this.getLeases();
+      const safeId = sanitizeId(accountId);
+      let removed = 0;
+      for (const [endpoint, entry] of Object.entries(leases)) {
+        if (!entry || !entry.accountId) continue;
+        const matchesAccount = entry.accountId === accountId || sanitizeId(entry.accountId) === safeId;
+        if (matchesAccount && !activeEndpoints.has(endpoint)) {
+          delete leases[endpoint];
+          removed += 1;
+        }
+      }
+      if (removed > 0) {
+        writeJsonAtomic(this.leasesPath, leases);
+      }
+      return removed;
+    });
+  }
+
+  private async readAllTasksRaw(): Promise<PoolTask[]> {
+    await this.ensureInitialized();
+    const raw = readJsonSafe<unknown>(this.tasksPath);
+    if (!Array.isArray(raw)) return [];
+    return raw.filter((item): item is PoolTask => Boolean(item && typeof item === 'object' && typeof (item as PoolTask).id === 'string'));
+  }
+
+  async listTasks(status?: TaskStatus): Promise<PoolTask[]> {
+    const sorted = sortAndPruneTasks(await this.readAllTasksRaw());
+    if (!status) return sorted;
+    return sorted.filter((t) => t.status === status);
+  }
+
+  async getTask(id: string): Promise<PoolTask | null> {
+    const cleanId = id.trim();
+    if (!cleanId) return null;
+    const tasks = await this.readAllTasksRaw();
+    return tasks.find((t) => t.id === cleanId) ?? null;
+  }
+
+  async upsertTask(input: UpsertTaskInput): Promise<PoolTask> {
+    return this.withDomainLock('tasks', async () => {
+      const cleanTitle = input.title.trim();
+      if (!cleanTitle) {
+        throw new Error('任务标题不能为空');
+      }
+      const existingList = await this.readAllTasksRaw();
+      const id =
+        normalizeOptionalString(input.id) ||
+        `task-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      const existing = existingList.find((t) => t.id === id);
+      const nowMs = Date.now();
+      const now = new Date(nowMs).toISOString();
+
+      const steps =
+        input.steps !== undefined ? normalizeSteps(input.steps) : existing ? existing.steps.map((s) => ({ ...s })) : [];
+
+      const inferredStatus = inferStatusFromSteps(steps, existing?.status ?? 'queued');
+      const status: TaskStatus = input.status ?? inferredStatus;
+
+      const eta = resolveTaskEta({
+        nowMs,
+        nextStatus: status,
+        incomingMinutes: normalizePositiveMinutes(input.estimatedMinutes),
+        incomingFinishAt: normalizeIsoTimestamp(input.estimatedFinishAt),
+        existingMinutes: existing?.estimatedMinutes,
+        existingFinishAt: existing?.estimatedFinishAt,
+        requireEta: !existing,
+      });
+
+      const progress =
+        typeof input.progress === 'number' && Number.isFinite(input.progress)
+          ? clampProgress(input.progress)
+          : status === 'done'
+            ? 100
+            : existing && input.steps === undefined && status === existing.status
+              ? clampProgress(existing.progress)
+              : computeProgressFromSteps(steps, status, existing?.progress ?? 0);
+
+      const summary = input.summary !== undefined ? normalizeOptionalString(input.summary) : existing?.summary;
+      const sourceAgent =
+        input.sourceAgent !== undefined ? normalizeOptionalString(input.sourceAgent) : existing?.sourceAgent;
+      const statusText =
+        input.statusText !== undefined ? normalizeOptionalString(input.statusText) : existing?.statusText;
+      const assignedEndpoint =
+        input.assignedEndpoint !== undefined
+          ? normalizeOptionalString(input.assignedEndpoint)
+          : existing?.assignedEndpoint;
+      const assignedGpu =
+        input.assignedGpu !== undefined ? normalizeOptionalString(input.assignedGpu) : existing?.assignedGpu;
+      const accountLabel =
+        input.accountLabel !== undefined ? normalizeOptionalString(input.accountLabel) : existing?.accountLabel;
+
+      const startedAt = existing?.startedAt || (status === 'running' ? now : undefined);
+      const finishedAt = status === 'done' || status === 'failed' ? existing?.finishedAt || now : undefined;
+
+      const task: PoolTask = {
+        id,
+        title: cleanTitle,
+        ...(summary !== undefined ? { summary } : {}),
+        ...(sourceAgent !== undefined ? { sourceAgent } : {}),
+        status,
+        progress,
+        ...(statusText !== undefined ? { statusText } : {}),
+        ...(assignedEndpoint !== undefined ? { assignedEndpoint } : {}),
+        ...(assignedGpu !== undefined ? { assignedGpu } : {}),
+        ...(accountLabel !== undefined ? { accountLabel } : {}),
+        ...(eta.estimatedMinutes !== undefined ? { estimatedMinutes: eta.estimatedMinutes } : {}),
+        ...(eta.estimatedFinishAt !== undefined ? { estimatedFinishAt: eta.estimatedFinishAt } : {}),
+        steps,
+        createdAt: existing?.createdAt || now,
+        ...(startedAt !== undefined ? { startedAt } : {}),
+        updatedAt: now,
+        ...(finishedAt !== undefined ? { finishedAt } : {}),
+      };
+
+      const nextList = sortAndPruneTasks([...existingList.filter((t) => t.id !== id), task]);
+      writeJsonAtomic(this.tasksPath, nextList);
+      return task;
+    });
+  }
+
+  async updateTask(id: string, patch: UpdateTaskPatch): Promise<PoolTask | null> {
+    return this.withDomainLock('tasks', async () => {
+      const cleanId = id.trim();
+      if (!cleanId) return null;
+      const existingList = await this.readAllTasksRaw();
+      const existing = existingList.find((t) => t.id === cleanId);
+      if (!existing) return null;
+
+      const nowMs = Date.now();
+      const now = new Date(nowMs).toISOString();
+      let steps =
+        patch.steps !== undefined ? normalizeSteps(patch.steps) : existing.steps.map((s) => ({ ...s }));
+
+      const stepsReplaced = patch.steps !== undefined;
+      let stepStatusChanged = false;
+      if (patch.stepUpdates && patch.stepUpdates.length > 0) {
+        for (const u of patch.stepUpdates) {
+          let targetIdx = -1;
+          if (u.id) {
+            targetIdx = steps.findIndex((s) => s.id === u.id!.trim());
+          }
+          if (
+            targetIdx === -1 &&
+            typeof u.index === 'number' &&
+            Number.isInteger(u.index) &&
+            u.index >= 0 &&
+            u.index < steps.length
+          ) {
+            targetIdx = u.index;
+          }
+          if (targetIdx === -1 && u.name) {
+            const cleanName = u.name.trim();
+            targetIdx = steps.findIndex((s) => s.name === cleanName);
+          }
+          if (targetIdx === -1) continue;
+
+          const prevStep = steps[targetIdx];
+          const nextStepStatus = u.status ?? prevStep.status;
+          if (nextStepStatus !== prevStep.status) {
+            stepStatusChanged = true;
+          }
+          const nextNote = u.note !== undefined ? normalizeOptionalString(u.note) : prevStep.note;
+          const nextGpu =
+            u.assignedGpu !== undefined ? normalizeOptionalString(u.assignedGpu) : prevStep.assignedGpu;
+          const nextEstMinutes =
+            u.estMinutes !== undefined ? normalizePositiveMinutes(u.estMinutes) : prevStep.estMinutes;
+          steps[targetIdx] = {
+            ...prevStep,
+            name: u.name !== undefined && u.name.trim() ? u.name.trim() : prevStep.name,
+            status: nextStepStatus,
+            ...(nextNote !== undefined ? { note: nextNote } : {}),
+            ...(nextGpu !== undefined ? { assignedGpu: nextGpu } : {}),
+            ...(nextEstMinutes !== undefined ? { estMinutes: nextEstMinutes } : {}),
+          };
+          if (u.note !== undefined && nextNote === undefined) delete steps[targetIdx].note;
+          if (u.assignedGpu !== undefined && nextGpu === undefined) delete steps[targetIdx].assignedGpu;
+          if (u.estMinutes !== undefined && nextEstMinutes === undefined) delete steps[targetIdx].estMinutes;
+        }
+      }
+
+      const stepsAffectProgress = stepsReplaced || stepStatusChanged;
+      const status: TaskStatus =
+        patch.status !== undefined
+          ? patch.status
+          : stepsAffectProgress
+            ? inferStatusFromSteps(steps, existing.status)
+            : existing.status;
+
+      const eta = resolveTaskEta({
+        nowMs,
+        nextStatus: status,
+        incomingMinutes: normalizePositiveMinutes(patch.estimatedMinutes),
+        incomingFinishAt: normalizeIsoTimestamp(patch.estimatedFinishAt),
+        existingMinutes: existing.estimatedMinutes,
+        existingFinishAt: existing.estimatedFinishAt,
+        requireEta: false,
+      });
+
+      const progress =
+        typeof patch.progress === 'number' && Number.isFinite(patch.progress)
+          ? clampProgress(patch.progress)
+          : status === 'done'
+            ? 100
+            : stepsAffectProgress
+              ? computeProgressFromSteps(steps, status, existing.progress)
+              : clampProgress(existing.progress);
+
+      const resolveNullable = (val: string | null | undefined, current: string | undefined): string | undefined => {
+        if (val === undefined) return current;
+        if (val === null) return undefined;
+        return normalizeOptionalString(val);
+      };
+
+      const title = patch.title !== undefined && patch.title.trim() ? patch.title.trim() : existing.title;
+      const summary = patch.summary !== undefined ? normalizeOptionalString(patch.summary) : existing.summary;
+      const sourceAgent =
+        patch.sourceAgent !== undefined ? normalizeOptionalString(patch.sourceAgent) : existing.sourceAgent;
+      const statusText =
+        patch.statusText !== undefined ? normalizeOptionalString(patch.statusText) : existing.statusText;
+      const assignedEndpoint = resolveNullable(patch.assignedEndpoint, existing.assignedEndpoint);
+      const assignedGpu = resolveNullable(patch.assignedGpu, existing.assignedGpu);
+      const accountLabel = resolveNullable(patch.accountLabel, existing.accountLabel);
+      const startedAt = existing.startedAt || (status === 'running' ? now : undefined);
+      const finishedAt =
+        status === 'done' || status === 'failed' ? existing.finishedAt || now : undefined;
+
+      const updated: PoolTask = {
+        id: existing.id,
+        title,
+        ...(summary !== undefined ? { summary } : {}),
+        ...(sourceAgent !== undefined ? { sourceAgent } : {}),
+        status,
+        progress,
+        ...(statusText !== undefined ? { statusText } : {}),
+        ...(assignedEndpoint !== undefined ? { assignedEndpoint } : {}),
+        ...(assignedGpu !== undefined ? { assignedGpu } : {}),
+        ...(accountLabel !== undefined ? { accountLabel } : {}),
+        ...(eta.estimatedMinutes !== undefined ? { estimatedMinutes: eta.estimatedMinutes } : {}),
+        ...(eta.estimatedFinishAt !== undefined ? { estimatedFinishAt: eta.estimatedFinishAt } : {}),
+        steps,
+        createdAt: existing.createdAt,
+        ...(startedAt !== undefined ? { startedAt } : {}),
+        updatedAt: now,
+        ...(finishedAt !== undefined ? { finishedAt } : {}),
+      };
+
+      const nextList = sortAndPruneTasks([...existingList.filter((t) => t.id !== cleanId), updated]);
+      writeJsonAtomic(this.tasksPath, nextList);
+      return updated;
+    });
+  }
+
+  async removeTask(id: string): Promise<boolean> {
+    return this.withDomainLock('tasks', async () => {
+      const cleanId = id.trim();
+      if (!cleanId) return false;
+      const existingList = await this.readAllTasksRaw();
+      const nextList = existingList.filter((t) => t.id !== cleanId);
+      if (nextList.length === existingList.length) return false;
+      writeJsonAtomic(this.tasksPath, sortAndPruneTasks(nextList));
+      return true;
+    });
+  }
+}
+
+export function sanitizeId(raw: string): string {
+  const cleaned = raw.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+  return cleaned || `acct-${Date.now()}`;
+}

@@ -1,0 +1,1235 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import esbuild from 'esbuild';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, '..');
+
+let sharedTmpDir = '';
+let sharedMods = null;
+
+async function loadModules() {
+  if (sharedMods) {
+    return { ...sharedMods, cleanup: () => {} };
+  }
+  sharedTmpDir = fs.mkdtempSync(path.join(__dirname, '.tmp-rel-build-'));
+  const entries = {
+    cacheMod: path.join(repoRoot, 'src', 'server', 'state', 'dashboard-cache.ts'),
+    schedMod: path.join(repoRoot, 'src', 'ui', 'lib', 'scheduler.ts'),
+    storeMod: path.join(repoRoot, 'src', 'server', 'state', 'store.ts'),
+    runtimeMod: path.join(repoRoot, 'src', 'server', 'colab', 'runtime.ts'),
+    dashboardMod: path.join(repoRoot, 'src', 'server', 'tools', 'dashboard.ts'),
+    appToolsMod: path.join(repoRoot, 'src', 'server', 'tools', 'app-tools.ts'),
+    agentToolsMod: path.join(repoRoot, 'src', 'server', 'tools', 'agent-tools.ts'),
+    proxyPoolMod: path.join(repoRoot, 'src', 'server', 'net', 'proxy-pool.ts'),
+  };
+
+  const outFiles = {};
+  for (const [key, entry] of Object.entries(entries)) {
+    const outfile = path.join(sharedTmpDir, `${key}.mjs`);
+    esbuild.buildSync({
+      entryPoints: [entry],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      packages: 'external',
+      outfile,
+    });
+    outFiles[key] = outfile;
+  }
+
+  const loaded = {};
+  await Promise.all(
+    Object.entries(outFiles).map(async ([key, outfile]) => {
+      loaded[key] = await import(pathToFileURL(outfile).href);
+    })
+  );
+
+  sharedMods = loaded;
+  return { ...sharedMods, cleanup: () => {} };
+}
+
+test.after(() => {
+  if (sharedTmpDir) {
+    fs.rmSync(sharedTmpDir, { recursive: true, force: true });
+    sharedTmpDir = '';
+  }
+});
+
+test('DashboardCache preserves stale snapshots across 2 failures, escalates at 3, handles auth/partial errors & debounces idle burn', async () => {
+  const { cacheMod, cleanup } = await loadModules();
+  try {
+    const { DashboardCache } = cacheMod;
+    let fakeNow = Date.parse('2026-12-01T12:00:00.000Z');
+    const cache = new DashboardCache(() => fakeNow);
+
+    const ccu1 = {
+      currentBalance: 880.5,
+      consumptionRateHourly: 11.2,
+      assignmentsCount: 1,
+      eligibleGpus: ['G4', 'H100', 'A100'],
+    };
+    const rts1 = [{ endpoint: 'gpu-g4-1', accelerator: 'G4' }];
+
+    // Initial fresh sync
+    const rFresh = cache.reconcileAccount({
+      accountId: 'ashleigh',
+      ccuResult: { status: 'fulfilled', value: ccu1 },
+      assignmentsResult: { status: 'fulfilled', value: rts1 },
+      nowMs: fakeNow,
+    });
+    assert.equal(rFresh.status, 'ok');
+    assert.equal(rFresh.syncState, 'fresh');
+    assert.equal(rFresh.ccu.currentBalance, 880.5);
+    assert.equal(rFresh.runtimes.length, 1);
+
+    // 1st transient failure -> ok + stale, preserves ccu & runtimes
+    fakeNow += 30_000;
+    const rFail1 = cache.reconcileAccount({
+      accountId: 'ashleigh',
+      ccuResult: { status: 'rejected', reason: new Error('请求超时') },
+      assignmentsResult: { status: 'rejected', reason: new Error('代理连接抖动已重置') },
+      nowMs: fakeNow,
+    });
+    assert.equal(rFail1.status, 'ok');
+    assert.equal(rFail1.syncState, 'stale');
+    assert.equal(rFail1.consecutiveFailures, 1);
+    assert.equal(rFail1.ccu.currentBalance, 880.5);
+    assert.equal(rFail1.runtimes.length, 1);
+
+    // 2nd transient failure -> still ok + stale
+    fakeNow += 30_000;
+    const rFail2 = cache.reconcileAccount({
+      accountId: 'ashleigh',
+      ccuResult: { status: 'rejected', reason: new Error('Colab 服务暂时繁忙 (503)') },
+      assignmentsResult: { status: 'rejected', reason: new Error('Colab 服务暂时繁忙 (503)') },
+      nowMs: fakeNow,
+    });
+    assert.equal(rFail2.status, 'ok');
+    assert.equal(rFail2.syncState, 'stale');
+    assert.equal(rFail2.consecutiveFailures, 2);
+
+    // 3rd consecutive failure -> escalates to error, STILL preserves cached balance & runtimes
+    fakeNow += 30_000;
+    const rFail3 = cache.reconcileAccount({
+      accountId: 'ashleigh',
+      ccuResult: { status: 'rejected', reason: new Error('请求超时') },
+      assignmentsResult: { status: 'rejected', reason: new Error('请求超时') },
+      nowMs: fakeNow,
+    });
+    assert.equal(rFail3.status, 'error');
+    assert.equal(rFail3.syncState, 'error');
+    assert.equal(rFail3.consecutiveFailures, 3);
+    assert.equal(rFail3.ccu.currentBalance, 880.5);
+    assert.equal(rFail3.runtimes.length, 1);
+
+    // Partial failure: ccu updated, assignments rejected -> preserves cached runtimes and updates balance
+    fakeNow += 30_000;
+    const rPartial = cache.reconcileAccount({
+      accountId: 'ashleigh',
+      ccuResult: {
+        status: 'fulfilled',
+        value: { ...ccu1, currentBalance: 874.0 },
+      },
+      assignmentsResult: { status: 'rejected', reason: new Error('请求超时') },
+      nowMs: fakeNow,
+    });
+    assert.equal(rPartial.ccuFresh, true);
+    assert.equal(rPartial.assignmentsFresh, false);
+    assert.equal(rPartial.ccu.currentBalance, 874.0);
+    assert.equal(rPartial.runtimes.length, 1);
+
+    // Full recovery resets streak to 0 and syncState to fresh
+    fakeNow += 30_000;
+    const rRecover = cache.reconcileAccount({
+      accountId: 'ashleigh',
+      ccuResult: { status: 'fulfilled', value: { ...ccu1, currentBalance: 870.0 } },
+      assignmentsResult: { status: 'fulfilled', value: rts1 },
+      nowMs: fakeNow,
+    });
+    assert.equal(rRecover.status, 'ok');
+    assert.equal(rRecover.syncState, 'fresh');
+    assert.equal(rRecover.consecutiveFailures, 0);
+
+    // Auth error (invalid_grant) escalates immediately on attempt 1
+    fakeNow += 30_000;
+    const rAuthErr = cache.reconcileAccount({
+      accountId: 'ashleigh',
+      ccuResult: {
+        status: 'rejected',
+        reason: new Error('Google 授权已过期或被撤销 (invalid_grant)，请重新登录'),
+      },
+      assignmentsResult: {
+        status: 'rejected',
+        reason: new Error('Google 授权已过期或被撤销 (invalid_grant)，请重新登录'),
+      },
+      nowMs: fakeNow,
+    });
+    assert.equal(rAuthErr.status, 'error');
+    assert.equal(rAuthErr.syncState, 'error');
+    assert.equal(rAuthErr.consecutiveFailures, 1);
+
+    // Runtime telemetry caching + idle-burn debounce (15m threshold)
+    const resActive = {
+      gpuName: 'NVIDIA RTX PRO 6000',
+      vramUsedGb: 10.2,
+      vramTotalGb: 95.6,
+      gpuUtilPct: 0,
+      ramUsedGb: 12.0,
+      ramTotalGb: 83.5,
+      diskUsedGb: 30.0,
+      diskTotalGb: 112.0,
+      fetchedAt: new Date(fakeNow).toISOString(),
+    };
+    const tStart = fakeNow;
+    const tel0 = cache.reconcileRuntimeTelemetry('gpu-g4-1', resActive, null, 15, tStart);
+    assert.equal(tel0.isSustainedIdle, false);
+    assert.equal(tel0.idleMinutes, 0);
+    assert.equal(tel0.resources.stale, false);
+
+    // Transient null within 5m TTL preserves cached resources with stale=true; 2m still not sustained idle
+    const tel2 = cache.reconcileRuntimeTelemetry('gpu-g4-1', null, null, 15, tStart + 2 * 60_000);
+    assert.ok(tel2.resources);
+    assert.equal(tel2.resources.stale, true);
+    assert.equal(tel2.resources.vramUsedGb, 10.2);
+    assert.equal(tel2.idleMinutes, 2);
+    assert.equal(tel2.isSustainedIdle, false);
+
+    // Null beyond 5m TTL expires cached resources cleanly without losing idle timer
+    const tel8 = cache.reconcileRuntimeTelemetry('gpu-g4-1', null, null, 15, tStart + 8 * 60_000);
+    assert.equal(tel8.resources, null);
+    assert.equal(tel8.idleMinutes, 8);
+    assert.equal(tel8.isSustainedIdle, false);
+
+    // At 14m with 0% util -> still below 15m threshold
+    const tel14 = cache.reconcileRuntimeTelemetry('gpu-g4-1', resActive, null, 15, tStart + 14 * 60_000);
+    assert.equal(tel14.idleMinutes, 14);
+    assert.equal(tel14.isSustainedIdle, false);
+
+    // At 15m -> sustained idle triggers
+    const tel15 = cache.reconcileRuntimeTelemetry('gpu-g4-1', resActive, null, 15, tStart + 15 * 60_000);
+    assert.equal(tel15.idleMinutes, 15);
+    assert.equal(tel15.isSustainedIdle, true);
+
+    // Busy Jupyter kernel clears idle timer immediately
+    const telKernelBusy = cache.reconcileRuntimeTelemetry(
+      'gpu-g4-1',
+      resActive,
+      { kernelCount: 1, busyKernelCount: 1, lastActivityAt: new Date(tStart + 16 * 60_000).toISOString() },
+      15,
+      tStart + 16 * 60_000
+    );
+    assert.equal(telKernelBusy.kernelBusy, true);
+    assert.equal(telKernelBusy.idleMinutes, 0);
+    assert.equal(telKernelBusy.isSustainedIdle, false);
+  } finally {
+    cleanup();
+  }
+});
+
+test('mergeLiveSnapshotWithGuard shields UI from legacy server transient errors and 1-sample idle dips', async () => {
+  const { schedMod, cleanup } = await loadModules();
+  try {
+    const {
+      createClientSyncTracker,
+      mergeLiveSnapshotWithGuard,
+      normalizeDashboardSnapshot,
+    } = schedMod;
+
+    const baseConfig = {
+      proxyUrl: 'http://127.0.0.1:7897',
+      proxyEnabled: true,
+      uiMode: 'live',
+      pollIntervalSec: 30,
+      idleAlertMinutes: 15,
+      defaultStrategy: 'worry_free',
+      defaultUrgency: 'normal',
+    };
+
+    const tracker = createClientSyncTracker();
+    const t0 = Date.parse('2026-12-01T12:00:00.000Z');
+
+    const healthyRaw = {
+      mode: 'live',
+      config: baseConfig,
+      accounts: [
+        {
+          id: 'ashleigh',
+          label: 'ashleigh',
+          email: 'ashleighfox18@gmail.com',
+          note: '',
+          activeGpuCount: 1,
+          source: 'imported',
+          createdAt: '2026-11-01T00:00:00.000Z',
+          hasLegacyLink: true,
+          lockedByActiveGpu: true,
+          status: 'ok',
+          ccu: {
+            currentBalance: 883.82,
+            consumptionRateHourly: 11.2,
+            assignmentsCount: 1,
+            eligibleGpus: ['G4', 'H100'],
+          },
+        },
+      ],
+      runtimes: [
+        {
+          endpoint: 'gpu-g4-1',
+          sessionName: 'infinitetalk-g4',
+          isGhost: false,
+          accountId: 'ashleigh',
+          accountLabel: 'ashleigh',
+          accountEmail: 'ashleighfox18@gmail.com',
+          accelerator: 'G4',
+          machineShape: 'Standard',
+          region: 'us-east5',
+          proxyUrl: 'https://8080-gpu-g4-1.us-east5.prod.r.colab.dev',
+          tokenExpiresInSeconds: 3000,
+          owner: 'session:infinitetalk-g4',
+          ownerNote: '',
+          lastExecutionAt: null,
+          resources: {
+            gpuName: 'NVIDIA RTX PRO 6000',
+            vramUsedGb: 60.7,
+            vramTotalGb: 95.6,
+            gpuUtilPct: 97,
+            ramUsedGb: 20,
+            ramTotalGb: 83.5,
+            diskUsedGb: 40,
+            diskTotalGb: 112,
+            fetchedAt: new Date(t0).toISOString(),
+          },
+        },
+      ],
+      alerts: [],
+      totals: {
+        totalBalance: 883.82,
+        totalHourlyBurn: 11.2,
+        activeRuntimeCount: 1,
+        inUseCount: 1,
+        idleBurnCount: 0,
+        ghostCount: 0,
+      },
+      fetchedAt: new Date(t0).toISOString(),
+    };
+
+    const s0 = mergeLiveSnapshotWithGuard(
+      null,
+      normalizeDashboardSnapshot(healthyRaw, baseConfig),
+      tracker,
+      t0
+    );
+    assert.equal(s0.totals.totalBalance, 883.82);
+    assert.equal(s0.runtimes.length, 1);
+
+    // Pre-restart legacy server suddenly catches error and returns ccu: null, runtimes: [], ACCOUNT_ERROR alert
+    const legacyErrRaw = {
+      mode: 'live',
+      config: baseConfig,
+      accounts: [
+        {
+          id: 'ashleigh',
+          label: 'ashleigh',
+          email: 'ashleighfox18@gmail.com',
+          note: '',
+          activeGpuCount: 0,
+          source: 'imported',
+          createdAt: '2026-11-01T00:00:00.000Z',
+          hasLegacyLink: true,
+          lockedByActiveGpu: false,
+          status: 'error',
+          error: 'fetch failed',
+          ccu: null,
+        },
+      ],
+      runtimes: [],
+      alerts: [
+        {
+          id: 'acct-err-ashleigh',
+          severity: 'warning',
+          code: 'ACCOUNT_ERROR',
+          title: '账号 ashleigh 查询失败',
+          detail: 'fetch failed',
+          accountId: 'ashleigh',
+        },
+      ],
+      totals: {
+        totalBalance: 0,
+        totalHourlyBurn: 0,
+        activeRuntimeCount: 0,
+        inUseCount: 0,
+        idleBurnCount: 0,
+        ghostCount: 0,
+      },
+      fetchedAt: new Date(t0 + 30_000).toISOString(),
+    };
+
+    // Failure 1 -> shielded (stale, KPIs intact, alert suppressed)
+    const s1 = mergeLiveSnapshotWithGuard(s0, normalizeDashboardSnapshot(legacyErrRaw, baseConfig), tracker, t0 + 30_000);
+    assert.equal(s1.accounts[0].status, 'ok');
+    assert.equal(s1.accounts[0].syncState, 'stale');
+    assert.equal(s1.totals.totalBalance, 883.82);
+    assert.equal(s1.runtimes.length, 1);
+    assert.equal(s1.runtimes[0].resources.stale, true);
+    assert.equal(s1.alerts.length, 0);
+
+    // Failure 2 -> still shielded
+    const s2 = mergeLiveSnapshotWithGuard(s1, normalizeDashboardSnapshot(legacyErrRaw, baseConfig), tracker, t0 + 60_000);
+    assert.equal(s2.accounts[0].syncState, 'stale');
+    assert.equal(s2.alerts.length, 0);
+
+    // Failure 3 -> escalates to error alert, while preserving cached balance
+    const s3 = mergeLiveSnapshotWithGuard(s2, normalizeDashboardSnapshot(legacyErrRaw, baseConfig), tracker, t0 + 90_000);
+    assert.equal(s3.accounts[0].status, 'error');
+    assert.equal(s3.accounts[0].syncState, 'error');
+    assert.equal(s3.totals.totalBalance, 883.82);
+    assert.equal(s3.alerts.some((a) => a.code === 'ACCOUNT_ERROR'), true);
+
+    // Single-sample gpuUtilPct=0 with IDLE_BURN alert from legacy server without idleMinutes -> suppressed
+    const oneDipIdleRaw = {
+      ...healthyRaw,
+      runtimes: [
+        {
+          ...healthyRaw.runtimes[0],
+          resources: { ...healthyRaw.runtimes[0].resources, gpuUtilPct: 0 },
+        },
+      ],
+      alerts: [
+        {
+          id: 'idle-gpu-g4-1',
+          severity: 'warning',
+          code: 'IDLE_BURN',
+          title: 'infinitetalk-g4 GPU 利用率极低 (0%)',
+          detail: '...',
+          accountId: 'ashleigh',
+          endpoint: 'gpu-g4-1',
+        },
+      ],
+      fetchedAt: new Date(t0 + 120_000).toISOString(),
+    };
+    const sDip = mergeLiveSnapshotWithGuard(s3, normalizeDashboardSnapshot(oneDipIdleRaw, baseConfig), tracker, t0 + 120_000);
+    assert.equal(sDip.accounts[0].syncState, 'fresh');
+    assert.equal(sDip.totals.idleBurnCount, 0);
+    assert.equal(sDip.alerts.some((a) => a.code === 'IDLE_BURN'), false);
+  } finally {
+    cleanup();
+  }
+});
+
+test('Multi-signal idle detection handles missing gpuUtil, disk/ram/vram motion, keepalive sleep loops, cold starts, task heartbeats & snooze expiry', async () => {
+  const { cacheMod, schedMod, storeMod, cleanup } = await loadModules();
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-snooze-test-'));
+  try {
+    const { DashboardCache } = cacheMod;
+    const { classifyRuntimeUsage, mergeLiveSnapshotWithGuard, createClientSyncTracker, normalizeDashboardSnapshot } = schedMod;
+    const { PluginStore } = storeMod;
+
+    let now = Date.parse('2026-12-01T14:00:00.000Z');
+    const cache = new DashboardCache(() => now);
+
+    // 1. gpuUtilPct === null with static bare VRAM triggers bare_idle after 10m
+    const bareNullUtil = {
+      gpuName: 'NVIDIA L4',
+      vramUsedGb: 0.4,
+      vramTotalGb: 23.0,
+      gpuUtilPct: null,
+      ramUsedGb: 6.0,
+      ramTotalGb: 53.0,
+      diskUsedGb: 20.0,
+      diskTotalGb: 112.0,
+      fetchedAt: new Date(now).toISOString(),
+    };
+    const b0 = cache.reconcileRuntimeTelemetry('ep-null-util', bareNullUtil, null, 15, now);
+    assert.equal(b0.idleThresholdMinutes, 10);
+    assert.equal(b0.isSustainedIdle, false);
+
+    // Disk download growth (+1.2 GB) resets idle timer even with gpuUtilPct === null
+    now += 8 * 60_000;
+    const bDl = cache.reconcileRuntimeTelemetry(
+      'ep-null-util',
+      { ...bareNullUtil, diskUsedGb: 21.2, fetchedAt: new Date(now).toISOString() },
+      null,
+      15,
+      now
+    );
+    assert.equal(bDl.idleMinutes, 0);
+    assert.equal(bDl.isSustainedIdle, false);
+
+    // Static sample after download finishes starts idle timer at 0m, then +10m triggers bare_idle
+    now += 60_000;
+    const bIdleStart = cache.reconcileRuntimeTelemetry(
+      'ep-null-util',
+      { ...bareNullUtil, diskUsedGb: 21.2, fetchedAt: new Date(now).toISOString() },
+      null,
+      15,
+      now
+    );
+    assert.equal(bIdleStart.idleMinutes, 0);
+    assert.equal(bIdleStart.isSustainedIdle, false);
+
+    now += 10 * 60_000;
+    const bIdle = cache.reconcileRuntimeTelemetry(
+      'ep-null-util',
+      { ...bareNullUtil, diskUsedGb: 21.2, fetchedAt: new Date(now).toISOString() },
+      null,
+      15,
+      now
+    );
+    assert.equal(bIdle.idleMinutes, 10);
+    assert.equal(bIdle.isSustainedIdle, true);
+    assert.equal(bIdle.idleReason, 'bare_idle');
+
+    // 2. keepalive script holding kernelBusy=true on bare GPU triggers keepalive_idle after 20m
+    const kaRes = { ...bareNullUtil, gpuUtilPct: 0, fetchedAt: new Date(now).toISOString() };
+    const kaBusy = { kernelCount: 1, busyKernelCount: 1, lastActivityAt: new Date(now).toISOString() };
+    const k0 = cache.reconcileRuntimeTelemetry('ep-keepalive', kaRes, kaBusy, 15, now);
+    assert.equal(k0.idleThresholdMinutes, 20);
+    assert.equal(k0.isSustainedIdle, false);
+
+    const k20 = cache.reconcileRuntimeTelemetry('ep-keepalive', kaRes, kaBusy, 15, now + 20 * 60_000);
+    assert.equal(k20.isSustainedIdle, true);
+    assert.equal(k20.idleReason, 'keepalive_idle');
+
+    // Whereas busy kernel with loaded VRAM (14 GB) clears idle timer
+    const kLoaded = cache.reconcileRuntimeTelemetry(
+      'ep-keepalive',
+      { ...kaRes, vramUsedGb: 14.0 },
+      kaBusy,
+      15,
+      now + 21 * 60_000
+    );
+    assert.equal(kLoaded.idleMinutes, 0);
+    assert.equal(kLoaded.isSustainedIdle, false);
+
+    // 3. Cold-start backfill for bare idle GPU & high-cost ready_timeout card
+    const c0 = cache.reconcileRuntimeTelemetry(
+      'ep-cold-bare',
+      kaRes,
+      { kernelCount: 1, busyKernelCount: 0, lastActivityAt: new Date(now - 25 * 60_000).toISOString() },
+      15,
+      now
+    );
+    assert.equal(c0.idleMinutes, 25);
+    assert.equal(c0.isSustainedIdle, true);
+    assert.equal(c0.idleReason, 'bare_idle');
+
+    const readyTimedOut = cache.reconcileRuntimeTelemetry(
+      'ep-ready-g4',
+      kaRes,
+      null,
+      15,
+      now,
+      {
+        leaseState: 'ready',
+        leaseCreatedAt: new Date(now - 25 * 60_000).toISOString(),
+        accelerator: 'G4',
+        machineShape: 'Standard',
+      }
+    );
+    assert.equal(readyTimedOut.idleThresholdMinutes, 20);
+    assert.equal(readyTimedOut.isSustainedIdle, true);
+    assert.equal(readyTimedOut.idleReason, 'ready_timeout');
+
+    // Frontend classifyRuntimeUsage aligns with backend ready_timeout (no green/yellow split)
+    assert.equal(
+      classifyRuntimeUsage(
+        {
+          endpoint: 'ep-ready-g4',
+          sessionName: 'ready-g4',
+          isGhost: false,
+          accountId: 'a1',
+          accountLabel: 'a1',
+          accountEmail: 'a1@example.com',
+          accelerator: 'G4',
+          machineShape: 'Standard',
+          region: 'us-east5',
+          proxyUrl: '',
+          tokenExpiresInSeconds: 3600,
+          leaseState: 'ready',
+          owner: '待用 · 等待 Agent 认领',
+          ownerNote: '',
+          lastExecutionAt: null,
+          resources: kaRes,
+          idleMinutes: readyTimedOut.idleMinutes,
+          idleReason: readyTimedOut.idleReason,
+        },
+        15
+      ),
+      'idle_burn'
+    );
+
+    // 4. Active Task Pool heartbeat suppresses idle timer; stale task heartbeat (>10m) does not
+    const tTaskFresh = cache.reconcileRuntimeTelemetry('ep-task-bound', kaRes, null, 15, now, {
+      activeTaskUpdatedAt: new Date(now - 2 * 60_000).toISOString(),
+    });
+    assert.equal(tTaskFresh.idleMinutes, 0);
+    assert.equal(tTaskFresh.isSustainedIdle, false);
+
+    const tTaskStale0 = cache.reconcileRuntimeTelemetry('ep-task-stale', kaRes, null, 15, now, {
+      activeTaskUpdatedAt: new Date(now - 15 * 60_000).toISOString(),
+    });
+    assert.equal(tTaskStale0.idleMinutes, 0);
+    const tTaskStale10 = cache.reconcileRuntimeTelemetry('ep-task-stale', kaRes, null, 15, now + 10 * 60_000, {
+      activeTaskUpdatedAt: new Date(now - 25 * 60_000).toISOString(),
+    });
+    assert.equal(tTaskStale10.isSustainedIdle, true);
+
+    // 5. PluginStore.setLeaseSnooze persistence + mergeLiveSnapshotWithGuard snooze expiry
+    const store = new PluginStore(tmpData);
+    await store.ensureInitialized();
+    const snoozed = await store.setLeaseSnooze('ep-snooze', 60, { sessionName: 's1', accountId: 'a1' });
+    assert.ok(snoozed.snoozeUntil);
+    const leasesAfterSet = await store.getLeases();
+    assert.equal(leasesAfterSet['ep-snooze'].snoozeUntil, snoozed.snoozeUntil);
+
+    const cleared = await store.setLeaseSnooze('ep-snooze', 0);
+    assert.equal(cleared.snoozeUntil, null);
+    const leasesAfterClear = await store.getLeases();
+    assert.equal(leasesAfterClear['ep-snooze'].snoozeUntil, undefined);
+
+    const tracker = createClientSyncTracker();
+    const baseCfg = {
+      proxyUrl: 'http://127.0.0.1:7897',
+      proxyEnabled: true,
+      uiMode: 'live',
+      pollIntervalSec: 30,
+      idleAlertMinutes: 15,
+      defaultStrategy: 'worry_free',
+      defaultUrgency: 'normal',
+    };
+    const makeSnap = (snoozeIso) =>
+      normalizeDashboardSnapshot(
+        {
+          mode: 'live',
+          config: baseCfg,
+          accounts: [
+            {
+              id: 'a1',
+              label: 'a1',
+              email: 'a1@example.com',
+              note: '',
+              activeGpuCount: 1,
+              source: 'imported',
+              createdAt: new Date(now).toISOString(),
+              hasLegacyLink: true,
+              lockedByActiveGpu: true,
+              status: 'ok',
+              syncState: 'fresh',
+              ccu: { currentBalance: 500, consumptionRateHourly: 2.33, assignmentsCount: 1 },
+            },
+          ],
+          runtimes: [
+            {
+              endpoint: 'ep-snooze',
+              sessionName: 's1',
+              isGhost: false,
+              accountId: 'a1',
+              accountLabel: 'a1',
+              accountEmail: 'a1@example.com',
+              accelerator: 'L4',
+              machineShape: 'Standard',
+              region: 'us-central1',
+              proxyUrl: '',
+              tokenExpiresInSeconds: 3000,
+              owner: 'test',
+              ownerNote: '',
+              lastExecutionAt: null,
+              resources: kaRes,
+              idleMinutes: 25,
+              idleReason: 'bare_idle',
+              snoozeUntil: snoozeIso,
+              keepConfirmed: Boolean(snoozeIso && Date.parse(snoozeIso) > now),
+            },
+          ],
+          tasks: [],
+          alerts: [
+            {
+              id: 'idle-ep-snooze',
+              severity: 'warning',
+              code: 'IDLE_BURN',
+              title: 'idle',
+              detail: 'idle',
+              accountId: 'a1',
+              endpoint: 'ep-snooze',
+            },
+          ],
+          fetchedAt: new Date(now).toISOString(),
+        },
+        baseCfg
+      );
+
+    // Active snooze suppresses alert & idleBurnCount
+    const futureSnooze = new Date(now + 30 * 60_000).toISOString();
+    const sSnoozed = mergeLiveSnapshotWithGuard(null, makeSnap(futureSnooze), tracker, now);
+    assert.equal(sSnoozed.runtimes[0].keepConfirmed, true);
+    assert.equal(sSnoozed.totals.idleBurnCount, 0);
+    assert.equal(sSnoozed.alerts.some((a) => a.code === 'IDLE_BURN'), false);
+
+    // Expired snooze wakes alert back up automatically even when prev had keepConfirmed=true
+    const sExpired = mergeLiveSnapshotWithGuard(sSnoozed, makeSnap(futureSnooze), tracker, now + 35 * 60_000);
+    assert.equal(sExpired.runtimes[0].keepConfirmed, false);
+    assert.equal(sExpired.totals.idleBurnCount, 1);
+    assert.equal(sExpired.alerts.some((a) => a.code === 'IDLE_BURN'), true);
+  } finally {
+    fs.rmSync(tmpData, { recursive: true, force: true });
+    cleanup();
+  }
+});
+
+test('fetchRuntimeResources keeps gpuUtilPct=1 as 1 (not 100), scales fractions (0,1), and honors AbortSignal', async () => {
+  const { runtimeMod } = await loadModules();
+  const { fetchRuntimeResources, fetchRuntimeKernels } = runtimeMod;
+
+  let currentUtil = 1;
+  let requestCount = 0;
+
+  const server = http.createServer((req, res) => {
+    requestCount += 1;
+    if (req.url === '/api/colab/resources') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          gpus: [
+            {
+              name: 'NVIDIA A100-SXM4-80GB',
+              memoryUsedBytes: 10 * 1024 ** 3,
+              memoryTotalBytes: 80 * 1024 ** 3,
+              gpuUtilization: currentUtil,
+            },
+          ],
+          memory: {
+            totalBytes: 80 * 1024 ** 3,
+            freeBytes: 60 * 1024 ** 3,
+          },
+          disks: [
+            {
+              filesystem: {
+                totalBytes: 100 * 1024 ** 3,
+                usedBytes: 25 * 1024 ** 3,
+              },
+            },
+          ],
+        })
+      );
+      return;
+    }
+    if (req.url === '/api/kernels') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify([
+          { execution_state: 'busy', last_activity: '2026-12-01T15:00:00.000Z' },
+          { execution_state: 'idle', last_activity: '2026-12-01T14:50:00.000Z' },
+        ])
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const directProxyCfg = { proxyEnabled: false, proxyUrl: '', proxyPool: [], proxyPoolStrategy: 'per_account' };
+
+  try {
+    // gpuUtilization === 1 MUST stay 1, NOT be multiplied by 100 into 100!
+    currentUtil = 1;
+    const r1 = await fetchRuntimeResources(baseUrl, 'tok-1', directProxyCfg);
+    assert.ok(r1);
+    assert.equal(r1.gpuUtilPct, 1, 'gpuUtilization=1 must stay 1% (not 100%)');
+    assert.equal(r1.vramUsedGb, 10);
+    assert.equal(r1.vramTotalGb, 80);
+    assert.equal(r1.ramUsedGb, 20);
+    assert.equal(r1.diskUsedGb, 25);
+
+    // Fractional 0.42 -> 42%
+    currentUtil = 0.42;
+    const rFrac = await fetchRuntimeResources(baseUrl, 'tok-1', directProxyCfg);
+    assert.equal(rFrac?.gpuUtilPct, 42);
+
+    // Zero -> 0%
+    currentUtil = 0;
+    const rZero = await fetchRuntimeResources(baseUrl, 'tok-1', directProxyCfg);
+    assert.equal(rZero?.gpuUtilPct, 0);
+
+    // Integer 98 -> 98%
+    currentUtil = 98;
+    const rHigh = await fetchRuntimeResources(baseUrl, 'tok-1', directProxyCfg);
+    assert.equal(rHigh?.gpuUtilPct, 98);
+
+    // Kernels probe works against local mock
+    const kernels = await fetchRuntimeKernels(baseUrl, 'tok-1', directProxyCfg);
+    assert.deepEqual(kernels, {
+      kernelCount: 2,
+      busyKernelCount: 1,
+      lastActivityAt: '2026-12-01T15:00:00.000Z',
+    });
+
+    // Pre-aborted AbortSignal returns null without issuing HTTP request
+    const countBeforeAbort = requestCount;
+    const ac = new AbortController();
+    ac.abort();
+    const rAborted = await fetchRuntimeResources(baseUrl, 'tok-1', directProxyCfg, { signal: ac.signal });
+    const kAborted = await fetchRuntimeKernels(baseUrl, 'tok-1', directProxyCfg, { signal: ac.signal });
+    assert.equal(rAborted, null);
+    assert.equal(kAborted, null);
+    assert.equal(requestCount, countBeforeAbort, 'pre-aborted probes must not issue any HTTP requests');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('DashboardCache probe-failure blindspot never reports vram_resident while ready_timeout honors leaseReadySince', async () => {
+  const { cacheMod } = await loadModules();
+  const { DashboardCache } = cacheMod;
+
+  let now = Date.parse('2026-12-01T16:00:00.000Z');
+  const cache = new DashboardCache(() => now);
+
+  // Case 1: Loaded VRAM sample followed by prolonged probe failures (resources === null) past 5m TTL and 15m threshold
+  const loadedRes = {
+    gpuName: 'NVIDIA A100',
+    vramUsedGb: 32.0,
+    vramTotalGb: 80.0,
+    gpuUtilPct: 0,
+    ramUsedGb: 18.0,
+    ramTotalGb: 83.5,
+    diskUsedGb: 30.0,
+    diskTotalGb: 112.0,
+    fetchedAt: new Date(now).toISOString(),
+  };
+  const s0 = cache.reconcileRuntimeTelemetry('ep-blind-1', loadedRes, null, 15, now);
+  assert.equal(s0.isSustainedIdle, false);
+
+  // Beyond 5m stale TTL (+8m) and beyond 15m threshold (+25m) with resources === null -> MUST NOT report vram_resident!
+  const s8 = cache.reconcileRuntimeTelemetry('ep-blind-1', null, null, 15, now + 8 * 60_000);
+  assert.equal(s8.resources, null);
+  assert.equal(s8.isSustainedIdle, false);
+  assert.equal(s8.idleReason, null);
+
+  const s25 = cache.reconcileRuntimeTelemetry('ep-blind-1', null, null, 15, now + 25 * 60_000);
+  assert.equal(s25.resources, null);
+  assert.equal(s25.isSustainedIdle, false, 'probe-failure blindspot must never flag sustained idle');
+  assert.equal(s25.idleReason, null, 'probe-failure blindspot must never report vram_resident');
+
+  // Case 2: Never had resources (null from start) for 30m -> never flags idle
+  const n0 = cache.reconcileRuntimeTelemetry('ep-blind-init', null, null, 15, now);
+  assert.equal(n0.isSustainedIdle, false);
+  const n30 = cache.reconcileRuntimeTelemetry('ep-blind-init', null, null, 15, now + 30 * 60_000);
+  assert.equal(n30.isSustainedIdle, false);
+  assert.equal(n30.idleReason, null);
+
+  // Case 3: READY card with resources === null STILL triggers ready_timeout based on leaseReadySince (not leaseCreatedAt)
+  const readyAged = cache.reconcileRuntimeTelemetry('ep-ready-blind', null, null, 15, now, {
+    leaseState: 'ready',
+    leaseReadySince: new Date(now - 25 * 60_000).toISOString(),
+    leaseCreatedAt: new Date(now - 2 * 60_000).toISOString(),
+    accelerator: 'G4',
+    machineShape: 'Standard',
+  });
+  assert.equal(readyAged.isSustainedIdle, true);
+  assert.equal(readyAged.idleReason, 'ready_timeout');
+  assert.equal(readyAged.idleThresholdMinutes, 20);
+
+  // Case 4: READY card recently released to ready (5m ago) does NOT timeout even if leaseCreatedAt is 60m old
+  const readyFresh = cache.reconcileRuntimeTelemetry('ep-ready-fresh', null, null, 15, now, {
+    leaseState: 'ready',
+    leaseReadySince: new Date(now - 5 * 60_000).toISOString(),
+    leaseCreatedAt: new Date(now - 60 * 60_000).toISOString(),
+    accelerator: 'G4',
+    machineShape: 'Standard',
+  });
+  assert.equal(readyFresh.isSustainedIdle, false);
+  assert.equal(readyFresh.idleReason, null);
+});
+
+test('buildLiveDashboard detects pure OAuth ghost GPUs, separates readyCount/inUseCount, prunes stale leases only when fresh, and honors force refresh', async () => {
+  const { cacheMod, storeMod, dashboardMod } = await loadModules();
+  const { DashboardCache } = cacheMod;
+  const { PluginStore } = storeMod;
+  const { buildLiveDashboard, PROTOCOL_VERSION } = dashboardMod;
+
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-dash-test-'));
+  try {
+    const store = new PluginStore(tmpData);
+    await store.ensureInitialized();
+    await store.updateConfig({ proxyEnabled: false, proxyUrl: '', proxyPool: [] });
+    await store.saveAccount(
+      {
+        id: 'oauth-1',
+        label: 'OAuth Pro+',
+        email: 'oauth1@example.com',
+        note: 'primary',
+        tierTag: 'Pro+',
+        source: 'oauth',
+        createdAt: new Date().toISOString(),
+      },
+      { refreshToken: 'rt-oauth-1', clientId: 'cid', clientSecret: 'csec' }
+    );
+
+    // Seed a stale lease for a stopped GPU to test assignmentsFresh pruning
+    await store.registerReadyCard({
+      endpoint: 'ep-stopped-stale',
+      accountId: 'oauth-1',
+      sessionName: 'old-session',
+      accelerator: 'L4',
+      machineShape: 'Standard',
+    });
+
+    let ccuCalls = 0;
+    let assignmentsFail = false;
+    let activeAssignments = [
+      {
+        endpoint: 'ep-ghost-oauth',
+        accelerator: 'G4',
+        shape: 0,
+        runtimeProxyInfo: { url: '', token: '', tokenExpiresInSeconds: 3600 },
+      },
+      {
+        endpoint: 'ep-ready-1',
+        accelerator: 'L4',
+        shape: 0,
+        runtimeProxyInfo: { url: '', token: '', tokenExpiresInSeconds: 3600 },
+      },
+    ];
+
+    await store.registerReadyCard({
+      endpoint: 'ep-ready-1',
+      accountId: 'oauth-1',
+      sessionName: 'standby-l4',
+      accelerator: 'L4',
+      machineShape: 'Standard',
+    });
+
+    const mockApi = {
+      async getCcuInfo() {
+        ccuCalls += 1;
+        return {
+          currentBalance: 420.5,
+          consumptionRateHourly: 13.53,
+          assignmentsCount: activeAssignments.length,
+          eligibleGpus: ['G4', 'L4'],
+        };
+      },
+      async listAssignments() {
+        if (assignmentsFail) throw new Error('proxy timeout');
+        return activeAssignments;
+      },
+    };
+    const mockAuth = {};
+    const mockRacer = {
+      getRateLimitedAccounts: () => new Map([['oauth-1', { until: Date.now() + 60_000 }]]),
+      getSnapshot: () => null,
+    };
+    const cache = new DashboardCache();
+
+    // 1. Pure OAuth account with active GPU lacking lease & task -> isGhost === true
+    const snap1 = await buildLiveDashboard(store, mockAuth, mockApi, cache, mockRacer, {
+      serverBuildId: 'build-v3-test',
+    });
+    assert.equal(snap1.protocolVersion, PROTOCOL_VERSION);
+    assert.equal(snap1.protocolVersion, 3);
+    assert.equal(snap1.serverBuildId, 'build-v3-test');
+    assert.ok(snap1.proxyPoolStatus);
+    assert.equal(snap1.accounts[0].tierTag, 'Pro+');
+    assert.equal(snap1.accounts[0].rateLimited412, true);
+
+    const ghostRt = snap1.runtimes.find((r) => r.endpoint === 'ep-ghost-oauth');
+    const readyRt = snap1.runtimes.find((r) => r.endpoint === 'ep-ready-1');
+    assert.equal(ghostRt?.isGhost, true, 'pure OAuth GPU without lease or bound task must be flagged as ghost');
+    assert.equal(readyRt?.isGhost, false);
+    assert.equal(readyRt?.leaseState, 'ready');
+    assert.equal(snap1.totals.ghostCount, 1);
+    assert.equal(snap1.totals.readyCount, 1);
+    assert.equal(snap1.totals.inUseCount, 0);
+    assert.equal(snap1.totals.activeRuntimeCount, 2);
+    assert.ok(snap1.alerts.some((a) => a.code === 'GHOST_GPU' && a.endpoint === 'ep-ghost-oauth'));
+
+    // Stale lease for ep-stopped-stale must have been pruned because assignmentsFresh === true
+    const leasesAfterFresh = await store.getLeases();
+    assert.equal(leasesAfterFresh['ep-stopped-stale'], undefined);
+    assert.ok(leasesAfterFresh['ep-ready-1']);
+
+    // 2. Cooldown cache returns cached result within 3s without re-calling api.getCcuInfo
+    const callsBeforeCached = ccuCalls;
+    await buildLiveDashboard(store, mockAuth, mockApi, cache, mockRacer, { serverBuildId: 'build-v3-test' });
+    assert.equal(ccuCalls, callsBeforeCached, 'normal call within 3s must hit snapshot cache');
+
+    // 3. Binding a running task to ep-ghost-oauth clears isGhost and moves it to inUseCount; force: true bypasses 3s cache
+    await store.upsertTask({
+      id: 'task-bind-oauth',
+      title: 'Bound OAuth Job',
+      status: 'running',
+      assignedEndpoint: 'ep-ghost-oauth',
+      estimatedMinutes: 30,
+    });
+    const snap2 = await buildLiveDashboard(store, mockAuth, mockApi, cache, mockRacer, {
+      force: true,
+      serverBuildId: 'build-v3-test',
+    });
+    assert.equal(ccuCalls, callsBeforeCached + 1, 'force: true must bypass 3s snapshot cache');
+    const boundRt = snap2.runtimes.find((r) => r.endpoint === 'ep-ghost-oauth');
+    assert.equal(boundRt?.isGhost, false, 'GPU bound to a running task must NOT be flagged as ghost');
+    assert.equal(snap2.totals.ghostCount, 0);
+    assert.equal(snap2.totals.readyCount, 1);
+    assert.equal(snap2.totals.inUseCount, 1);
+
+    // 4. When listAssignments fails (assignmentsFresh === false), leases MUST NOT be pruned
+    await store.claimCard('ep-keep-during-outage', 'agent', '', {
+      accountId: 'oauth-1',
+      sessionName: 'outage-guard',
+      accelerator: 'L4',
+      machineShape: 'Standard',
+    });
+    assignmentsFail = true;
+    await buildLiveDashboard(store, mockAuth, mockApi, cache, mockRacer, {
+      force: true,
+      serverBuildId: 'build-v3-test',
+    });
+    const leasesDuringOutage = await store.getLeases();
+    assert.ok(
+      leasesDuringOutage['ep-keep-during-outage'],
+      'leases must NOT be pruned when listAssignments failed (assignmentsFresh=false)'
+    );
+  } finally {
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});
+
+test('In-process tool handlers: colab_refresh_card_token, app_account_remove fail-closed, colab_status filtering, and app_test_proxy_pool draft clearing', async () => {
+  const { cacheMod, storeMod, appToolsMod, agentToolsMod } = await loadModules();
+  const { DashboardCache } = cacheMod;
+  const { PluginStore } = storeMod;
+  const { registerAppOnlyTools } = appToolsMod;
+  const { registerAgentTools } = agentToolsMod;
+
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-tools-test-'));
+
+  // Two local TCP proxy stubs that immediately answer HTTP 407 (ZERO outbound internet traffic!)
+  let hitsLegacy = 0;
+  let hitsSaved = 0;
+  const makeStubProxy = (onHit) =>
+    net.createServer((socket) => {
+      onHit();
+      socket.once('data', () => {
+        socket.end('HTTP/1.1 407 Proxy Authentication Required\r\nConnection: close\r\n\r\n');
+      });
+      socket.on('error', () => {});
+    });
+
+  const legacyProxySrv = makeStubProxy(() => {
+    hitsLegacy += 1;
+  });
+  const savedProxySrv = makeStubProxy(() => {
+    hitsSaved += 1;
+  });
+  await Promise.all([
+    new Promise((resolve) => legacyProxySrv.listen(0, '127.0.0.1', resolve)),
+    new Promise((resolve) => savedProxySrv.listen(0, '127.0.0.1', resolve)),
+  ]);
+  const legacyUrl = `http://127.0.0.1:${legacyProxySrv.address().port}`;
+  const savedUrl = `http://127.0.0.1:${savedProxySrv.address().port}`;
+
+  try {
+    const store = new PluginStore(tmpData);
+    await store.ensureInitialized();
+    await store.updateConfig({
+      proxyEnabled: false,
+      proxyUrl: '',
+      proxyPool: [],
+      proxyPoolStrategy: 'per_account',
+    });
+
+    await store.saveAccount(
+      {
+        id: 'acct-a',
+        label: 'Alpha',
+        email: 'a@example.com',
+        note: '',
+        source: 'oauth',
+        createdAt: new Date().toISOString(),
+      },
+      { refreshToken: 'rt-a', clientId: 'cid', clientSecret: 'csec' }
+    );
+    await store.saveAccount(
+      {
+        id: 'acct-b',
+        label: 'Beta',
+        email: 'b@example.com',
+        note: '',
+        source: 'oauth',
+        createdAt: new Date().toISOString(),
+      },
+      { refreshToken: 'rt-b', clientId: 'cid', clientSecret: 'csec' }
+    );
+    await store.registerReadyCard({
+      endpoint: 'ep-a1',
+      accountId: 'acct-a',
+      sessionName: 'ready-a',
+      accelerator: 'L4',
+      machineShape: 'Standard',
+    });
+
+    let removeListMode = 'error'; // 'error' | 'active' | 'empty'
+    const invalidatedTokens = [];
+    const mockAuth = {
+      invalidateToken: (id) => invalidatedTokens.push(id),
+    };
+    const mockApi = {
+      async getCcuInfo(accountId) {
+        return {
+          currentBalance: accountId === 'acct-a' ? 300 : 700,
+          consumptionRateHourly: accountId === 'acct-a' ? 2.33 : 11.2,
+          assignmentsCount: 1,
+          eligibleGpus: ['G4', 'L4'],
+        };
+      },
+      async listAssignments(accountId) {
+        if (accountId === 'acct-remove-test') {
+          if (removeListMode === 'error') throw new Error('network unreachable');
+          if (removeListMode === 'active') {
+            return [{ endpoint: 'ep-busy', accelerator: 'G4', shape: 0 }];
+          }
+          return [];
+        }
+        if (accountId === 'acct-a') {
+          return [{ endpoint: 'ep-a1', accelerator: 'L4', shape: 0, runtimeProxyInfo: { url: '', token: '', tokenExpiresInSeconds: 3600 } }];
+        }
+        if (accountId === 'acct-b') {
+          return [{ endpoint: 'ep-b-ghost', accelerator: 'G4', shape: 0, runtimeProxyInfo: { url: '', token: '', tokenExpiresInSeconds: 3600 } }];
+        }
+        return [];
+      },
+      async refreshRuntimeProxyToken(accountId, endpoint) {
+        if (accountId === 'acct-a' && endpoint === 'ep-a1') {
+          return {
+            endpoint,
+            accountId,
+            proxyUrl: 'https://8080-ep-a1.prod.r.colab.dev',
+            proxyToken: 'fresh-tok-a1',
+            tokenExpiresInSeconds: 3599,
+            refreshedAt: '2026-12-01T17:00:00.000Z',
+          };
+        }
+        if (accountId === 'acct-b' && endpoint === 'ep-b-ghost') {
+          return {
+            endpoint,
+            accountId,
+            proxyUrl: 'https://8080-ep-b.prod.r.colab.dev',
+            proxyToken: 'fresh-tok-b',
+            tokenExpiresInSeconds: 3500,
+            refreshedAt: '2026-12-01T17:00:01.000Z',
+          };
+        }
+        return null;
+      },
+    };
+
+    const tools = new Map();
+    const mockServer = {
+      registerTool(name, cfg, handler) {
+        tools.set(name, { cfg, handler });
+      },
+    };
+    const cache = new DashboardCache();
+    registerAgentTools(mockServer, 'ui://agy-colab/panel.html', store, mockAuth, mockApi, cache, undefined, 'build-inproc');
+    registerAppOnlyTools(mockServer, 'ui://agy-colab/panel.html', store, mockAuth, mockApi, cache, undefined, 'build-inproc');
+
+    // 1. colab_refresh_card_token: explicit accountId, via lease, via account scan, and missing error
+    const refreshHandler = tools.get('colab_refresh_card_token').handler;
+    const rExplicit = await refreshHandler({ endpoint: 'ep-a1', accountId: 'acct-a' });
+    assert.equal(rExplicit.structuredContent.proxyToken, 'fresh-tok-a1');
+    assert.equal(rExplicit.structuredContent.accountId, 'acct-a');
+
+    const rViaLease = await refreshHandler({ endpoint: 'ep-a1' });
+    assert.equal(rViaLease.structuredContent.proxyToken, 'fresh-tok-a1');
+
+    const rViaScan = await refreshHandler({ endpoint: 'ep-b-ghost' });
+    assert.equal(rViaScan.structuredContent.proxyToken, 'fresh-tok-b');
+    assert.equal(rViaScan.structuredContent.accountId, 'acct-b');
+
+    await assert.rejects(() => refreshHandler({ endpoint: 'ep-nonexistent' }), /未在任何账号下找到活跃显卡/);
+
+    // 2. colab_status: accountId filtering scopes alerts & totals and avoids "undefined/undefined GB"
+    const statusHandler = tools.get('colab_status').handler;
+    const stAll = await statusHandler({});
+    assert.equal(stAll.structuredContent.accounts.length, 2);
+    assert.equal(stAll.structuredContent.totals.ghostCount, 1);
+    assert.ok(stAll.structuredContent.alerts.some((a) => a.accountId === 'acct-b' && a.code === 'GHOST_GPU'));
+    assert.ok(!stAll.content[0].text.includes('undefined'), 'status text must never contain undefined');
+
+    const stFiltered = await statusHandler({ accountId: 'acct-a' });
+    assert.equal(stFiltered.structuredContent.accounts.length, 1);
+    assert.equal(stFiltered.structuredContent.accounts[0].id, 'acct-a');
+    assert.equal(stFiltered.structuredContent.runtimes.length, 1);
+    assert.equal(stFiltered.structuredContent.alerts.length, 0, 'filtered colab_status must not leak alerts from other accounts');
+    assert.equal(stFiltered.structuredContent.totals.totalBalance, 300);
+    assert.equal(stFiltered.structuredContent.totals.readyCount, 1);
+    assert.equal(stFiltered.structuredContent.totals.ghostCount, 0);
+
+    // 3. app_account_remove: fail-closed when listAssignments throws, allowed with force:true, still refused if active GPU
+    await store.saveAccount(
+      {
+        id: 'acct-remove-test',
+        label: 'Removable',
+        email: 'rm@example.com',
+        note: '',
+        source: 'oauth',
+        createdAt: new Date().toISOString(),
+      },
+      { refreshToken: 'rt-rm', clientId: 'cid', clientSecret: 'csec' }
+    );
+    const removeHandler = tools.get('app_account_remove').handler;
+
+    removeListMode = 'error';
+    await assert.rejects(
+      () => removeHandler({ accountId: 'acct-remove-test' }),
+      /无法核验该账号是否有在跑 GPU/
+    );
+    assert.ok(await store.getAccountMeta('acct-remove-test'), 'fail-closed error must preserve account in store');
+
+    // Active GPU must ALWAYS refuse removal, even with force: true
+    removeListMode = 'active';
+    await assert.rejects(
+      () => removeHandler({ accountId: 'acct-remove-test', force: true }),
+      /活跃 GPU 运行中/
+    );
+    assert.ok(await store.getAccountMeta('acct-remove-test'), 'active GPU must block removal even with force=true');
+
+    // Network error + force: true removes account cleanly and invalidates token
+    removeListMode = 'error';
+    const rmForced = await removeHandler({ accountId: 'acct-remove-test', force: true });
+    assert.equal(rmForced.structuredContent.removed, true);
+    assert.equal(await store.getAccountMeta('acct-remove-test'), null);
+    assert.ok(invalidatedTokens.includes('acct-remove-test'));
+
+    // 4. app_test_proxy_pool (#21 regression): clearing draft proxyPool: [] with unchanged proxyUrl probes legacyUrl, NOT stale savedUrl
+    await store.updateConfig({
+      proxyEnabled: true,
+      proxyUrl: legacyUrl,
+      proxyPool: [{ id: 'saved-1', name: 'Saved Node', url: savedUrl, enabled: true }],
+      proxyPoolStrategy: 'per_account',
+    });
+    const testPoolHandler = tools.get('app_test_proxy_pool').handler;
+    const probeRes = await testPoolHandler({
+      proxyEnabled: true,
+      proxyUrl: legacyUrl,
+      proxyPool: [],
+    });
+    assert.equal(probeRes.structuredContent.nodes.length, 1);
+    assert.equal(probeRes.structuredContent.nodes[0].id, 'legacy-default');
+    assert.ok(hitsLegacy >= 1, 'draft empty proxyPool with unchanged proxyUrl must probe legacyUrl');
+    assert.equal(hitsSaved, 0, 'must NOT probe stale saved proxyPool node when draft proxyPool is cleared');
+  } finally {
+    legacyProxySrv.close();
+    savedProxySrv.close();
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});

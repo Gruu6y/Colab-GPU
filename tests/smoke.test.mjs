@@ -1,0 +1,243 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, '..');
+const serverEntry = path.join(repoRoot, 'dist', 'server.mjs');
+
+class StdioMcpClient {
+  constructor(proc) {
+    this.proc = proc;
+    this.nextId = 1;
+    this.pending = new Map();
+    this.buffer = '';
+    proc.stdout.setEncoding('utf8');
+    proc.stdout.on('data', (chunk) => {
+      this.buffer += chunk;
+      while (true) {
+        const nl = this.buffer.indexOf('\n');
+        if (nl === -1) break;
+        const line = this.buffer.slice(0, nl).trim();
+        this.buffer = this.buffer.slice(nl + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        if (msg.id !== undefined && this.pending.has(msg.id)) {
+          const { resolve, reject } = this.pending.get(msg.id);
+          this.pending.delete(msg.id);
+          if (msg.error) reject(new Error(JSON.stringify(msg.error)));
+          else resolve(msg.result);
+        }
+      }
+    });
+  }
+
+  request(method, params = {}) {
+    const id = this.nextId++;
+    const payload = JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n';
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`Timeout waiting for ${method}`));
+      }, 10000);
+      this.pending.set(id, {
+        resolve: (v) => {
+          clearTimeout(timer);
+          resolve(v);
+        },
+        reject: (e) => {
+          clearTimeout(timer);
+          reject(e);
+        },
+      });
+      this.proc.stdin.write(payload);
+    });
+  }
+
+  notify(method, params = {}) {
+    this.proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n');
+  }
+}
+
+test('MCP stdio server initializes, serves ui:// resource, and enforces visibility metadata', async () => {
+  const tempDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-test-'));
+  const proc = spawn(process.execPath, [serverEntry], {
+    env: { ...process.env, AGY_COLAB_DATA_DIR: tempDataDir },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  const client = new StdioMcpClient(proc);
+  try {
+    const initRes = await client.request('initialize', {
+      protocolVersion: '2025-03-26',
+      capabilities: {},
+      clientInfo: { name: 'smoke-test', version: '1.0.0' },
+    });
+    assert.equal(initRes.serverInfo.name, 'agy-colab');
+    assert.ok(initRes.capabilities.resources);
+    assert.ok(initRes.capabilities.tools);
+
+    client.notify('notifications/initialized', {});
+
+    const toolsRes = await client.request('tools/list', {});
+    const byName = Object.fromEntries(toolsRes.tools.map((t) => [t.name, t]));
+
+    assert.ok(byName.colab_open_panel, 'colab_open_panel must exist');
+    const entrypoints = byName.colab_open_panel._meta?.['com.google.antigravity/ui']?.entrypoints || [];
+    assert.deepEqual(
+      entrypoints.map((e) => e.type),
+      ['aux_pane', 'global']
+    );
+    assert.equal(byName.colab_open_panel._meta?.ui?.resourceUri, 'ui://agy-colab/panel.html');
+    assert.deepEqual(Object.keys(byName.colab_open_panel.inputSchema?.properties || {}), []);
+
+    assert.ok(byName.app_get_dashboard, 'app_get_dashboard must exist');
+    assert.deepEqual(byName.app_get_dashboard._meta?.ui?.visibility, ['app']);
+    assert.deepEqual(Object.keys(byName.app_get_dashboard.inputSchema?.properties || {}), []);
+    assert.deepEqual(byName.app_stop_runtime._meta?.ui?.visibility, ['app']);
+
+    // New app-only tools & model-visible token refresh tool
+    assert.ok(byName.app_refresh_dashboard, 'app_refresh_dashboard must exist');
+    assert.deepEqual(byName.app_refresh_dashboard._meta?.ui?.visibility, ['app']);
+    assert.deepEqual(Object.keys(byName.app_refresh_dashboard.inputSchema?.properties || {}), []);
+
+    assert.ok(byName.app_test_proxy_pool, 'app_test_proxy_pool must exist');
+    assert.deepEqual(byName.app_test_proxy_pool._meta?.ui?.visibility, ['app']);
+
+    assert.ok(byName.app_add_balance_batch, 'app_add_balance_batch must exist');
+    assert.deepEqual(byName.app_add_balance_batch._meta?.ui?.visibility, ['app']);
+
+    assert.ok(byName.colab_refresh_card_token, 'colab_refresh_card_token must exist');
+    assert.equal(byName.colab_refresh_card_token._meta?.ui?.visibility, undefined, 'colab_refresh_card_token must be model-visible');
+
+    const resRead = await client.request('resources/read', { uri: 'ui://agy-colab/panel.html' });
+    assert.equal(resRead.contents[0].mimeType, 'text/html;profile=mcp-app');
+    const html = resRead.contents[0].text;
+    assert.ok(html.includes('<div id="root"></div>'));
+    assert.ok(Buffer.byteLength(html, 'utf8') < 10 * 1024 * 1024);
+
+    // Extract injected serverBuildId handshake tag from HTML resource
+    const buildIdMatch = html.match(/window\.__AGY_DISK_BUILD_ID__\s*=\s*"([^"]+)"/);
+    assert.ok(buildIdMatch && buildIdMatch[1], 'UI HTML must inject window.__AGY_DISK_BUILD_ID__');
+    const diskBuildId = buildIdMatch[1];
+
+    // Call colab_open_panel, app_get_dashboard, and app_refresh_dashboard with empty {}
+    const openRes = await client.request('tools/call', { name: 'colab_open_panel', arguments: {} });
+    assert.ok(!openRes.isError);
+    assert.ok(Array.isArray(openRes.structuredContent.accounts));
+    assert.ok(Array.isArray(openRes.structuredContent.runtimes));
+    assert.equal(openRes.structuredContent.mode, 'live');
+    assert.equal(openRes.structuredContent.protocolVersion, 3);
+    assert.equal(openRes.structuredContent.serverBuildId, diskBuildId);
+    assert.ok(openRes.structuredContent.proxyPoolStatus);
+    assert.ok('activeRace' in openRes.structuredContent);
+
+    const dashRes = await client.request('tools/call', { name: 'app_get_dashboard', arguments: {} });
+    assert.equal(dashRes.structuredContent.mode, 'live');
+    assert.equal(dashRes.structuredContent.protocolVersion, 3);
+    assert.equal(dashRes.structuredContent.serverBuildId, diskBuildId);
+    assert.ok(dashRes.structuredContent.proxyPoolStatus);
+
+    const refreshRes = await client.request('tools/call', { name: 'app_refresh_dashboard', arguments: {} });
+    assert.equal(refreshRes.structuredContent.protocolVersion, 3);
+    assert.equal(refreshRes.structuredContent.serverBuildId, diskBuildId);
+    assert.ok(refreshRes.structuredContent.proxyPoolStatus);
+
+    // Verify app_set_config validates proxyPool strictly and masks credentials in proxyPoolStatus
+    let rejectedSocks = false;
+    try {
+      const badCfg = await client.request('tools/call', {
+        name: 'app_set_config',
+        arguments: {
+          proxyPool: [{ id: 'bad-1', name: 'Socks', url: 'socks5://127.0.0.1:1080', enabled: true }],
+        },
+      });
+      rejectedSocks = Boolean(badCfg?.isError);
+    } catch {
+      rejectedSocks = true;
+    }
+    assert.equal(rejectedSocks, true, 'app_set_config must reject socks5:// proxy nodes');
+
+    // Local stub proxy on 127.0.0.1 so app_test_proxy_pool never touches the internet
+    const stubProxy = net.createServer((socket) => {
+      socket.once('data', () => {
+        socket.end('HTTP/1.1 407 Proxy Authentication Required\r\nConnection: close\r\n\r\n');
+      });
+      socket.on('error', () => {});
+    });
+    await new Promise((resolve) => stubProxy.listen(0, '127.0.0.1', resolve));
+    const stubPort = stubProxy.address().port;
+    try {
+      const secretProxyUrl = `http://alice:superSecretPass99@127.0.0.1:${stubPort}`;
+      const setCfgRes = await client.request('tools/call', {
+        name: 'app_set_config',
+        arguments: {
+          proxyEnabled: true,
+          proxyPoolStrategy: 'fastest',
+          proxyPool: [{ id: 'node-local', name: 'Local Stub', url: secretProxyUrl, enabled: true }],
+        },
+      });
+      assert.ok(!setCfgRes.isError);
+      assert.equal(setCfgRes.structuredContent.config.proxyPoolStrategy, 'fastest');
+      assert.equal(setCfgRes.structuredContent.proxyPoolStatus.nodes.length, 1);
+      assert.ok(
+        !JSON.stringify(setCfgRes.structuredContent.proxyPoolStatus).includes('superSecretPass99'),
+        'proxyPoolStatus must mask proxy credentials'
+      );
+
+      // Probe via app_test_proxy_pool against local stub (ZERO real internet requests)
+      const probeRes = await client.request('tools/call', {
+        name: 'app_test_proxy_pool',
+        arguments: {
+          proxyEnabled: true,
+          proxyPoolStrategy: 'fastest',
+          proxyPool: [{ id: 'node-local', name: 'Local Stub', url: secretProxyUrl, enabled: true }],
+        },
+      });
+      assert.ok(!probeRes.isError);
+      assert.equal(probeRes.structuredContent.nodes.length, 1);
+      assert.equal(probeRes.structuredContent.nodes[0].id, 'node-local');
+      assert.ok(
+        !JSON.stringify(probeRes.structuredContent).includes('superSecretPass99'),
+        'app_test_proxy_pool output must never leak proxy credentials'
+      );
+    } finally {
+      stubProxy.close();
+    }
+
+    // Verify app_add_balance_batch records a 90-day batch
+    const batchRes = await client.request('tools/call', {
+      name: 'app_add_balance_batch',
+      arguments: {
+        accountId: 'smoke-acct',
+        amountCu: 500,
+        grantedAt: '2026-12-01T00:00:00.000Z',
+      },
+    });
+    assert.ok(!batchRes.isError);
+    assert.equal(batchRes.structuredContent.batch.initialCu, 500);
+    assert.ok(batchRes.structuredContent.batch.expiresAt);
+    assert.equal(batchRes.structuredContent.summary.remainingCu, 500);
+
+    // Verify PKCE OAuth start returns official Cloud SDK redirect URI
+    const oauthRes = await client.request('tools/call', { name: 'app_oauth_start', arguments: {} });
+    const authUrl = oauthRes.structuredContent.authUrl;
+    assert.ok(authUrl.includes('sdk.cloud.google.com%2Fapplicationdefaultauthcode.html'));
+    assert.ok(authUrl.includes('token_usage=remote'));
+    assert.ok(authUrl.includes('code_challenge_method=S256'));
+
+    // Verify legacy scanner does not leak secrets
+    const scanRes = await client.request('tools/call', { name: 'app_legacy_scan', arguments: {} });
+    const serialized = JSON.stringify(scanRes.structuredContent);
+    assert.ok(!serialized.includes('refresh_token'));
+    assert.ok(!serialized.includes('client_secret'));
+  } finally {
+    proc.kill();
+    fs.rmSync(tempDataDir, { recursive: true, force: true });
+  }
+});

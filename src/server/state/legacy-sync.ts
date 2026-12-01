@@ -1,0 +1,259 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { AuthManager } from '../colab/auth.js';
+import type {
+  AccountCredentials,
+  AccountMeta,
+  PluginStore,
+} from '../state/store.js';
+import { sanitizeId, writeJsonAtomic } from '../state/store.js';
+
+export interface LegacySessionRecord {
+  name: string;
+  endpoint: string;
+  token?: string;
+  url?: string;
+  token_expires_at?: string | null;
+  variant?: string;
+  accelerator?: string;
+  machine_shape?: string;
+  kernel_id?: string | null;
+  session_id?: string | null;
+  last_execution?: [string | null, string | null, string | null] | null;
+  running?: string | null;
+}
+
+function writeLegacySessionsAtomic(sessionsPath: string, data: Record<string, LegacySessionRecord>): void {
+  writeJsonAtomic(sessionsPath, data);
+}
+
+export function upsertLegacySession(
+  sessionsPath: string | null | undefined,
+  session: {
+    name: string;
+    token: string;
+    url: string;
+    endpoint: string;
+    tokenExpiresInSeconds?: number;
+    accelerator: string;
+    machineShape: 'High-RAM' | 'Standard';
+  }
+): void {
+  if (!sessionsPath) return;
+  let existing: Record<string, LegacySessionRecord> = {};
+  try {
+    if (fs.existsSync(sessionsPath)) {
+      const parsed = JSON.parse(fs.readFileSync(sessionsPath, 'utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        existing = parsed as Record<string, LegacySessionRecord>;
+      }
+    }
+  } catch {
+    existing = {};
+  }
+
+  for (const [key, entry] of Object.entries(existing)) {
+    if (entry && entry.endpoint === session.endpoint && key !== session.name) {
+      delete existing[key];
+    }
+  }
+
+  existing[session.name] = {
+    name: session.name,
+    token: session.token,
+    url: session.url,
+    endpoint: session.endpoint,
+    token_expires_at: session.tokenExpiresInSeconds
+      ? new Date(Date.now() + session.tokenExpiresInSeconds * 1000).toISOString()
+      : null,
+    variant: 'GPU',
+    accelerator: session.accelerator.toUpperCase(),
+    machine_shape: session.machineShape === 'High-RAM' ? 'HIGH_RAM' : 'STANDARD',
+    kernel_id: null,
+    session_id: null,
+    last_execution: null,
+    running: null,
+  };
+
+  writeLegacySessionsAtomic(sessionsPath, existing);
+}
+
+export function removeLegacySessionByEndpoint(
+  sessionsPath: string | null | undefined,
+  endpoint: string
+): void {
+  if (!sessionsPath || !fs.existsSync(sessionsPath)) return;
+  let existing: Record<string, LegacySessionRecord> = {};
+  try {
+    const parsed = JSON.parse(fs.readFileSync(sessionsPath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+    existing = parsed as Record<string, LegacySessionRecord>;
+  } catch {
+    return;
+  }
+
+  let changed = false;
+  for (const [key, entry] of Object.entries(existing)) {
+    if (entry && entry.endpoint === endpoint) {
+      delete existing[key];
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    writeLegacySessionsAtomic(sessionsPath, existing);
+  }
+}
+
+export interface DiscoveredLegacyAccount {
+  idHint: string;
+  dirPath: string;
+  adcPath: string;
+  sessionsPath: string | null;
+  activeSessionNames: string[];
+  alreadyImported: boolean;
+  isReserved: boolean;
+}
+
+export function scanLegacyAccounts(
+  existingAccounts: AccountMeta[],
+  homeDir = os.homedir()
+): DiscoveredLegacyAccount[] {
+  const roots = [
+    path.join(homeDir, '.colab-accounts'),
+    path.join(homeDir, '.colab-cinema', 'accounts'),
+  ];
+
+  const importedAdcPaths = new Set(
+    existingAccounts.map((a) => (a.legacyAdcPath ? path.resolve(a.legacyAdcPath).toLowerCase() : ''))
+  );
+  const discovered: DiscoveredLegacyAccount[] = [];
+  const seenDirs = new Set<string>();
+
+  function visitDir(dirPath: string, depth: number, isReserved: boolean): void {
+    const resolved = path.resolve(dirPath);
+    if (seenDirs.has(resolved) || !fs.existsSync(resolved)) return;
+    seenDirs.add(resolved);
+
+    const adcPath = path.join(resolved, 'adc_credentials.json');
+    if (fs.existsSync(adcPath)) {
+      const sessionsFile = path.join(resolved, 'sessions.json');
+      const hasSessions = fs.existsSync(sessionsFile);
+      const sessionMap = hasSessions ? readLegacySessionMap(sessionsFile) : {};
+      discovered.push({
+        idHint: path.basename(resolved),
+        dirPath: resolved,
+        adcPath,
+        sessionsPath: hasSessions ? sessionsFile : null,
+        activeSessionNames: Object.values(sessionMap).map((s) => s.name),
+        alreadyImported: importedAdcPaths.has(path.resolve(adcPath).toLowerCase()),
+        isReserved,
+      });
+      return;
+    }
+
+    if (depth >= 2) return;
+    try {
+      const children = fs.readdirSync(resolved, { withFileTypes: true });
+      for (const child of children) {
+        if (!child.isDirectory()) continue;
+        visitDir(
+          path.join(resolved, child.name),
+          depth + 1,
+          isReserved || child.name.toLowerCase() === 'reserved'
+        );
+      }
+    } catch {
+      // ignore unreadable dirs
+    }
+  }
+
+  for (const root of roots) {
+    visitDir(root, 0, false);
+  }
+
+  return discovered;
+}
+
+export function readLegacySessionMap(sessionsPath?: string | null): Record<string, LegacySessionRecord> {
+  if (!sessionsPath || !fs.existsSync(sessionsPath)) return {};
+  try {
+    const raw = JSON.parse(fs.readFileSync(sessionsPath, 'utf8')) as Record<string, LegacySessionRecord>;
+    const byEndpoint: Record<string, LegacySessionRecord> = {};
+    for (const [sessionName, entry] of Object.entries(raw || {})) {
+      if (entry && typeof entry.endpoint === 'string' && entry.endpoint) {
+        byEndpoint[entry.endpoint] = {
+          ...entry,
+          name: entry.name || sessionName,
+        };
+      }
+    }
+    return byEndpoint;
+  } catch {
+    return {};
+  }
+}
+
+export async function importLegacyAccount(
+  store: PluginStore,
+  auth: AuthManager,
+  opts: { dirPath: string; label?: string; note?: string }
+): Promise<AccountMeta> {
+  const resolvedDir = path.resolve(opts.dirPath);
+  const adcPath = path.join(resolvedDir, 'adc_credentials.json');
+  if (!fs.existsSync(adcPath)) {
+    throw new Error(`未找到凭证文件: ${adcPath}`);
+  }
+
+  const rawCreds = JSON.parse(fs.readFileSync(adcPath, 'utf8')) as Partial<AccountCredentials>;
+  if (!rawCreds.client_id || !rawCreds.client_secret || !rawCreds.refresh_token) {
+    throw new Error(`凭证文件缺少必要字段 (client_id / client_secret / refresh_token): ${adcPath}`);
+  }
+
+  const creds: AccountCredentials = {
+    type: 'authorized_user',
+    client_id: rawCreds.client_id,
+    client_secret: rawCreds.client_secret,
+    refresh_token: rawCreds.refresh_token,
+    ...(rawCreds.quota_project_id ? { quota_project_id: rawCreds.quota_project_id } : {}),
+  };
+
+  const sessionsPath = path.join(resolvedDir, 'sessions.json');
+  const existing = await store.listAccounts();
+  const baseId = sanitizeId(path.basename(resolvedDir));
+  const reused = existing.find(
+    (a) =>
+      a.id === baseId ||
+      (a.legacyAdcPath && path.resolve(a.legacyAdcPath).toLowerCase() === path.resolve(adcPath).toLowerCase())
+  );
+  const id = reused ? reused.id : baseId;
+
+  const meta: AccountMeta = {
+    id,
+    label: opts.label?.trim() || reused?.label || path.basename(resolvedDir),
+    email: reused?.email || `${path.basename(resolvedDir)} (ADC)`,
+    note: opts.note?.trim() || reused?.note || '',
+    ...(reused?.tierTag ? { tierTag: reused.tierTag } : {}),
+    source: 'imported',
+    legacyAdcPath: adcPath,
+    legacySessionsPath: sessionsPath,
+    createdAt: reused?.createdAt || new Date().toISOString(),
+  };
+
+  await store.saveAccount(meta, creds);
+
+  // Best-effort resolve real email via proxy without failing import if offline
+  try {
+    const token = await auth.getAccessToken(meta.id, true);
+    const config = await store.getConfig();
+    const resolvedEmail = await auth.fetchUserEmail(token, config, meta.id);
+    if (resolvedEmail) {
+      return (await store.updateAccountMeta(meta.id, { email: resolvedEmail })) || meta;
+    }
+  } catch {
+    // keep fallback email
+  }
+
+  return meta;
+}

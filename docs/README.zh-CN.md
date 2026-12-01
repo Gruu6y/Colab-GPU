@@ -1,0 +1,167 @@
+<div align="center">
+
+<img src="../assets/logo.svg" width="96" height="96" alt="Colab GPU Logo" />
+
+# Colab GPU · Antigravity Colab 算力驾驶舱
+
+**直连 Google Colab API 的多规格并发抢卡引擎、多出口代理池与 Agent 协同算力插件**
+
+[English](../README.md) | **简体中文 (当前)**
+
+多规格并发抢卡 · 多出口代理池与熔断器 · 多账号隔离登录 · 多信号防空烧雷达 · 原子卡位租约 · Phase 1 只读 Agent 任务池
+
+[**路线图与多宿主支持**](./ROADMAP.md) · [**架构宪章**](../.github/ARCHITECTURE.md) · [**更新日志**](../CHANGELOG.md) · [**下载发布包 (Releases)**](https://github.com/Gruu6y/Colab-GPU/releases) · [**社区讨论 (Discussions)**](https://github.com/Gruu6y/Colab-GPU/discussions) · [**问题反馈 (Issues)**](https://github.com/Gruu6y/Colab-GPU/issues)
+
+<p>
+  <a href="https://github.com/Gruu6y/Colab-GPU/releases"><img src="https://img.shields.io/github/v/release/Gruu6y/Colab-GPU?style=flat-square&color=3186ff&label=Release" alt="Latest Release" /></a>
+  <img src="https://img.shields.io/badge/Version-1.0.0-0f172a?style=flat-square" alt="Version 1.0.0" />
+  <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-1e293b?style=flat-square" alt="Platform" />
+  <img src="https://img.shields.io/badge/Node-%3E%3D22.0.0-16a34a?style=flat-square" alt="Node >= 22" />
+  <a href="https://github.com/Gruu6y/Colab-GPU/actions"><img src="https://img.shields.io/github/actions/workflow/status/Gruu6y/Colab-GPU/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" /></a>
+  <a href="../LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-2563eb?style=flat-square" alt="License: GPL-3.0" /></a>
+  <a href="../NOTICE"><img src="https://img.shields.io/badge/Attribution-Required%20(NOTICE)-8b5cf6?style=flat-square" alt="Attribution Required" /></a>
+</p>
+<p><sub>🟢 <strong>v1.0.0 正式开源发布</strong> — 这个插件目前<strong>暂时只支持 Antigravity</strong>；只要有用户 **[提出 Issue](https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml)** 指定你想用的 Harness（如 Claude Code、Cursor、Codex、Windsurf、Cline 等），会<strong>立刻增加对用户提出的 Harness 的支持</strong>！</sub></p>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./images/hero-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="./images/hero-light.png" />
+  <img src="./images/hero-dark.png" width="100%" alt="Colab GPU v1.0.0 控制台面板展示" />
+</picture>
+
+<sub>上图为使用虚构账号与示例任务渲染的面板示意，不含任何真实凭据或用户工作区。</sub>
+
+</div>
+
+> **非官方社区项目与宿主适配承诺**
+>
+> **Colab GPU (`agy-colab`) 为独立开源项目，与 Google LLC 无任何隶属、赞助或官方背书关系。**
+> 文中提及的 “Google”、“Google Colab” 与 “Antigravity” 仅作兼容性说明用途。
+>
+> **关于宿主 Harness 支持范围**：`v1.0.0` 当前**暂时只支持 Google Antigravity**；**只要有用户提交 Issue 提出想要接入其他 Harness / MCP Host**（例如 Claude Code、Cursor、Codex、Windsurf、Cline、Zed 等），我们会**立刻排期并增加对应 Harness 的适配支持**！👉 [**提交 Harness 适配需求**](https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml)
+
+---
+
+## 核心亮点
+
+- **零浏览器、直连 Colab API 的原生 MCP App 控制台**：完全基于 Node + `undici` 与 Google Colab 服务端接口直连，不依赖 Puppeteer / 浏览器页面爬取，前端以单文件 MCP App (`ui://agy-colab/panel.html`) 原生嵌在 Antigravity 侧边栏（Sidecar）中。
+- **多规格并发抢卡引擎（AIMD 429 退避 + 增量防超抢）**：支持同时勾选多张 GPU 规格（`G4 96G`、`A100 80G`、`A100 40G`、`V100 16G`、`L4 24G`、`T4 16G`），单卡自动 2 路并发抢占；抢卡前自动采样各账号存量卡基线并增量保留、超额自动清退校验（`stopAndVerify`），严防 A100 80G 隐式降级为 40G，并在遇到 HTTP `429` 时自适应减半并发与尊重 `Retry-After`。
+- **多出口代理池与熔断器（Multi-Exit Proxy Pool）**：支持 `direct` 直连、`single` 单代理与多节点 `pool`，提供按账号确定性亲和（`per_account`，故障自动切换）、最低延迟优选（`fastest` EMA 测速）与轮询（`round_robin`）三种策略；内建节点级 `ProxyAgent` 复用、指数冷却熔断与半开试探、`retries === 0` 单次透明故障转移、不污染线上池的隔离探针测速，以及全链路代理账密脱敏。
+- **多账号隔离 OAuth 与 90 天 FIFO 算力账本**：内置 PKCE OAuth 多账号隔离登录（支持通过环境变量 `AGY_COLAB_OAUTH_CLIENT_ID` / `AGY_COLAB_OAUTH_CLIENT_SECRET` 覆盖自有 GCP Client），兼容一键扫描导入 `~/.colab-accounts` 与 `~/.colab-cinema` 历史 ADC 凭据；支持算力充值批次登记、90 天 FIFO 过期推演与单次接口异常归零保护。
+- **多信号防空烧雷达、幽灵卡探测与持久化静音（Snooze）**：综合 GPU 利用率、VRAM 显存波动、宿主 RAM / 磁盘字节增量、死循环保活脚本（`vram_resident` 且无探针盲区误报）、冷启动宽限、待用卡超时 `ready_timeout` 以及 `< 10` 分钟的 Agent 任务心跳进行精准告警，支持按卡持久化 Snooze 与纯网页 `[GHOST]` 幽灵卡感知。
+- **原子卡位租约池 + Phase 1 只读任务池**：`PluginStore` 按域加锁保障并发不丢更新；Agent 通过 `colab_claim_card` 原子认领、通过 `colab_task_create`（**强制填写 ETA**）向只读任务池丢入双方协商好的任务，训练期间每 `5–8` 分钟发送 `colab_task_update` 心跳防误报，超 50 分钟长任务可通过 `colab_refresh_card_token` 热续期 `proxyToken` 不断内核，完成后通过 `colab_release_card` 放回待用或彻底关停计费。
+
+---
+
+## 视觉概览
+
+### 1. 四大核心能力矩阵
+
+<p align="center">
+  <img src="./images/features-bento.png" width="100%" alt="Colab GPU 四大核心能力" />
+</p>
+
+| 模块 | 解决什么问题 | 核心工程机制 |
+| :--- | :--- | :--- |
+| **并发抢卡引擎** | 跨多账号精准抢占指定规格与数量 | 并发前存量快照 diff + 单卡双路并发 + AIMD `429` 退避 + `stopAndVerify` 清退校验 |
+| **多出口代理池** | 多节点分流与代理异常高可用切换 | `per_account` / `fastest` / `round_robin` + 指数退避熔断 + 隔离测速探针 |
+| **防空烧雷达** | 杜绝卡在后台空耗 CU 又避免误告警 | VRAM + GPU + RAM + Disk + 任务心跳 (<10m) 多信号融合 + 持久化 Snooze + 幽灵卡感知 |
+| **Agent 租约与任务池** | 多 Agent 抢同一张卡冲突与进度不透明 | 原子 `ready -> in_use` 锁 + 强制 ETA 上报 + `5–8m` 心跳 + 60m Token 热续期 |
+
+### 2. 双可见性 MCP 架构设计
+
+<p align="center">
+  <img src="./images/architecture.png" width="100%" alt="Colab GPU 双可见性 MCP 架构图" />
+</p>
+
+**严格的模型权限与前端权限隔离（`10` 个模型可见 Agent 工具 vs. `19` 个仅前端可见 UI 工具）**：
+- **模型可见 Agent 工具（`colab_*`）**：`colab_open_panel`、`colab_status`、`colab_discover_ready_cards`、`colab_claim_card`、`colab_refresh_card_token`、`colab_release_card`、`colab_task_create`、`colab_task_update`、`colab_task_list`、`colab_task_remove`。
+- **仅前端 UI 可见工具（`app_*`，`visibility: ['app']`）**：完全隐藏在 Sidecar 面板上下文内，不占用 LLM 工具窗口，覆盖看板查询、配置热保存、多节点代理测速、OAuth 授权、账号删改、算力批次回填、手工抢停卡及 Snooze 控制。
+
+<details>
+<summary><strong>技术深潜：并发抢卡、代理熔断、防空烧与域锁持久化（点击展开）</strong></summary>
+
+1. **增量基线抢卡与 A100 隐式降级防护（`src/server/colab/racer.ts`）**：抢卡前对候选账号拉取现存 Assignments，任何预检失败的账号直接跳过而非误用空基线；对 `A100 80G` 进行 Jupyter VRAM 探针实测，若平台静默发下 40G 卡而未勾选 `A100 40G` 则立即自动退还。
+2. **多出口代理池隔离与凭据脱敏（`src/server/net/proxy-pool.ts` / `http.ts`）**：`per_account` 基于账号 ID 确定性哈希绑定同一出口 IP，单节点故障自动故障转移；`app_test_proxy_pool` 使用独立短生命周期分发器执行探针，不破坏现网长连接；所有含账密的代理 URL 均经过 `maskProxyUrl` 与 `scrubProxyCredentialsFromText` 脱敏。
+3. **多信号防空烧检测（`src/server/state/dashboard-cache.ts` / `colab/runtime.ts`）**：正确兼容 `0..1` 比例与 `0..100` 百分比的 GPU 利用率字段，彻底消除探针失败时误报 `vram_resident` 的盲区；连续 2 次瞬态失败由缓存兜底，避免页面闪烁。
+4. **分域异步锁与版本握手（`src/server/state/store.ts` / `server/index.ts`）**：`leases`、`tasks`、`config`、`accounts`、`ledger` 各自持有独立异步锁；每次看板响应附带 `protocolVersion: 3` 与 `serverBuildId`，当本地磁盘服务端更新后自动提示用户在 Plugins Manager 开关重连。
+
+</details>
+
+---
+
+## 快速开始
+
+> **环境要求**：**Node.js >= 22.0.0**，目前配合 **Google Antigravity** 使用（其他 Harness 提 Issue 即刻适配）。
+
+### 方式 A：下载便携发布包（推荐 · 免 `npm install`）
+
+1. 前往 [**GitHub Releases**](https://github.com/Gruu6y/Colab-GPU/releases/latest) 下载 `agy-colab-v1.0.0.zip`（Windows）或 `agy-colab-v1.0.0.tar.gz`（macOS / Linux），并核对 `SHA256SUMS.txt`。
+2. 解压后进入 `agy-colab/` 目录执行：
+
+```bash
+node install-portable.mjs
+```
+
+3. 在 Antigravity 的 **Plugins Manager** 中开启 **`Colab GPU` (`agy-colab`)**（更新后开关重载一次），对 Agent 说 `"打开 Colab GPU 面板"` 或调用 `colab_open_panel`。
+
+### 方式 B：从源码构建安装（开发者）
+
+```bash
+git clone https://github.com/Gruu6y/Colab-GPU.git
+cd Colab-GPU
+
+npm ci
+npm run build
+npm run install:plugin
+```
+
+`npm run install:plugin` 会自动安装至 `~/.gemini/config/plugins/agy-colab`（默认使用 symlink/junction 链接 `node_modules`，也可加 `-- --copy-deps` 独立复制生产依赖）。
+
+### 想在其他 Harness 使用？（Claude Code / Cursor / Codex / Windsurf / Cline 等）
+
+本插件目前**暂时只支持 Antigravity**。如果你希望它在其他 Harness 或 MCP 宿主中运行，欢迎直接 **[提交 Harness 适配 Issue](https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml)**，看到后会立刻跟进补齐支持！
+
+---
+
+## Agent 协作协议（`colab-agent-workflow` Skill）
+
+插件自带 [`skills/colab-agent-workflow/SKILL.md`](../skills/colab-agent-workflow/SKILL.md) 规范，约束 Agent 安全用卡：
+
+1. **查卡与认领**：先调 `colab_status` 与 `colab_discover_ready_cards` 找待用卡，再调 `colab_claim_card` 原子认领；严禁动用其他 Agent 的 `in_use` 卡。
+2. **丢入只读任务池（强制 ETA）**：用户与 Agent 协商确定任务后，调用 `colab_task_create` 上报正数 `estimatedMinutes`（可选 `estimatedFinishAt`）、步骤清单及 `assignedEndpoint`。
+3. **心跳续命与长任务热续期**：运行期间每 `5–8` 分钟调用 `colab_task_update` 上报进展与修正 ETA；任务预计超 50 分钟时调用 `colab_refresh_card_token` 热更新 `proxyToken`。
+4. **善始善终放卡/停卡**：任务完结先更新状态为 `done` / `failed` 并解绑卡位，随后调用 `colab_release_card`（默认 `action: "stop"` 彻底停卡停费，确认 `stopped: true`）。
+
+---
+
+## 常见问题（FAQ）
+
+- **现在支持哪些宿主 / Harness？**
+  `v1.0.0` 当前暂时仅支持 **Google Antigravity**。由于核心服务遵循标准 MCP 协议，扩展适配难度很低 —— **只要有用户在 Issues 提出需要支持其他 Harness，就会立刻着手增加支持**。
+- **需要自己去 Google Cloud Console 申请 OAuth 凭据吗？**
+  不需要。开箱即用 Cloud SDK 公共桌面端 OAuth + PKCE 流程；如需使用个人 GCP 凭据，可在 `mcp_config.json` 环境变量中设置 `AGY_COLAB_OAUTH_CLIENT_ID` 与 `AGY_COLAB_OAUTH_CLIENT_SECRET`。
+- **更新插件或开关重载会导致已有卡位或账号丢失吗？**
+  不会。账号凭据、卡位租约、算力账本、Snooze 与任务池数据全部保存在独立的 `plugin_data/agy-colab` 目录中，安装更新仅覆盖 `~/.gemini/config/plugins/agy-colab` 下的插件代码。
+
+<details>
+<summary><strong>常用 CLI 命令与目录结构（点击展开）</strong></summary>
+
+```bash
+npm run version:check    # 校验单版本 SSOT 在 package/清单/代码/文档间完全一致
+npm run typecheck        # 分别对前端 UI 与后端 MCP Server 执行 TypeScript 校验
+npm run build            # 构建单文件 UI 与 ESM Server
+npm run test:gates       # 运行 5 项架构/安全/去演示/轻量化资产门禁
+npm test                 # 运行全量单元测试与 MCP Stdio 冒烟测试
+npm run install:plugin   # 安装到本机 Antigravity 插件目录
+npm run package:release  # 打出免依赖便携 .zip / .tar.gz 发布包及 SHA256SUMS.txt
+```
+
+</details>
+
+---
+
+## 开源许可、衍生规范与引用
+
+- **开源协议与归属声明（`GPL-3.0-only` + `NOTICE`）**：本项目（`Copyright (C) 2026 Gruu6y`）采用 **[GNU GPL v3.0](../LICENSE)** 开源，并附带第 7 条署名条款 **[`NOTICE`](../NOTICE)**；所有直接开源依赖清单见 [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md)。任何二次分发或衍生作品须同样以 `GPL-3.0` 公开完整源码并保留原仓库署名链接。
+- **安全反馈与贡献**：安全漏洞请通过 GitHub **Security Advisories** 私密提交（见 [`.github/SECURITY.md`](../.github/SECURITY.md)）；提交 PR 或提案前请先阅读 [`.github/CONTRIBUTING.md`](../.github/CONTRIBUTING.md) 与 [`ROADMAP.md`](./ROADMAP.md)。

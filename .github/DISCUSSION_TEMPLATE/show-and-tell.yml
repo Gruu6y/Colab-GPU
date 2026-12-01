@@ -1,0 +1,8 @@
+title: "[Showcase] "
+body:
+  - type: textarea
+    attributes:
+      label: Workflow / 你的算力集群与 Agent 工作流
+      description: Share your multi-account setup, Task Pool screenshots (with emails/tokens redacted), or workload tips. / 欢迎分享你的多卡抢占配置、任务池效果截图（注意遮挡邮箱和令牌）或实战经验。
+    validations:
+      required: true

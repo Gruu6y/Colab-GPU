@@ -1,0 +1,73 @@
+name-template: 'Colab GPU v$RESOLVED_VERSION'
+tag-template: 'v$RESOLVED_VERSION'
+change-template: '- $TITLE (#$NUMBER) @$AUTHOR'
+
+categories:
+  - title: 'Breaking Changes / 架构与破坏性变更'
+    labels:
+      - 'breaking'
+      - 'breaking-change'
+
+  - title: 'Host Harness Support / 宿主 Harness 适配'
+    labels:
+      - 'area/harness'
+
+  - title: 'Features & Orchestration / 新功能与调度增强'
+    labels:
+      - 'type/enhancement'
+      - 'enhancement'
+      - 'area/racer-colab'
+      - 'area/proxy-pool'
+      - 'area/mcp-tools'
+      - 'area/ui'
+
+  - title: 'Bug Fixes & Reliability / 缺陷修复与稳定性'
+    labels:
+      - 'type/bug'
+      - 'bug'
+      - 'area/state-watchdog'
+
+  - title: 'Agent Skill & Docs / 协议规范与文档'
+    labels:
+      - 'area/skill'
+      - 'type/docs'
+      - 'documentation'
+
+  - title: 'Maintenance & CI / 工程门禁与发布'
+    labels:
+      - 'type/chore'
+      - 'chore'
+
+exclude-labels:
+  - 'skip-changelog'
+  - 'status/duplicate'
+  - 'status/invalid'
+
+version-resolver:
+  major:
+    labels:
+      - 'breaking'
+      - 'breaking-change'
+  minor:
+    labels:
+      - 'type/enhancement'
+      - 'enhancement'
+      - 'area/harness'
+  patch:
+    labels:
+      - 'type/bug'
+      - 'bug'
+      - 'type/docs'
+      - 'type/chore'
+  default: patch
+
+template: |
+  ## What's Changed / 本次更新
+
+  $CHANGES
+
+  ## Contributors / 贡献者
+
+  $CONTRIBUTORS
+
+  **Full Changelog**: https://github.com/$OWNER/$REPOSITORY/compare/$PREVIOUS_TAG...v$RESOLVED_VERSION

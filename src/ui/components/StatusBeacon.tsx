@@ -1,0 +1,312 @@
+import React from 'react';
+import type {
+  ActiveRaceState,
+  AppPage,
+  DashboardAlert,
+  ProxyPoolSnapshot,
+  ProxyPoolStrategy,
+} from '../types';
+
+interface StatusBeaconProps {
+  activePage: AppPage;
+  hostConnected: boolean;
+  loading: boolean;
+  backgroundSyncing?: boolean;
+  backendStale?: boolean;
+  fetchedAt?: string;
+  syncSummary?: {
+    freshCount: number;
+    staleCount: number;
+    errorCount: number;
+  };
+  pollIntervalSec?: number;
+  lastPollError?: string | null;
+  proxyPoolStatus?: ProxyPoolSnapshot | null;
+  totals: {
+    totalBalance: number;
+    totalHourlyBurn: number;
+    activeRuntimeCount: number;
+    inUseCount: number;
+    readyCount?: number;
+    idleBurnCount: number;
+    ghostCount: number;
+  };
+  runningTaskCount: number;
+  queuedTaskCount: number;
+  totalTaskCount: number;
+  race: ActiveRaceState | null;
+  racerOpen?: boolean;
+  alerts: DashboardAlert[];
+  onChangePage: (page: AppPage) => void;
+  onRefresh: () => void;
+  onToggleRacer: () => void;
+  onOpenSettings: () => void;
+  onEmergencyStopAlert: (alert: DashboardAlert) => void;
+}
+
+const STRATEGY_LABELS: Record<ProxyPoolStrategy, string> = {
+  per_account: '按账号亲和',
+  fastest: '最低延迟优先',
+  round_robin: '轮询均衡',
+};
+
+function formatSyncTimeHm(iso?: string): string {
+  if (!iso) return '--:--';
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return '--:--';
+  const d = new Date(ts);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
+export const StatusBeacon: React.FC<StatusBeaconProps> = ({
+  activePage,
+  hostConnected,
+  loading,
+  backgroundSyncing = false,
+  backendStale = false,
+  fetchedAt,
+  syncSummary,
+  pollIntervalSec,
+  lastPollError,
+  proxyPoolStatus,
+  totals,
+  runningTaskCount,
+  queuedTaskCount,
+  totalTaskCount,
+  race,
+  racerOpen = false,
+  alerts,
+  onChangePage,
+  onRefresh,
+  onToggleRacer,
+  onOpenSettings,
+  onEmergencyStopAlert,
+}) => {
+  const hasCritical = alerts.some((a) => a.severity === 'critical');
+  const isRacing = Boolean(race && (race.status === 'running' || race.status === 'cleaning'));
+
+  const readyCount = Math.max(0, totals.readyCount ?? 0);
+  const inUseCount = Math.max(0, totals.inUseCount ?? 0);
+
+  let dotClass = 'idle';
+  let statusText = '空闲 · 0 张卡未烧费';
+
+  const burnText = Number(totals.totalHourlyBurn || 0).toFixed(2);
+  if (hasCritical) {
+    dotClass = 'crit';
+    statusText =
+      totals.ghostCount > 0
+        ? `异常告警 · 发现 ${totals.ghostCount} 张幽灵卡正在计费！`
+        : `异常告警 · ${burnText} CU/hr`;
+  } else if (isRacing && race && totals.activeRuntimeCount > 0) {
+    dotClass = 'run';
+    statusText = `烧费中 ${totals.activeRuntimeCount} 卡 · ${burnText} CU/hr · 抢卡 ${race.tierLabel} (${race.wonCount}/${race.targetCount})`;
+  } else if (isRacing && race) {
+    dotClass = 'race';
+    statusText = `抢卡中 ${race.tierLabel} · 已到位 ${race.wonCount}/${race.targetCount}`;
+  } else if (totals.idleBurnCount > 0) {
+    dotClass = 'run';
+    statusText = `空烧待确认 · ${totals.idleBurnCount} 张卡低利用率 · ${burnText} CU/hr`;
+  } else if (totals.activeRuntimeCount > 0) {
+    dotClass = 'run';
+    if (inUseCount > 0 && readyCount > 0) {
+      statusText = `烧费中 · ${inUseCount} 张在用 · ${readyCount} 张待用 · ${burnText} CU/hr`;
+    } else if (inUseCount === 0 && readyCount > 0) {
+      statusText = `待用计费中 · ${readyCount} 张待用 · ${burnText} CU/hr`;
+    } else if (inUseCount > 0) {
+      statusText = `烧费中 · ${inUseCount} 张在用 · ${burnText} CU/hr`;
+    } else {
+      statusText = `烧费中 · ${totals.activeRuntimeCount} 张卡运行中 · ${burnText} CU/hr`;
+    }
+  }
+
+  const poolsBadge =
+    totals.ghostCount > 0
+      ? { cls: 'crit', text: `${totals.ghostCount} 幽灵` }
+      : totals.idleBurnCount > 0
+        ? { cls: 'run', text: `${totals.idleBurnCount} 空烧` }
+        : inUseCount > 0 && readyCount > 0
+          ? { cls: 'ok', text: `${inUseCount} 在用 · ${readyCount} 待用` }
+          : inUseCount > 0
+            ? { cls: 'ok', text: `${inUseCount} 在用` }
+            : readyCount > 0
+              ? { cls: 'race', text: `${readyCount} 待用` }
+              : totals.activeRuntimeCount > 0
+                ? { cls: 'ok', text: `${totals.activeRuntimeCount} 卡在烧` }
+                : { cls: '', text: '空闲' };
+
+  const tasksBadge =
+    runningTaskCount > 0
+      ? { cls: 'race', text: `进行中 ${runningTaskCount}` }
+      : queuedTaskCount > 0
+        ? { cls: '', text: `排队 ${queuedTaskCount}` }
+        : totalTaskCount > 0
+          ? { cls: 'ok', text: `${totalTaskCount} 条` }
+          : { cls: '', text: '空闲' };
+
+  const isStaleMode =
+    hostConnected && ((syncSummary?.staleCount ?? 0) > 0 || Boolean(lastPollError));
+  const syncTimeText = formatSyncTimeHm(fetchedAt);
+  const syncLabel = isStaleMode
+    ? '缓存 · 重试中'
+    : pollIntervalSec === 0
+      ? `手动 · ${syncTimeText}`
+      : syncTimeText;
+  const syncTitle = isStaleMode
+    ? `Colab 接口短暂波动，正在后台自动重试并保留上次成功快照（上次同步 ${syncTimeText}${lastPollError ? ` · ${lastPollError}` : ''}）`
+    : pollIntervalSec === 0
+      ? `当前已设为仅手动刷新（上次同步 ${syncTimeText}）`
+      : `自动每 ${pollIntervalSec || 30}s 静默同步（上次同步 ${syncTimeText}）`;
+
+  const proxyPill = (() => {
+    if (!proxyPoolStatus || !proxyPoolStatus.enabled) return null;
+    const enabledCount = Math.max(0, proxyPoolStatus.enabledCount ?? 0);
+    const healthyCount = Math.max(0, proxyPoolStatus.healthyCount ?? 0);
+    const strategyName = STRATEGY_LABELS[proxyPoolStatus.strategy] || proxyPoolStatus.strategy;
+    if (enabledCount === 0) {
+      return {
+        cls: 'warn',
+        text: '代理池 0 节点',
+        title: `代理池已启用（策略：${strategyName}），但尚无启用节点`,
+      };
+    }
+    if (healthyCount === 0) {
+      return {
+        cls: 'crit',
+        text: `⚠ 代理池 0/${enabledCount} 健康`,
+        title: `代理池策略：${strategyName} · 当前无健康代理节点，请打开设置测速或检查代理状态`,
+      };
+    }
+    if (healthyCount < enabledCount) {
+      return {
+        cls: 'warn',
+        text: `代理池 ${healthyCount}/${enabledCount} 健康`,
+        title: `代理池策略：${strategyName} · 部分节点不可用或熔断冷却中`,
+      };
+    }
+    return {
+      cls: 'ok',
+      text: `代理池 ${healthyCount}/${enabledCount} 健康`,
+      title: `代理池策略：${strategyName} · 全部启用节点健康`,
+    };
+  })();
+
+  return (
+    <header className="beacon-wrap">
+      <div className="beacon-bar">
+        <div className="beacon-left">
+          <span className={`status-dot ${dotClass}`} />
+          <span className="beacon-title tabular">{statusText}</span>
+        </div>
+
+        <div className="beacon-actions">
+          {proxyPill && (
+            <span className={`proxy-pill ${proxyPill.cls} tabular`} title={proxyPill.title}>
+              {proxyPill.text}
+            </span>
+          )}
+
+          {hostConnected && (
+            <span
+              className={`sync-pill tabular ${isStaleMode ? 'stale' : ''} ${backgroundSyncing ? 'syncing' : ''}`}
+              title={syncTitle}
+            >
+              {backgroundSyncing && <span className="sync-dot" />}
+              {syncLabel}
+            </span>
+          )}
+
+          {backendStale && (
+            <span
+              className="badge run"
+              title="插件前端已更新，但后台 MCP 进程仍为旧版；请在 Plugins Manager 关闭再开启 agy-colab（或重载窗口）以启用最新能力"
+            >
+              后端待重载
+            </span>
+          )}
+
+          <button
+            type="button"
+            className="btn"
+            onClick={onRefresh}
+            disabled={loading}
+            title="立即刷新（任何状态均可直接刷新）"
+          >
+            {loading ? '刷新中…' : '↻ 刷新'}
+          </button>
+
+          <button
+            type="button"
+            className={`btn ${isRacing ? 'btn-primary' : racerOpen ? 'active' : 'btn-primary'}`}
+            onClick={onToggleRacer}
+          >
+            {isRacing ? '⚡ 抢卡中' : '⚡ 抢卡'}
+          </button>
+
+          <button type="button" className="btn" onClick={onOpenSettings} title="登录 / 账号管理 / 代理池设置">
+            ⚙ 设置
+          </button>
+        </div>
+      </div>
+
+      {/* Dedicated Page Tabs: 账号池 & 卡池 vs 任务池 */}
+      <nav className="page-nav" aria-label="主页面切换">
+        <div className="page-nav-inner">
+          <button
+            type="button"
+            className={`page-tab ${activePage === 'pools' ? 'active' : ''}`}
+            onClick={() => onChangePage('pools')}
+          >
+            <span>🖥️ 账号池 & 卡池</span>
+            <span className={`badge ${poolsBadge.cls} tabular`}>{poolsBadge.text}</span>
+          </button>
+
+          <button
+            type="button"
+            className={`page-tab ${activePage === 'tasks' ? 'active' : ''}`}
+            onClick={() => onChangePage('tasks')}
+          >
+            <span>📋 任务池</span>
+            <span className={`badge ${tasksBadge.cls} tabular`}>{tasksBadge.text}</span>
+          </button>
+        </div>
+      </nav>
+
+      {alerts.map((alert) => (
+        <div
+          key={alert.id}
+          className={`alert-banner ${alert.severity === 'warning' ? 'warning' : ''}`}
+        >
+          <div className="alert-inner">
+            <div className="alert-text">
+              <strong>{alert.severity === 'critical' ? '⚠ ' : 'ℹ '}{alert.title}</strong>
+              <span>{alert.detail}</span>
+            </div>
+            {alert.endpoint && alert.accountId ? (
+              <button
+                type="button"
+                className="btn btn-danger"
+                onClick={() => onEmergencyStopAlert(alert)}
+              >
+                {alert.code === 'GHOST_GPU' ? '☠ 强杀幽灵卡' : '■ 核查 / 关停'}
+              </button>
+            ) : (
+              alert.code === 'ACCOUNT_ERROR' && (
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={loading}
+                  onClick={onRefresh}
+                >
+                  ↻ 立即重试
+                </button>
+              )
+            )}
+          </div>
+        </div>
+      ))}
+    </header>
+  );
+};

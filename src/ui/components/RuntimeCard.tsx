@@ -1,0 +1,490 @@
+import React, { useEffect, useState } from 'react';
+import { classifyRuntimeUsage, isRuntimeSnoozed } from '../lib/scheduler';
+import type { RuntimeView } from '../types';
+
+interface RuntimeCardProps {
+  runtime: RuntimeView;
+  idleAlertMinutes?: number;
+  onRequestStop: (runtime: RuntimeView) => void;
+  onUpdateLease: (endpoint: string, owner: string) => void;
+  onToggleKeepConfirmed: (endpoint: string, keep: boolean, snoozeMinutes?: number) => void;
+  onToggleKeepAlive?: (endpoint: string, nextValue: boolean) => void;
+  onRefreshLog?: (endpoint: string) => void;
+  onRestartKernel?: (runtime: RuntimeView) => void;
+}
+
+const SNOOZE_CHOICES = [
+  { minutes: 30, label: '30m' },
+  { minutes: 60, label: '1h' },
+  { minutes: 120, label: '2h' },
+  { minutes: 240, label: '4h' },
+] as const;
+
+function formatDuration(sec?: number): string | null {
+  if (typeof sec !== 'number' || !Number.isFinite(sec) || sec < 0) return null;
+  const total = Math.floor(sec);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function formatIdleVerdict(rt: RuntimeView): string {
+  const mins = rt.idleMinutes ? ` ${rt.idleMinutes}m` : '';
+  const util = rt.resources?.gpuUtilPct;
+  const utilText = util !== null && util !== undefined ? `GPU ${util}%` : '无硬件波动';
+
+  switch (rt.idleReason) {
+    case 'bare_idle':
+      return `🟡 疑似裸机空烧（显存近空 · ${utilText}${mins}）— 还要用吗？`;
+    case 'vram_resident':
+      return `🟡 模型驻留闲置（已占显存但无计算${mins}）— 任务已结束吗？`;
+    case 'keepalive_idle':
+      return `🟡 疑似保活脚本空跑（Kernel 占着但显存近空${mins}）`;
+    case 'ready_timeout':
+      return `🟡 待用卡已闲置${mins || '超时'}（仍在计费）— 还要保留吗？`;
+    default:
+      return `🟡 疑似空烧（${utilText}${mins}）— 这张卡还要用吗？`;
+  }
+}
+
+function formatSnoozeRemaining(snoozeUntil: string | null | undefined, nowMs: number): string | null {
+  if (!snoozeUntil) return null;
+  const ts = Date.parse(snoozeUntil);
+  if (!Number.isFinite(ts) || ts <= nowMs) return null;
+  const remMin = Math.max(1, Math.ceil((ts - nowMs) / 60_000));
+  const d = new Date(ts);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `约剩 ${remMin} 分钟 · 至 ${hh}:${mm}`;
+}
+
+export const RuntimeCard: React.FC<RuntimeCardProps> = ({
+  runtime,
+  idleAlertMinutes = 15,
+  onRequestStop,
+  onUpdateLease,
+  onToggleKeepConfirmed,
+  onToggleKeepAlive,
+  onRefreshLog,
+  onRestartKernel,
+}) => {
+  const [showLogs, setShowLogs] = useState<boolean>(
+    Boolean(onRefreshLog && runtime.logLines && runtime.logLines.length > 0)
+  );
+  const [editingOwner, setEditingOwner] = useState<boolean>(false);
+  const [ownerDraft, setOwnerDraft] = useState<string>(runtime.owner);
+  const [snoozeMinutes, setSnoozeMinutes] = useState<number>(60);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  const snoozeDeadlineMs = runtime.snoozeUntil ? Date.parse(runtime.snoozeUntil) : NaN;
+  const isSnoozeCountdownActive = Number.isFinite(snoozeDeadlineMs) && snoozeDeadlineMs > nowMs;
+
+  useEffect(() => {
+    if (!Number.isFinite(snoozeDeadlineMs)) return;
+    const current = Date.now();
+    setNowMs(current);
+    if (snoozeDeadlineMs <= current) return;
+
+    const interval = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 30_000);
+    const remaining = snoozeDeadlineMs - current;
+    const exactTimer =
+      remaining <= 35_000
+        ? window.setTimeout(() => setNowMs(Date.now()), remaining + 150)
+        : null;
+
+    return () => {
+      window.clearInterval(interval);
+      if (exactTimer !== null) window.clearTimeout(exactTimer);
+    };
+  }, [snoozeDeadlineMs, isSnoozeCountdownActive]);
+
+  const res = runtime.resources;
+  const hasVram =
+    res?.vramUsedGb != null &&
+    res?.vramTotalGb != null &&
+    Number.isFinite(res.vramUsedGb) &&
+    Number.isFinite(res.vramTotalGb);
+  const vramPct =
+    hasVram && res!.vramTotalGb! > 0
+      ? Math.min(100, Math.round((res!.vramUsedGb! / res!.vramTotalGb!) * 100))
+      : 0;
+  const hasRam =
+    res?.ramUsedGb != null &&
+    res?.ramTotalGb != null &&
+    Number.isFinite(res.ramUsedGb) &&
+    Number.isFinite(res.ramTotalGb);
+  const hasDisk =
+    res?.diskUsedGb != null &&
+    res?.diskTotalGb != null &&
+    Number.isFinite(res.diskUsedGb) &&
+    Number.isFinite(res.diskTotalGb);
+
+  const gpuUtil =
+    res?.gpuUtilPct != null && Number.isFinite(res.gpuUtilPct) ? res.gpuUtilPct : null;
+  const uptimeText = formatDuration(runtime.uptimeSec);
+  const keepAlive = runtime.keepAliveEnabled ?? false;
+  const usage = classifyRuntimeUsage(runtime, idleAlertMinutes);
+  const snoozed = isRuntimeSnoozed(runtime, nowMs);
+  const isUnconfirmedIdle = usage === 'idle_burn' && !snoozed;
+  const isConfirmedStandby = usage === 'idle_burn' && snoozed;
+  const showLowUtilWarn = isUnconfirmedIdle;
+  const snoozeText = isConfirmedStandby ? formatSnoozeRemaining(runtime.snoozeUntil, nowMs) : null;
+  const selectedSnoozeLabel =
+    SNOOZE_CHOICES.find((c) => c.minutes === snoozeMinutes)?.label || `${snoozeMinutes}m`;
+
+  const saveOwner = () => {
+    onUpdateLease(runtime.endpoint, ownerDraft);
+    setEditingOwner(false);
+  };
+
+  const hasSecondaryActions = Boolean(onRefreshLog || onRestartKernel);
+
+  return (
+    <article className={`rt-card ${runtime.isGhost ? 'ghost' : isUnconfirmedIdle ? 'idle-burn' : ''}`}>
+      {/* Usage Verdict Banner */}
+      {usage === 'ghost' ? (
+        <div className="usage-verdict ghost">
+          <span>🔴 无主幽灵卡 · 后台计费中且本地无登记</span>
+          <button
+            type="button"
+            className="btn btn-danger"
+            style={{ height: 24, fontSize: 11.5 }}
+            onClick={() => onRequestStop(runtime)}
+          >
+            ☠ 立即强杀
+          </button>
+        </div>
+      ) : usage === 'ready' ? (
+        <div className="usage-verdict standby">
+          <span>🟢 待用 · 已就绪，等待 Agent 认领</span>
+          <button
+            type="button"
+            className="btn"
+            style={{ height: 24, fontSize: 11.5 }}
+            onClick={() => onRequestStop(runtime)}
+          >
+            ■ 关停
+          </button>
+        </div>
+      ) : isUnconfirmedIdle ? (
+        <div className="usage-verdict idle-burn">
+          <span>{formatIdleVerdict(runtime)}</span>
+          <div className="snooze-controls">
+            <div className="snooze-pills" role="group" aria-label="选择静默保留时长">
+              {SNOOZE_CHOICES.map((opt) => (
+                <button
+                  key={opt.minutes}
+                  type="button"
+                  className={`snooze-pill tabular ${snoozeMinutes === opt.minutes ? 'active' : ''}`}
+                  aria-pressed={snoozeMinutes === opt.minutes}
+                  onClick={() => setSnoozeMinutes(opt.minutes)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              className="btn btn-primary"
+              style={{ height: 24, fontSize: 11.5 }}
+              onClick={() => onToggleKeepConfirmed(runtime.endpoint, true, snoozeMinutes)}
+            >
+              ✓ 保留 {selectedSnoozeLabel}
+            </button>
+            <button
+              type="button"
+              className="btn btn-danger"
+              style={{ height: 24, fontSize: 11.5 }}
+              onClick={() => onRequestStop(runtime)}
+            >
+              ■ 立即关停
+            </button>
+          </div>
+        </div>
+      ) : isConfirmedStandby ? (
+        <div className="usage-verdict standby">
+          <span>
+            🟢 {runtime.leaseState === 'ready' ? '待用 · ' : ''}已静默保留
+            {snoozeText ? `（${snoozeText}）` : ''}
+          </span>
+          <div style={{ display: 'flex', gap: 5, flexShrink: 0 }}>
+            <button
+              type="button"
+              className="btn"
+              style={{ height: 24, fontSize: 11.5 }}
+              onClick={() => onToggleKeepConfirmed(runtime.endpoint, false)}
+            >
+              恢复提醒
+            </button>
+            {runtime.leaseState === 'ready' && (
+              <button
+                type="button"
+                className="btn"
+                style={{ height: 24, fontSize: 11.5 }}
+                onClick={() => onRequestStop(runtime)}
+              >
+                ■ 关停
+              </button>
+            )}
+          </div>
+        </div>
+      ) : (
+        <div className="usage-verdict in-use">
+          <span>🟢 正在用 · {runtime.owner}</span>
+          <span className="tabular" style={{ fontWeight: 700 }}>
+            GPU {gpuUtil ?? '--'}%
+          </span>
+        </div>
+      )}
+
+      {/* Header */}
+      <div className="rt-head">
+        <div style={{ minWidth: 0 }}>
+          <div className="rt-title">
+            <span>{runtime.sessionName}</span>
+            {runtime.isGhost && <span className="badge crit">☠ 幽灵卡 [?]</span>}
+            <span className="badge">{runtime.accountLabel}</span>
+            <span className="badge">{runtime.region}</span>
+          </div>
+
+          <div className="rt-meta" style={{ marginTop: 4 }}>
+            <span>{res?.gpuName || runtime.accelerator}</span>
+            <span>·</span>
+            <span>{runtime.machineShape}</span>
+            <span>·</span>
+            <span className="mono">{runtime.endpoint}</span>
+          </div>
+        </div>
+
+        <div style={{ textAlign: 'right', flexShrink: 0 }} className="tabular">
+          <div style={{ fontWeight: 700, fontSize: 13 }}>
+            {typeof runtime.hourlyRate === 'number' && runtime.hourlyRate > 0
+              ? `${runtime.hourlyRate.toFixed(2)} CU/hr`
+              : runtime.accelerator}
+          </div>
+          {uptimeText && (
+            <div style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
+              运行 {uptimeText}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Lease / Owner row */}
+      <div className="rt-meta">
+        {editingOwner ? (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 5, width: '100%' }}>
+            <input
+              className="input"
+              style={{ height: 26, flex: 1 }}
+              value={ownerDraft}
+              autoFocus
+              onChange={(e) => setOwnerDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  saveOwner();
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setEditingOwner(false);
+                }
+              }}
+              placeholder="输入任务归属标签，如 60s大片"
+            />
+            <button type="button" className="btn btn-primary" style={{ height: 26 }} onClick={saveOwner}>
+              保存
+            </button>
+            <button type="button" className="btn" style={{ height: 26 }} onClick={() => setEditingOwner(false)}>
+              取消
+            </button>
+          </div>
+        ) : (
+          <>
+            <span className="badge">归属: {runtime.owner}</span>
+            <button
+              type="button"
+              className="btn"
+              style={{ height: 22, padding: '0 7px', fontSize: 11 }}
+              onClick={() => {
+                setOwnerDraft(runtime.owner);
+                setEditingOwner(true);
+              }}
+            >
+              改归属
+            </button>
+            {runtime.ownerNote && <span style={{ color: 'var(--text-3)' }}>{runtime.ownerNote}</span>}
+          </>
+        )}
+      </div>
+
+      {/* Telemetry Bars */}
+      <div className="meter-group">
+        <div className="meter-row">
+          <div className="meter-label tabular">
+            <span>VRAM 显存{res?.stale ? ' (缓存)' : ''}</span>
+            <strong>
+              {hasVram
+                ? `${res!.vramUsedGb!.toFixed(1)} / ${res!.vramTotalGb!.toFixed(1)} GB (${vramPct}%)`
+                : '实时探针等待中'}
+            </strong>
+          </div>
+          <div className="meter-track">
+            <div
+              className={`meter-fill ${vramPct > 90 ? 'warn' : ''}`}
+              style={{ width: `${vramPct}%` }}
+            />
+          </div>
+        </div>
+
+        <div className="meter-row">
+          <div className="meter-label tabular">
+            <span>GPU 利用率{res?.stale ? ' (缓存)' : ''}</span>
+            <strong style={{ color: showLowUtilWarn ? 'var(--st-crit)' : undefined }}>
+              {gpuUtil !== null
+                ? `${gpuUtil}%${showLowUtilWarn ? ' (空烧告警)' : ''}`
+                : showLowUtilWarn
+                  ? '未上报 (空烧告警)'
+                  : '--'}
+            </strong>
+          </div>
+          <div className="meter-track">
+            <div
+              className={`meter-fill ${showLowUtilWarn ? 'crit' : 'ok'}`}
+              style={{ width: `${gpuUtil ?? 0}%` }}
+            />
+          </div>
+        </div>
+
+        <div className="rt-meta tabular" style={{ justifyContent: 'space-between' }}>
+          <span>
+            RAM: {hasRam ? `${res!.ramUsedGb}/${res!.ramTotalGb} GB` : '--'}
+          </span>
+          <span>
+            Disk: {hasDisk ? `${res!.diskUsedGb}/${res!.diskTotalGb} GB` : '--'}
+          </span>
+          <span>
+            Token有效期:{' '}
+            {typeof runtime.tokenExpiresInSeconds === 'number' && runtime.tokenExpiresInSeconds > 0
+              ? `${Math.max(1, Math.round(runtime.tokenExpiresInSeconds / 60))}m`
+              : '--'}
+          </span>
+        </div>
+      </div>
+
+      {/* Process Management Bar */}
+      <div className="proc-bar">
+        {onToggleKeepAlive ? (
+          <button
+            type="button"
+            role="switch"
+            aria-checked={keepAlive}
+            className="switch"
+            onClick={() => onToggleKeepAlive(runtime.endpoint, !keepAlive)}
+          >
+            <span className={`switch-track ${keepAlive ? 'on' : ''}`}>
+              <span className="switch-thumb" />
+            </span>
+            <span>
+              ♥ 60s 保活 <strong>{keepAlive ? 'ON' : 'OFF'}</strong>
+            </span>
+            {keepAlive && runtime.lastHeartbeatSecAgo != null && (
+              <span className="tabular" style={{ color: 'var(--st-idle)' }}>
+                ({runtime.lastHeartbeatSecAgo}s前✓)
+              </span>
+            )}
+          </button>
+        ) : (
+          <span
+            className="keepalive-readonly-pill"
+            title="当前版本未启用后台保活心跳；Colab 长时间无交互约 90 分钟后可能由平台自动回收"
+          >
+            未启用保活 · Colab ~90m 无交互回收
+          </span>
+        )}
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          {runtime.kernelBusy && (
+            <span className="badge ok">Kernel 活跃</span>
+          )}
+          {runtime.watchdogHours && (
+            <span className="badge">🛡 看门狗 {runtime.watchdogHours}h</span>
+          )}
+          {runtime.pidAlive !== undefined && (
+            <span className={`badge ${runtime.pidAlive ? 'ok' : 'crit'}`}>
+              {runtime.pidAlive ? 'PID 存活' : '无前台进程'}
+            </span>
+          )}
+        </div>
+      </div>
+
+      {/* Remote Log Tail Drawer (only when handler is provided) */}
+      {onRefreshLog && showLogs && (
+        <div>
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              marginBottom: 4,
+              fontSize: 11.5,
+              color: 'var(--text-3)',
+            }}
+          >
+            <span className="mono">📄 {runtime.logPath || '/content/logs/job.log'}</span>
+            <button
+              type="button"
+              className="btn"
+              style={{ height: 22, padding: '0 7px', fontSize: 11 }}
+              onClick={() => onRefreshLog(runtime.endpoint)}
+            >
+              拉取尾部
+            </button>
+          </div>
+          <div className="log-box">
+            {runtime.logLines && runtime.logLines.length > 0 ? (
+              runtime.logLines.map((line, i) => {
+                const hasStep = /step\s+\d+\/\d+/i.test(line);
+                return (
+                  <div key={i} className={hasStep ? 'log-line-step' : undefined}>
+                    {line}
+                  </div>
+                );
+              })
+            ) : (
+              <div style={{ color: '#9ca3af' }}>暂无日志输出。</div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Action Footer */}
+      <div className="rt-actions" style={hasSecondaryActions ? undefined : { justifyContent: 'flex-end' }}>
+        {hasSecondaryActions && (
+          <div style={{ display: 'flex', gap: 6 }}>
+            {onRefreshLog && (
+              <button type="button" className="btn" onClick={() => setShowLogs((v) => !v)}>
+                {showLogs ? '收起日志' : '查看日志'}
+              </button>
+            )}
+            {onRestartKernel && (
+              <button type="button" className="btn" onClick={() => onRestartKernel(runtime)}>
+                重启内核
+              </button>
+            )}
+          </div>
+        )}
+
+        <button
+          type="button"
+          className={`btn ${runtime.isGhost ? 'btn-danger' : 'btn-danger-outline'}`}
+          onClick={() => onRequestStop(runtime)}
+        >
+          {runtime.isGhost ? '☠ 强杀幽灵卡' : '■ 急停停机'}
+        </button>
+      </div>
+    </article>
+  );
+};

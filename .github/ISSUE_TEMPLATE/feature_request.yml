@@ -1,0 +1,34 @@
+name: Feature Request / 功能提案
+description: Propose an improvement to GPU racing, proxy pool, watchdog telemetry, or Task Pool / 提出抢卡、代理池、防空烧或任务池增强建议
+title: "[Feature] "
+labels: ["type/enhancement", "status/needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **Before Proposing / 提案前必读**
+        > - Check [`docs/ROADMAP.md`](https://github.com/Gruu6y/Colab-GPU/blob/main/docs/ROADMAP.md) first. Looking to run `Colab GPU` inside another coding harness (Claude Code, Cursor, Codex, Windsurf, etc.)? Use the dedicated **[Harness Support Request](./harness_request.yml)** template instead!
+        > - 若你的需求是接入其他 AI 编程 Harness（如 Claude Code、Cursor、Codex、Windsurf 等），请直接使用专门的 **[Harness 适配申请](./harness_request.yml)** 模板！
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Real Pain Point / 真实痛点与场景
+      description: What problem does this solve in multi-account Colab GPU workflows? / 在多账号 Colab GPU 使用或 Agent 调度中解决什么实际问题？
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution / 期望设计方案
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: ack
+    attributes:
+      label: Scope Confirmation / 边界确认
+      options:
+        - label: I reviewed `docs/ROADMAP.md` (including Non-Goals) and confirmed this avoids browser/CAPTCHA hacks or plaintext secret leaks. / 已阅读 `docs/ROADMAP.md`，确认符合项目边界。
+          required: true

@@ -1,0 +1,47 @@
+name: Needs-Repro Stale Triage
+
+on:
+  schedule:
+    - cron: '30 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: stale-needs-repro
+  cancel-in-progress: true
+
+jobs:
+  stale:
+    name: Gentle Needs-Repro Follow-up
+    if: github.event.repository.private == false
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+      pull-requests: write
+
+    steps:
+      - name: Follow up only on status/needs-repro issues
+        uses: actions/stale@4391f3da665fdf50b6810c1a66712fb9ba21aa93 # v11.0.0
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+          only-labels: 'status/needs-repro'
+          exempt-issue-labels: 'pinned,security,roadmap,area/harness'
+          exempt-pr-labels: 'pinned,security,roadmap,area/harness'
+          days-before-stale: 14
+          days-before-close: 7
+          days-before-pr-stale: -1
+          days-before-pr-close: -1
+          close-issue-reason: 'not_planned'
+          stale-issue-label: 'status/stale'
+          remove-stale-when-updated: true
+          stale-issue-message: |
+            Hi! This issue has been waiting for additional reproduction details (`status/needs-repro`) for 14 days without an update. If you still experience this on the latest version, please reply with your environment info, steps, or redacted logs within 7 days; otherwise it will be closed as `not_planned` to keep the queue tidy.
+
+            你好！该 Issue 已标记为 `status/needs-repro` 等待补充复现信息超过 14 天。如果最新版仍存在此问题，欢迎在 7 天内回复补充环境版本、复现步骤或脱敏日志；逾期将暂按 `not_planned` 自动关闭以保持队列整洁。
+          close-issue-message: |
+            Closing this issue as `not_planned` since no new reproduction details were received after 7 days. Feel free to reopen or submit a new Bug Report with updated steps and logs if the issue still reproduces.
+
+            由于 7 天内未收到进一步复现信息，本 Issue 将暂按 `not_planned` 自动关闭。若后续版本仍可复现，欢迎附带新环境与日志随时重开或单开新 Issue 反馈。

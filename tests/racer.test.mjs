@@ -1,0 +1,1250 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import * as esbuild from 'esbuild';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, '..');
+
+let sharedBuildDir = '';
+let mods = {};
+
+test.before(async () => {
+  sharedBuildDir = fs.mkdtempSync(path.join(__dirname, '.tmp-build-'));
+  const specs = [
+    { src: 'src/server/colab/api.ts', out: 'api.mjs' },
+    { src: 'src/server/state/store.ts', out: 'store.mjs' },
+    { src: 'src/server/state/legacy-sync.ts', out: 'legacy-sync.mjs' },
+    { src: 'src/server/colab/racer.ts', out: 'racer.mjs' },
+  ];
+
+  for (const spec of specs) {
+    const outfile = path.join(sharedBuildDir, spec.out);
+    esbuild.buildSync({
+      entryPoints: [path.join(repoRoot, spec.src)],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      packages: 'external',
+      outfile,
+    });
+    const key = spec.out.replace('.mjs', '');
+    mods[key] = await import(pathToFileURL(outfile).href);
+  }
+});
+
+test.after(() => {
+  if (sharedBuildDir) {
+    fs.rmSync(sharedBuildDir, { recursive: true, force: true });
+  }
+});
+
+const fastSleep = async (ms, signal) => {
+  if (signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+  await new Promise((r) => setTimeout(r, Math.min(4, Math.max(1, ms > 0 ? 2 : 0))));
+  if (signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+};
+
+function makeCreds(tag) {
+  return {
+    type: 'authorized_user',
+    client_id: 'test-client-id',
+    client_secret: 'test-client-secret',
+    refresh_token: `refresh-${tag}`,
+  };
+}
+
+test('uuidToWebSafeBase64 formats Colab notebook hash with 44-char dot padding', () => {
+  const uuid = '12345678-90ab-cdef-1234-567890abcdef';
+  const encoded = mods.api.uuidToWebSafeBase64(uuid);
+  assert.equal(encoded.length, 44);
+  assert.equal(encoded, '12345678_90ab_cdef_1234_567890abcdef........');
+});
+
+test('resolveSelectedSpecs & resolveSpecsForMinVram handle multi-select dedupe, priority, labels, and fallback', () => {
+  const { racer } = mods;
+
+  assert.deepEqual(racer.resolveSpecsForMinVram(96), ['G4']);
+  assert.deepEqual(racer.resolveSpecsForMinVram(80), ['G4', 'H100', 'A100_80']);
+  assert.deepEqual(racer.resolveSpecsForMinVram(40), ['G4', 'H100', 'A100_80', 'A100_40']);
+  assert.deepEqual(racer.resolveSpecsForMinVram(24), ['G4', 'H100', 'A100_80', 'A100_40', 'L4']);
+  assert.deepEqual(racer.resolveSpecsForMinVram(16), ['G4', 'H100', 'A100_80', 'A100_40', 'L4', 'T4']);
+
+  const multi3 = racer.resolveSelectedSpecs({ specs: ['L4', 'G4', 'L4', 'A100_40', 'UNKNOWN'] });
+  assert.deepEqual(multi3.specIds, ['G4', 'A100_40', 'L4']);
+  assert.equal(multi3.label, 'G4 / A100 40G / L4');
+  assert.equal(multi3.minVramGb, 24);
+
+  const multi4 = racer.resolveSelectedSpecs({ specs: ['T4', 'L4', 'A100_80', 'G4'] });
+  assert.deepEqual(multi4.specIds, ['G4', 'A100_80', 'L4', 'T4']);
+  assert.equal(multi4.label, 'G4 / A100 80G 等4种');
+  assert.equal(multi4.minVramGb, 16);
+
+  const fallback = racer.resolveSelectedSpecs({ minVramGb: 80 });
+  assert.deepEqual(fallback.specIds, ['G4', 'H100', 'A100_80']);
+  assert.equal(fallback.label, 'G4 / H100 / A100 80G');
+
+  assert.throws(() => racer.resolveSelectedSpecs({ specs: [] }), /至少选择一种/);
+  assert.throws(() => racer.resolveSelectedSpecs({ specs: ['INVALID'] }), /至少选择一种/);
+});
+
+test('RaceManager multi-select concurrent race keeps exact target count across mixed cards, leaves baseline, and syncs leases/sessions.json', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-race-multi-'));
+  const dataDir = path.join(tmpDir, 'data');
+  const sessionsA = path.join(tmpDir, 'acct-a-sessions.json');
+  const sessionsB = path.join(tmpDir, 'acct-b-sessions.json');
+
+  try {
+    const { store: storeMod, racer: racerMod, 'legacy-sync': legacySync } = mods;
+    const store = new storeMod.PluginStore(dataDir);
+
+    await store.saveAccount(
+      {
+        id: 'acct-a',
+        label: 'A号池',
+        email: 'a@example.com',
+        source: 'imported',
+        legacySessionsPath: sessionsA,
+        createdAt: new Date().toISOString(),
+      },
+      makeCreds('a')
+    );
+    await store.saveAccount(
+      {
+        id: 'acct-b',
+        label: 'B号池',
+        email: 'b@example.com',
+        source: 'imported',
+        legacySessionsPath: sessionsB,
+        createdAt: new Date().toISOString(),
+      },
+      makeCreds('b')
+    );
+
+    const baselineEndpoint = 'm-s-baseline-keep';
+    const attemptedSpecs = new Set();
+    const stoppedEndpoints = [];
+    let assignSeq = 0;
+
+    const fakeApi = {
+      async getCcuInfo(accountId) {
+        return {
+          currentBalance: 45,
+          consumptionRateHourly: 1.5,
+          assignmentsCount: accountId === 'acct-a' ? 1 : 0,
+          eligibleGpus: ['T4', 'L4', 'A100', 'G4'], // H100 not entitled
+        };
+      },
+      async listAssignments(accountId) {
+        if (accountId === 'acct-a') {
+          return [
+            {
+              accelerator: 'L4',
+              endpoint: baselineEndpoint,
+              variant: 'GPU',
+              machineShape: 'STANDARD',
+            },
+          ];
+        }
+        return [];
+      },
+      async assignGpu(accountId, opts) {
+        assert.notEqual(opts.accelerator, 'H100', 'Unselected/unentitled H100 must not be requested');
+        attemptedSpecs.add(opts.accelerator);
+        assignSeq += 1;
+        await new Promise((r) => setTimeout(r, 8));
+        const ep = `m-s-won-${accountId}-${opts.accelerator.toLowerCase()}-${assignSeq}`;
+        return {
+          ok: true,
+          endpoint: ep,
+          accelerator: opts.accelerator,
+          machineShape: opts.highMem ? 'High-RAM' : 'Standard',
+          runtimeProxyInfo: {
+            token: `tok-${ep}`,
+            url: `https://${ep}.colab.example.com`,
+            tokenExpiresInSeconds: 3600,
+          },
+        };
+      },
+      async stopAndVerify(accountId, endpoint) {
+        stoppedEndpoints.push({ accountId, endpoint });
+        return { stopped: true, remainingCount: 0, remainingEndpoints: [] };
+      },
+    };
+
+    const manager = new racerMod.RaceManager(store, fakeApi, undefined, {
+      sleepFn: fastSleep,
+      randomFn: () => 0.5,
+      noCapacityDelayRangeMs: [2, 4],
+      cleanupSecondPassDelayMs: 5,
+      launchStaggerMaxMs: 0,
+      maxPerAccountConcurrency: 4,
+      fetchResourcesFn: async () => ({
+        ramTotalGb: 64,
+        ramUsedGb: 4,
+        vramTotalGb: 96,
+        vramUsedGb: 0,
+        gpuName: 'NVIDIA RTX PRO 6000',
+      }),
+    });
+
+    await manager.start({ specs: ['L4', 'A100_40', 'G4'], count: 2 });
+
+    for (let i = 0; i < 80; i++) {
+      const snap = manager.getSnapshot();
+      if (snap && snap.status === 'completed') break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    const finalSnap = manager.getSnapshot();
+    assert.ok(finalSnap);
+    assert.equal(finalSnap.status, 'completed');
+    assert.deepEqual(finalSnap.selectedSpecs, ['G4', 'A100_40', 'L4']);
+    assert.equal(finalSnap.wonCount, 2);
+    assert.equal(finalSnap.wonCards.length, 2);
+    assert.ok(attemptedSpecs.size >= 2, 'Selected card types should launch concurrently from t=0');
+
+    const wonSet = new Set(finalSnap.wonCards.map((c) => c.endpoint));
+    assert.equal(wonSet.has(baselineEndpoint), false);
+    assert.equal(
+      stoppedEndpoints.some((s) => s.endpoint === baselineEndpoint),
+      false,
+      'Baseline card must never be unassigned'
+    );
+    assert.ok(stoppedEndpoints.length >= 1, 'Excess concurrent wins must be unassigned');
+
+    const leases = await store.getLeases();
+    for (const card of finalSnap.wonCards) {
+      assert.equal(leases[card.endpoint]?.state, 'ready');
+      assert.equal(leases[card.endpoint]?.sessionName, card.sessionName);
+      const sessFile = card.accountId === 'acct-a' ? sessionsA : sessionsB;
+      const legacyMap = legacySync.readLegacySessionMap(sessFile);
+      assert.ok(legacyMap[card.endpoint], 'Won card must sync to legacy sessions.json');
+      assert.equal(legacyMap[card.endpoint].accelerator, card.accelerator);
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('RaceManager single-card selection fans out 2 concurrent workers for max intensity', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-single-fanout-'));
+  const dataDir = path.join(tmpDir, 'data');
+
+  try {
+    const { store: storeMod, racer: racerMod } = mods;
+    const store = new storeMod.PluginStore(dataDir);
+    await store.saveAccount(
+      {
+        id: 'acct-solo',
+        label: 'Solo',
+        email: 'solo@example.com',
+        source: 'oauth',
+        createdAt: new Date().toISOString(),
+      },
+      makeCreds('solo')
+    );
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let calls = 0;
+
+    const fakeApi = {
+      async getCcuInfo() {
+        return { currentBalance: 30, consumptionRateHourly: 1, assignmentsCount: 0, eligibleGpus: ['G4'] };
+      },
+      async listAssignments() {
+        return [];
+      },
+      async assignGpu() {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        calls += 1;
+        const callNum = calls;
+        await new Promise((r) => setTimeout(r, 25));
+        inFlight -= 1;
+        if (callNum >= 3) {
+          return {
+            ok: true,
+            endpoint: `m-s-g4-${callNum}`,
+            accelerator: 'G4',
+            machineShape: 'Standard',
+            runtimeProxyInfo: { token: 'tok', url: 'https://g4.colab.example.com' },
+          };
+        }
+        return { ok: false, code: 'NO_CAPACITY', status: 503, message: 'busy' };
+      },
+      async stopAndVerify() {
+        return { stopped: true, remainingCount: 0, remainingEndpoints: [] };
+      },
+    };
+
+    const manager = new racerMod.RaceManager(store, fakeApi, undefined, {
+      sleepFn: fastSleep,
+      randomFn: () => 0.5,
+      launchStaggerMaxMs: 20,
+      noCapacityDelayRangeMs: [2, 4],
+      cleanupSecondPassDelayMs: 5,
+    });
+
+    await manager.start({ specs: ['G4'], count: 1 });
+    for (let i = 0; i < 80; i++) {
+      if (manager.getSnapshot()?.status === 'completed') break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    assert.equal(manager.getSnapshot()?.status, 'completed');
+    assert.equal(maxInFlight, 2, 'Single card selection must run 2 parallel workers');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('RaceManager adaptive AIMD halves concurrency on 429, honors retryAfterMs, and recovers on clean streak', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-aimd-'));
+  const dataDir = path.join(tmpDir, 'data');
+
+  try {
+    const { store: storeMod, racer: racerMod } = mods;
+    const store = new storeMod.PluginStore(dataDir);
+    await store.saveAccount(
+      {
+        id: 'acct-aimd',
+        label: 'AIMD',
+        email: 'aimd@example.com',
+        source: 'oauth',
+        createdAt: new Date().toISOString(),
+      },
+      makeCreds('aimd')
+    );
+
+    let inFlight = 0;
+    let peakBefore429 = 0;
+    let peakAfter429 = 0;
+    let peakAfterRecovery = 0;
+    let sent429 = false;
+    let rateLimitedAt = 0;
+    let cleanSince429 = 0;
+    let totalCalls = 0;
+    const observedSleeps = [];
+
+    const trackingSleep = async (ms, signal) => {
+      observedSleeps.push(ms);
+      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      await new Promise((r) => setTimeout(r, ms >= 3000 ? 6 : Math.min(30, ms)));
+      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    };
+
+    const fakeApi = {
+      async getCcuInfo() {
+        return {
+          currentBalance: 40,
+          consumptionRateHourly: 1,
+          assignmentsCount: 0,
+          eligibleGpus: ['L4', 'A100', 'H100', 'G4'],
+        };
+      },
+      async listAssignments() {
+        return [];
+      },
+      async assignGpu(_accountId, opts) {
+        inFlight += 1;
+        totalCalls += 1;
+        const myCall = totalCalls;
+        const postBreather = sent429 && Date.now() - rateLimitedAt >= 20;
+        if (!sent429) {
+          peakBefore429 = Math.max(peakBefore429, inFlight);
+        } else if (postBreather && cleanSince429 < 5) {
+          peakAfter429 = Math.max(peakAfter429, inFlight);
+        } else if (postBreather && cleanSince429 >= 8) {
+          peakAfterRecovery = Math.max(peakAfterRecovery, inFlight);
+        }
+
+        await new Promise((r) => setTimeout(r, 14));
+        inFlight -= 1;
+
+        if (!sent429 && myCall === 4) {
+          sent429 = true;
+          rateLimitedAt = Date.now();
+          return {
+            ok: false,
+            code: 'RATE_LIMITED',
+            status: 429,
+            message: '429',
+            retryAfterMs: 3200,
+          };
+        }
+
+        if (postBreather) {
+          cleanSince429 += 1;
+        }
+
+        if (cleanSince429 >= 18) {
+          return {
+            ok: true,
+            endpoint: 'm-s-aimd-win',
+            accelerator: opts.accelerator,
+            machineShape: opts.highMem ? 'High-RAM' : 'Standard',
+            runtimeProxyInfo: { token: 'tok', url: 'https://aimd.colab.example.com' },
+          };
+        }
+
+        return { ok: false, code: 'NO_CAPACITY', status: 503, message: 'busy' };
+      },
+      async stopAndVerify() {
+        return { stopped: true, remainingCount: 0, remainingEndpoints: [] };
+      },
+    };
+
+    const manager = new racerMod.RaceManager(store, fakeApi, undefined, {
+      sleepFn: trackingSleep,
+      randomFn: () => 0.5,
+      launchStaggerMaxMs: 0,
+      maxPerAccountConcurrency: 4,
+      aimdRecoveryStreak: 6,
+      noCapacityDelayRangeMs: [2, 4],
+      account429BreatherMs: 25,
+      cleanupSecondPassDelayMs: 5,
+      fetchResourcesFn: async () => ({
+        ramTotalGb: 120,
+        ramUsedGb: 2,
+        vramTotalGb: 80,
+        vramUsedGb: 0,
+        gpuName: 'NVIDIA H100',
+      }),
+    });
+
+    await manager.start({ specs: ['G4', 'H100', 'A100_40', 'L4'], count: 1 });
+    for (let i = 0; i < 120; i++) {
+      if (manager.getSnapshot()?.status === 'completed') break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    assert.equal(manager.getSnapshot()?.status, 'completed');
+    assert.ok(peakBefore429 >= 3, `Expected high concurrency before 429, got ${peakBefore429}`);
+    assert.ok(peakAfter429 <= 2, `Expected concurrency halved <= 2 after 429, got ${peakAfter429}`);
+    assert.ok(peakAfterRecovery >= 3, `Expected concurrency recovery after clean streak, got ${peakAfterRecovery}`);
+    assert.ok(
+      observedSleeps.some((ms) => ms >= 3000),
+      'Expected retryAfterMs / rate-limit cooldown sleep >= 3000ms to be honored'
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('RaceManager A100_80 silent 40G downgrade is unassigned when A100_40 unselected, accepted when selected', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-downgrade-matrix-'));
+  const dataDir = path.join(tmpDir, 'data');
+
+  try {
+    const { store: storeMod, racer: racerMod } = mods;
+    const store = new storeMod.PluginStore(dataDir);
+    await store.saveAccount(
+      {
+        id: 'acct-a',
+        label: 'A号',
+        email: 'a@example.com',
+        source: 'oauth',
+        createdAt: new Date().toISOString(),
+      },
+      makeCreds('a')
+    );
+
+    const unassigned = [];
+    let returnRealG4Next = false;
+
+    const fakeApi = {
+      async getCcuInfo() {
+        return {
+          currentBalance: 30,
+          consumptionRateHourly: 1,
+          assignmentsCount: 0,
+          eligibleGpus: ['A100', 'G4'],
+        };
+      },
+      async listAssignments() {
+        return [];
+      },
+      async assignGpu(_accountId, opts) {
+        if (opts.accelerator === 'A100' && opts.highMem) {
+          return {
+            ok: true,
+            endpoint: 'm-s-silent-40g',
+            accelerator: 'A100',
+            machineShape: 'High-RAM',
+            runtimeProxyInfo: { token: 't', url: 'https://downgraded.colab.example.com' },
+          };
+        }
+        if (opts.accelerator === 'G4' && returnRealG4Next) {
+          return {
+            ok: true,
+            endpoint: 'm-s-good-g4',
+            accelerator: 'G4',
+            machineShape: 'Standard',
+            runtimeProxyInfo: { token: 't-g4', url: 'https://good-g4.colab.example.com' },
+          };
+        }
+        return { ok: false, code: 'NO_CAPACITY', status: 503, message: 'busy' };
+      },
+      async stopAndVerify(accountId, endpoint) {
+        unassigned.push({ accountId, endpoint });
+        returnRealG4Next = true;
+        return { stopped: true, remainingCount: 0, remainingEndpoints: [] };
+      },
+    };
+
+    const manager1 = new racerMod.RaceManager(store, fakeApi, undefined, {
+      sleepFn: fastSleep,
+      randomFn: () => 0.5,
+      launchStaggerMaxMs: 0,
+      downgradeCooldownMs: 50,
+      verifyPollIntervalMs: 2,
+      noCapacityDelayRangeMs: [2, 4],
+      cleanupSecondPassDelayMs: 5,
+      fetchResourcesFn: async (proxyUrl) => {
+        if (proxyUrl.includes('downgraded')) {
+          return { ramTotalGb: 167, ramUsedGb: 2, vramTotalGb: 40, vramUsedGb: 0, gpuName: 'NVIDIA A100-SXM4-40GB' };
+        }
+        return { ramTotalGb: 120, ramUsedGb: 2, vramTotalGb: 96, vramUsedGb: 0, gpuName: 'NVIDIA RTX PRO 6000' };
+      },
+    });
+
+    await manager1.start({ specs: ['G4', 'A100_80'], count: 1 });
+    for (let i = 0; i < 80; i++) {
+      if (manager1.getSnapshot()?.status === 'completed') break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    const snap1 = manager1.getSnapshot();
+    assert.equal(snap1?.status, 'completed');
+    assert.equal(snap1?.wonCards[0]?.endpoint, 'm-s-good-g4');
+    assert.ok(unassigned.some((u) => u.endpoint === 'm-s-silent-40g'));
+
+    // Second race: A100_40 IS explicitly selected alongside A100_80 -> 40GB downgrade is accepted!
+    const unassigned2 = [];
+    const manager2 = new racerMod.RaceManager(
+      store,
+      {
+        ...fakeApi,
+        async assignGpu(_accountId, opts) {
+          if (opts.accelerator === 'A100' && opts.highMem) {
+            return {
+              ok: true,
+              endpoint: 'm-s-accepted-40g',
+              accelerator: 'A100',
+              machineShape: 'High-RAM',
+              runtimeProxyInfo: { token: 't2', url: 'https://downgraded.colab.example.com' },
+            };
+          }
+          return { ok: false, code: 'NO_CAPACITY', status: 503, message: 'busy' };
+        },
+        async stopAndVerify(accountId, endpoint) {
+          unassigned2.push({ accountId, endpoint });
+          return { stopped: true, remainingCount: 0, remainingEndpoints: [] };
+        },
+      },
+      undefined,
+      {
+        sleepFn: fastSleep,
+        randomFn: () => 0.5,
+        launchStaggerMaxMs: 0,
+        verifyPollIntervalMs: 2,
+        noCapacityDelayRangeMs: [2, 4],
+        cleanupSecondPassDelayMs: 5,
+        fetchResourcesFn: async () => ({
+          ramTotalGb: 167,
+          ramUsedGb: 2,
+          vramTotalGb: 40,
+          vramUsedGb: 0,
+          gpuName: 'NVIDIA A100-SXM4-40GB',
+        }),
+      }
+    );
+
+    await manager2.start({ specs: ['A100_40', 'A100_80'], count: 1 });
+    for (let i = 0; i < 80; i++) {
+      if (manager2.getSnapshot()?.status === 'completed') break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    const snap2 = manager2.getSnapshot();
+    assert.equal(snap2?.status, 'completed');
+    assert.equal(snap2?.wonCards[0]?.endpoint, 'm-s-accepted-40g');
+    assert.equal(snap2?.wonCards[0]?.vramGb, 40);
+    assert.equal(unassigned2.some((u) => u.endpoint === 'm-s-accepted-40g'), false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('RaceManager.stop() halts ongoing race cleanly', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-race-stop-'));
+  const dataDir = path.join(tmpDir, 'data');
+
+  try {
+    const { store: storeMod, racer: racerMod } = mods;
+    const store = new storeMod.PluginStore(dataDir);
+    await store.saveAccount(
+      {
+        id: 'acct-a',
+        label: 'A号',
+        email: 'a@example.com',
+        source: 'oauth',
+        createdAt: new Date().toISOString(),
+      },
+      makeCreds('a')
+    );
+
+    const fakeApi = {
+      async getCcuInfo() {
+        return {
+          currentBalance: 20,
+          consumptionRateHourly: 1,
+          assignmentsCount: 0,
+          eligibleGpus: ['G4'],
+        };
+      },
+      async listAssignments() {
+        return [];
+      },
+      async assignGpu() {
+        return { ok: false, code: 'NO_CAPACITY', status: 503, message: 'busy' };
+      },
+      async stopAndVerify() {
+        return { stopped: true, remainingCount: 0, remainingEndpoints: [] };
+      },
+    };
+
+    const manager = new racerMod.RaceManager(store, fakeApi, undefined, {
+      sleepFn: fastSleep,
+      noCapacityDelayRangeMs: [2, 3],
+      cleanupSecondPassDelayMs: 5,
+    });
+
+    const initial = await manager.start({ specs: ['G4'], count: 1 });
+    assert.equal(initial.status, 'running');
+    await new Promise((r) => setTimeout(r, 25));
+
+    const stopped = await manager.stop();
+    assert.ok(stopped);
+    assert.equal(stopped.status, 'stopped');
+    assert.equal(manager.isRunning(), false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('PluginStore + legacy-sync cover full ready -> claimed -> released -> removed lifecycle', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-lease-life-'));
+  const dataDir = path.join(tmpDir, 'data');
+  const sessionsPath = path.join(tmpDir, 'sessions.json');
+
+  try {
+    const { store: storeMod, 'legacy-sync': legacySync } = mods;
+    const store = new storeMod.PluginStore(dataDir);
+
+    const endpoint = 'm-s-life-1';
+    await store.registerReadyCard({
+      endpoint,
+      sessionName: 'colab-g4-1234',
+      accountId: 'acct-1',
+      accelerator: 'G4',
+      machineShape: 'Standard',
+      vramGb: 96,
+    });
+    legacySync.upsertLegacySession(sessionsPath, {
+      name: 'colab-g4-1234',
+      token: 'tok-1',
+      url: 'https://life-1.colab.example.com',
+      endpoint,
+      tokenExpiresInSeconds: 3600,
+      accelerator: 'G4',
+      machineShape: 'Standard',
+    });
+
+    let leases = await store.getLeases();
+    assert.equal(leases[endpoint].state, 'ready');
+    assert.ok(legacySync.readLegacySessionMap(sessionsPath)[endpoint]);
+
+    const claimed = await store.claimCard(endpoint, 'train-agent', 'training step');
+    assert.equal(claimed.state, 'in_use');
+    assert.equal(claimed.owner, 'train-agent');
+    assert.equal(claimed.note, 'training step');
+
+    const released = await store.releaseCardToReady(endpoint);
+    assert.equal(released?.state, 'ready');
+
+    await store.removeLease(endpoint);
+    legacySync.removeLegacySessionByEndpoint(sessionsPath, endpoint);
+
+    leases = await store.getLeases();
+    assert.equal(leases[endpoint], undefined);
+    assert.equal(legacySync.readLegacySessionMap(sessionsPath)[endpoint], undefined);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('RaceManager preflight skips accounts whose listAssignments fails instead of using an empty baseline', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-preflight-skip-'));
+  const dataDir = path.join(tmpDir, 'data');
+
+  try {
+    const { store: storeMod, racer: racerMod } = mods;
+    const store = new storeMod.PluginStore(dataDir);
+    await store.saveAccount(
+      { id: 'acct-bad', label: 'BadBaseline', email: 'bad@example.com', source: 'oauth', createdAt: new Date().toISOString() },
+      makeCreds('bad')
+    );
+    await store.saveAccount(
+      { id: 'acct-good', label: 'GoodAcct', email: 'good@example.com', source: 'oauth', createdAt: new Date().toISOString() },
+      makeCreds('good')
+    );
+
+    const assignCalledFor = [];
+    const stoppedFor = [];
+    const fakeApi = {
+      async getCcuInfo() {
+        return { currentBalance: 50, balanceKnown: true, consumptionRateHourly: 1, assignmentsCount: 0, eligibleGpus: ['G4'] };
+      },
+      async listAssignments(accountId) {
+        if (accountId === 'acct-bad') {
+          throw new Error('503 listAssignments temporary failure');
+        }
+        return [];
+      },
+      async assignGpu(accountId) {
+        assignCalledFor.push(accountId);
+        return {
+          ok: true,
+          endpoint: `m-s-won-${accountId}`,
+          accelerator: 'G4',
+          machineShape: 'Standard',
+          runtimeProxyInfo: { token: 'tok', url: 'https://good.colab.example.com', tokenExpiresInSeconds: 3600 },
+        };
+      },
+      async stopAndVerify(accountId, endpoint) {
+        stoppedFor.push({ accountId, endpoint });
+        return { stopped: true, remainingCount: 0, remainingEndpoints: [] };
+      },
+    };
+
+    const manager = new racerMod.RaceManager(store, fakeApi, undefined, {
+      sleepFn: fastSleep,
+      randomFn: () => 0.5,
+      launchStaggerMaxMs: 0,
+      noCapacityDelayRangeMs: [2, 3],
+      cleanupSecondPassDelayMs: 5,
+    });
+
+    await manager.start({ specs: ['G4'], count: 1 });
+    for (let i = 0; i < 80; i++) {
+      if (manager.getSnapshot()?.status === 'completed') break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    const snap = manager.getSnapshot();
+    assert.equal(snap?.status, 'completed');
+    assert.equal(assignCalledFor.includes('acct-bad'), false, 'Account with failed preflight listAssignments must never be raced');
+    assert.equal(stoppedFor.some((s) => s.accountId === 'acct-bad'), false, 'Account with failed preflight must never be cleaned up');
+    assert.ok(snap.cleanupWarnings.some((w) => w.includes('BadBaseline')), 'Preflight skip must be recorded in cleanupWarnings');
+
+    // When ALL accounts fail preflight listAssignments -> race fails safely without calling assignGpu
+    const allFailAssignCalls = [];
+    const allFailMgr = new racerMod.RaceManager(
+      store,
+      {
+        ...fakeApi,
+        async listAssignments() {
+          throw new Error('network down');
+        },
+        async assignGpu(accountId) {
+          allFailAssignCalls.push(accountId);
+          return { ok: false, code: 'NO_CAPACITY', status: 503, message: 'busy' };
+        },
+      },
+      undefined,
+      { sleepFn: fastSleep, cleanupSecondPassDelayMs: 5 }
+    );
+    const allFailSnap = await allFailMgr.start({ specs: ['G4'], count: 1 });
+    assert.equal(allFailSnap.status, 'failed');
+    assert.equal(allFailAssignCalls.length, 0);
+    assert.equal(allFailSnap.cleanupWarnings.length, 2);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('RaceManager rejects concurrent start() calls synchronously via re-entrancy lock and supports stopAndWait()', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-reentrancy-'));
+  const dataDir = path.join(tmpDir, 'data');
+
+  try {
+    const { store: storeMod, racer: racerMod } = mods;
+    const store = new storeMod.PluginStore(dataDir);
+    await store.saveAccount(
+      { id: 'acct-re', label: 'ReEntry', email: 're@example.com', source: 'oauth', createdAt: new Date().toISOString() },
+      makeCreds('re')
+    );
+
+    const fakeApi = {
+      async getCcuInfo() {
+        await new Promise((r) => setTimeout(r, 35));
+        return { currentBalance: 50, balanceKnown: true, consumptionRateHourly: 1, assignmentsCount: 0, eligibleGpus: ['G4'] };
+      },
+      async listAssignments() {
+        await new Promise((r) => setTimeout(r, 35));
+        return [];
+      },
+      async assignGpu() {
+        return { ok: false, code: 'NO_CAPACITY', status: 503, message: 'busy' };
+      },
+      async stopAndVerify() {
+        return { stopped: true, remainingCount: 0, remainingEndpoints: [] };
+      },
+    };
+
+    const manager = new racerMod.RaceManager(store, fakeApi, undefined, {
+      sleepFn: fastSleep,
+      noCapacityDelayRangeMs: [2, 3],
+      cleanupSecondPassDelayMs: 5,
+    });
+
+    const [r1, r2] = await Promise.allSettled([
+      manager.start({ specs: ['G4'], count: 1 }),
+      manager.start({ specs: ['G4'], count: 1 }),
+    ]);
+
+    assert.equal(r1.status, 'fulfilled');
+    assert.equal(r2.status, 'rejected');
+    assert.match(r2.reason.message, /已有抢卡任务运行中/);
+
+    const stopped = await manager.stopAndWait(5000);
+    assert.equal(stopped?.status, 'stopped');
+    assert.equal(manager.isRunning(), false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('RaceManager NETWORK_ERROR backs off without resetting 429 streak or accelerating AIMD, unlike NO_CAPACITY', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-net-aimd-'));
+  const dataDir = path.join(tmpDir, 'data');
+
+  try {
+    const { store: storeMod, racer: racerMod } = mods;
+    const store = new storeMod.PluginStore(dataDir);
+    await store.saveAccount(
+      { id: 'acct-net', label: 'NetAimd', email: 'net@example.com', source: 'oauth', createdAt: new Date().toISOString() },
+      makeCreds('net')
+    );
+
+    let fakeNow = Date.parse('2026-12-01T15:00:00.000Z');
+    const observedSleeps = [];
+    const sequence = [
+      { ok: false, code: 'RATE_LIMITED', status: 429, message: '429 #1' }, // streak -> 1 (6000ms)
+      { ok: false, code: 'NETWORK_ERROR', status: 0, message: 'ECONNRESET' }, // must NOT reset streak, sleeps ~2500*1.6 = 4000ms
+      { ok: false, code: 'RATE_LIMITED', status: 429, message: '429 #2' }, // streak -> 2 (14000ms, NOT 6000ms!)
+      { ok: false, code: 'NO_CAPACITY', status: 503, message: 'busy' }, // resets streak -> 0
+      { ok: false, code: 'RATE_LIMITED', status: 429, message: '429 #3' }, // streak -> 1 again (6000ms)
+      {
+        ok: true,
+        endpoint: 'm-s-net-win',
+        accelerator: 'G4',
+        machineShape: 'Standard',
+        runtimeProxyInfo: { token: 'tok', url: 'https://net-win.colab.example.com', tokenExpiresInSeconds: 3600 },
+      },
+    ];
+    let idx = 0;
+
+    const fakeApi = {
+      async getCcuInfo() {
+        return { currentBalance: 50, balanceKnown: true, consumptionRateHourly: 1, assignmentsCount: 0, eligibleGpus: ['G4'] };
+      },
+      async listAssignments() {
+        return [];
+      },
+      async assignGpu() {
+        const res = sequence[Math.min(idx, sequence.length - 1)];
+        idx += 1;
+        return res;
+      },
+      async stopAndVerify() {
+        return { stopped: true, remainingCount: 0, remainingEndpoints: [] };
+      },
+    };
+
+    const manager = new racerMod.RaceManager(store, fakeApi, undefined, {
+      nowFn: () => fakeNow,
+      sleepFn: async (ms, signal) => {
+        observedSleeps.push(ms);
+        fakeNow += Math.max(ms, 2000);
+        if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+        await new Promise((r) => setTimeout(r, 2));
+      },
+      randomFn: () => 0.5,
+      launchStaggerMaxMs: 0,
+      maxPerAccountConcurrency: 1, // single in-flight so sequence is deterministic
+      noCapacityDelayRangeMs: [500, 500],
+      networkErrorDelayRangeMs: [2500, 2500],
+      rateLimitCooldownsMs: [6000, 14000, 28000],
+      account429BreatherMs: 1000,
+      rateLimitWaveWindowMs: 1500,
+      cleanupSecondPassDelayMs: 0,
+    });
+
+    await manager.start({ specs: ['G4'], count: 1 });
+    for (let i = 0; i < 80; i++) {
+      if (manager.getSnapshot()?.status === 'completed') break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    assert.equal(manager.getSnapshot()?.status, 'completed');
+    // 1st 429 -> 6000ms, NETWORK_ERROR -> 2500*1.6 = 4000ms, 2nd 429 -> escalated 14000ms (proving streak NOT reset!)
+    assert.ok(observedSleeps.includes(6000), `Expected 1st 429 cooldown 6000ms, got ${JSON.stringify(observedSleeps)}`);
+    assert.ok(observedSleeps.includes(4000), `Expected NETWORK_ERROR backoff 4000ms, got ${JSON.stringify(observedSleeps)}`);
+    assert.ok(
+      observedSleeps.includes(14000),
+      `Expected 2nd 429 cooldown to escalate to 14000ms (NETWORK_ERROR must not reset 429 streak), got ${JSON.stringify(observedSleeps)}`
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('RaceManager surfaces cleanupWarnings and statusMessage warning when stopAndVerify fails on excess GPU', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-cleanup-warn-'));
+  const dataDir = path.join(tmpDir, 'data');
+
+  try {
+    const { store: storeMod, racer: racerMod } = mods;
+    const store = new storeMod.PluginStore(dataDir);
+    await store.saveAccount(
+      { id: 'acct-cw', label: 'CleanupWarn', email: 'cw@example.com', source: 'oauth', createdAt: new Date().toISOString() },
+      makeCreds('cw')
+    );
+
+    let seq = 0;
+    const allocated = [];
+    const fakeApi = {
+      async getCcuInfo() {
+        return { currentBalance: 50, balanceKnown: true, consumptionRateHourly: 1, assignmentsCount: 0, eligibleGpus: ['G4'] };
+      },
+      async listAssignments() {
+        return allocated.map((ep) => ({ endpoint: ep, accelerator: 'G4', variant: 'GPU', machineShape: 'STANDARD' }));
+      },
+      async assignGpu() {
+        seq += 1;
+        await new Promise((r) => setTimeout(r, 10));
+        const ep = `m-s-cw-${seq}`;
+        allocated.push(ep);
+        return {
+          ok: true,
+          endpoint: ep,
+          accelerator: 'G4',
+          machineShape: 'Standard',
+          runtimeProxyInfo: { token: 'tok', url: `https://${ep}.colab.example.com`, tokenExpiresInSeconds: 3600 },
+        };
+      },
+      async stopAndVerify(_accountId, endpoint) {
+        return { stopped: false, remainingCount: 1, remainingEndpoints: [endpoint] };
+      },
+    };
+
+    const manager = new racerMod.RaceManager(store, fakeApi, undefined, {
+      sleepFn: fastSleep,
+      randomFn: () => 0.5,
+      launchStaggerMaxMs: 0,
+      noCapacityDelayRangeMs: [2, 3],
+      cleanupSecondPassDelayMs: 5,
+    });
+
+    await manager.start({ specs: ['G4'], count: 1 });
+    for (let i = 0; i < 80; i++) {
+      if (manager.getSnapshot()?.status === 'completed') break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    const snap = manager.getSnapshot();
+    assert.equal(snap?.status, 'completed');
+    assert.equal(snap.wonCount, 1);
+    assert.ok(snap.cleanupWarnings.length >= 1, 'Failed stopAndVerify must populate cleanupWarnings');
+    assert.match(snap.cleanupWarnings[0], /释放.*失败/);
+    assert.match(snap.statusMessage, /未能自动释放/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('RaceManager rejects when all eligible accounts have known zero balance, and distinguishes NOT_ENTITLED vs 412 messaging', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-zero-entitle-'));
+  const dataDir = path.join(tmpDir, 'data');
+
+  try {
+    const { store: storeMod, racer: racerMod } = mods;
+    const store = new storeMod.PluginStore(dataDir);
+    await store.saveAccount(
+      { id: 'acct-z', label: 'ZeroAcct', email: 'z@example.com', source: 'oauth', createdAt: new Date().toISOString() },
+      makeCreds('z')
+    );
+
+    // 1. All eligible accounts have known balance <= 0 -> rejects immediately with clear error
+    const zeroMgr = new racerMod.RaceManager(
+      store,
+      {
+        async getCcuInfo() {
+          return { currentBalance: 0, balanceKnown: true, consumptionRateHourly: 0, assignmentsCount: 0, eligibleGpus: ['G4'] };
+        },
+        async listAssignments() {
+          return [];
+        },
+        async assignGpu() {
+          throw new Error('assignGpu must not be called when all accounts have 0 CU');
+        },
+        async stopAndVerify() {
+          return { stopped: true, remainingCount: 0, remainingEndpoints: [] };
+        },
+      },
+      undefined,
+      { sleepFn: fastSleep }
+    );
+    await assert.rejects(() => zeroMgr.start({ specs: ['G4'], count: 1 }), /余额均为 0 CU/);
+
+    // 2. NOT_ENTITLED -> accurate message ("无权使用该卡型"), NOT 412, and NOT tracked in getRateLimitedAccounts
+    const notEntitledMgr = new racerMod.RaceManager(
+      store,
+      {
+        async getCcuInfo() {
+          return { currentBalance: 40, balanceKnown: true, consumptionRateHourly: 0, assignmentsCount: 0, eligibleGpus: ['G4'] };
+        },
+        async listAssignments() {
+          return [];
+        },
+        async assignGpu() {
+          return { ok: false, code: 'NOT_ENTITLED', status: 400, message: '无此卡型权限' };
+        },
+        async stopAndVerify() {
+          return { stopped: true, remainingCount: 0, remainingEndpoints: [] };
+        },
+      },
+      undefined,
+      { sleepFn: fastSleep, launchStaggerMaxMs: 0, cleanupSecondPassDelayMs: 5 }
+    );
+    await notEntitledMgr.start({ specs: ['G4'], count: 1 });
+    for (let i = 0; i < 80; i++) {
+      if (notEntitledMgr.getSnapshot()?.status === 'failed') break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const neSnap = notEntitledMgr.getSnapshot();
+    assert.equal(neSnap?.status, 'failed');
+    assert.equal(neSnap.activeAccountCount, 0);
+    assert.match(neSnap.statusMessage, /无权使用该卡型/);
+    assert.doesNotMatch(neSnap.statusMessage, /412/);
+    assert.equal(notEntitledMgr.getRateLimitedAccounts().has('acct-z'), false);
+
+    // 3. TOO_MANY_ASSIGNMENTS (412) -> accurate 412 message AND tracked in getRateLimitedAccounts with TTL expiry
+    let fakeNow = Date.parse('2026-12-01T16:00:00.000Z');
+    const rlMgr = new racerMod.RaceManager(
+      store,
+      {
+        async getCcuInfo() {
+          return { currentBalance: 40, balanceKnown: true, consumptionRateHourly: 0, assignmentsCount: 0, eligibleGpus: ['G4'] };
+        },
+        async listAssignments() {
+          return [];
+        },
+        async assignGpu() {
+          return { ok: false, code: 'TOO_MANY_ASSIGNMENTS', status: 412, message: '412' };
+        },
+        async stopAndVerify() {
+          return { stopped: true, remainingCount: 0, remainingEndpoints: [] };
+        },
+      },
+      undefined,
+      {
+        nowFn: () => fakeNow,
+        rateLimited412TtlMs: 60_000,
+        sleepFn: fastSleep,
+        launchStaggerMaxMs: 0,
+        cleanupSecondPassDelayMs: 5,
+      }
+    );
+    await rlMgr.start({ specs: ['G4'], count: 1 });
+    for (let i = 0; i < 80; i++) {
+      if (rlMgr.getSnapshot()?.status === 'failed') break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const rlSnap = rlMgr.getSnapshot();
+    assert.equal(rlSnap?.status, 'failed');
+    assert.match(rlSnap.statusMessage, /412 配额限流/);
+    assert.equal(rlMgr.getRateLimitedAccounts().has('acct-z'), true);
+    fakeNow += 61_000;
+    assert.equal(rlMgr.getRateLimitedAccounts().has('acct-z'), false, '412 badge must expire after TTL');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('RaceManager A100_80 marks vramGb=null with warning when all 3 VRAM probes fail (no fake 80G claim)', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-vram-unverified-'));
+  const dataDir = path.join(tmpDir, 'data');
+
+  try {
+    const { store: storeMod, racer: racerMod } = mods;
+    const store = new storeMod.PluginStore(dataDir);
+    await store.saveAccount(
+      { id: 'acct-v', label: 'VramUnk', email: 'v@example.com', source: 'oauth', createdAt: new Date().toISOString() },
+      makeCreds('v')
+    );
+
+    let probeCalls = 0;
+    const manager = new racerMod.RaceManager(
+      store,
+      {
+        async getCcuInfo() {
+          return { currentBalance: 50, balanceKnown: true, consumptionRateHourly: 1, assignmentsCount: 0, eligibleGpus: ['A100'] };
+        },
+        async listAssignments() {
+          return [];
+        },
+        async assignGpu() {
+          return {
+            ok: true,
+            endpoint: 'm-s-a100-blind',
+            accelerator: 'A100',
+            machineShape: 'High-RAM',
+            runtimeProxyInfo: { token: 't', url: 'https://blind.colab.example.com', tokenExpiresInSeconds: 3600 },
+          };
+        },
+        async stopAndVerify() {
+          return { stopped: true, remainingCount: 0, remainingEndpoints: [] };
+        },
+      },
+      undefined,
+      {
+        sleepFn: fastSleep,
+        launchStaggerMaxMs: 0,
+        verifyPollIntervalMs: 2,
+        cleanupSecondPassDelayMs: 5,
+        fetchResourcesFn: async () => {
+          probeCalls += 1;
+          return null;
+        },
+      }
+    );
+
+    await manager.start({ specs: ['A100_80'], count: 1 });
+    for (let i = 0; i < 80; i++) {
+      if (manager.getSnapshot()?.status === 'completed') break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    const snap = manager.getSnapshot();
+    assert.equal(snap?.status, 'completed');
+    assert.equal(snap.wonCards[0].vramGb, null, 'Unverified A100_80 must record vramGb: null rather than faking 80');
+    assert.ok(probeCalls >= 3);
+    assert.ok(snap.cleanupWarnings.some((w) => w.includes('显存探针无响应')));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Built dist/server.mjs exposes app_race_* (with specs schema) and agent ready-card tools', async () => {
+  const serverEntry = path.join(repoRoot, 'dist', 'server.mjs');
+  if (!fs.existsSync(serverEntry)) {
+    return;
+  }
+
+  const tempDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-mcp-racer-'));
+  const proc = spawn(process.execPath, [serverEntry], {
+    env: { ...process.env, AGY_COLAB_DATA_DIR: tempDataDir },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  let nextId = 1;
+  let buffer = '';
+  const pending = new Map();
+  proc.stdout.setEncoding('utf8');
+  proc.stdout.on('data', (chunk) => {
+    buffer += chunk;
+    while (true) {
+      const nl = buffer.indexOf('\n');
+      if (nl === -1) break;
+      const line = buffer.slice(0, nl).trim();
+      buffer = buffer.slice(nl + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (msg.id !== undefined && pending.has(msg.id)) {
+        const { resolve, reject } = pending.get(msg.id);
+        pending.delete(msg.id);
+        if (msg.error) reject(new Error(JSON.stringify(msg.error)));
+        else resolve(msg.result);
+      }
+    }
+  });
+
+  const request = (method, params = {}) =>
+    new Promise((resolve, reject) => {
+      const id = nextId++;
+      const timer = setTimeout(() => reject(new Error(`Timeout: ${method}`)), 8000);
+      pending.set(id, {
+        resolve: (v) => {
+          clearTimeout(timer);
+          resolve(v);
+        },
+        reject: (e) => {
+          clearTimeout(timer);
+          reject(e);
+        },
+      });
+      proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+
+  try {
+    await request('initialize', {
+      protocolVersion: '2025-03-26',
+      capabilities: {},
+      clientInfo: { name: 'racer-mcp-test', version: '1.0.0' },
+    });
+    proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} }) + '\n');
+
+    const toolsRes = await request('tools/list', {});
+    const byName = Object.fromEntries(toolsRes.tools.map((t) => [t.name, t]));
+
+    for (const appTool of ['app_race_start', 'app_race_status', 'app_race_stop', 'app_race_dismiss']) {
+      assert.ok(byName[appTool], `${appTool} must be registered`);
+      assert.deepEqual(byName[appTool]._meta?.ui?.visibility, ['app']);
+    }
+    assert.ok(byName.app_race_start.inputSchema?.properties?.specs, 'app_race_start must expose specs array property');
+
+    const startErrRes = await request('tools/call', {
+      name: 'app_race_start',
+      arguments: { specs: ['G4', 'H100', 'L4'], count: 2 },
+    });
+    assert.equal(startErrRes.isError, true);
+    assert.ok(String(startErrRes.content?.[0]?.text || '').includes('账号池为空'));
+
+    for (const agentTool of ['colab_discover_ready_cards', 'colab_claim_card', 'colab_release_card']) {
+      assert.ok(byName[agentTool], `${agentTool} must be registered`);
+    }
+
+    const discoverRes = await request('tools/call', {
+      name: 'colab_discover_ready_cards',
+      arguments: {},
+    });
+    assert.ok(!discoverRes.isError);
+    assert.deepEqual(discoverRes.structuredContent.readyCards, []);
+  } finally {
+    proc.kill();
+    fs.rmSync(tempDataDir, { recursive: true, force: true });
+  }
+});

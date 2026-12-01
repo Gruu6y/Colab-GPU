@@ -1,0 +1,9 @@
+title: "[Q&A] "
+body:
+  - type: textarea
+    id: question
+    attributes:
+      label: Question / 问题描述
+      description: Never include OAuth tokens or proxy passwords. / 请勿包含真实凭据或代理密码。
+    validations:
+      required: true

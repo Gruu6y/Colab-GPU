@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gates:
+    name: Typecheck, Build & Architecture Gates
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify single version SSOT
+        run: npm run version:check
+
+      - name: Run TypeScript typecheck (UI + Server)
+        run: npm run typecheck
+
+      - name: Build production bundles
+        run: npm run build
+
+      - name: Run architecture, security, budget & zero-demo gates
+        run: npm run test:gates
+
+      - name: Secret & private-path hygiene gate
+        shell: bash
+        run: |
+          if git grep -nE '(^|[^A-Za-z0-9_-])(sk-[A-Za-z0-9_-]{20,}|AIza[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|GOCSPX-[A-Za-z0-9_-]{12,})' -- . ':!tests/'; then
+            echo "ERROR: Potential secret token detected in tracked files!"
+            exit 1
+          fi
+
+  test:
+    name: Test & Package (${{ matrix.os }})
+    needs: gates
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        node: [22]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js ${{ matrix.node }}
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build production bundles
+        run: npm run build
+
+      - name: Run full test suite
+        run: npm test
+
+      - name: Smoke-test standalone copy-deps plugin install
+        shell: bash
+        run: |
+          TARGET_DIR="${RUNNER_TEMP}/agy-colab-install"
+          node scripts/install-plugin.mjs --target "${TARGET_DIR}" --copy-deps
+          test -f "${TARGET_DIR}/plugin.json"
+          test -f "${TARGET_DIR}/mcp_config.json"
+          test -f "${TARGET_DIR}/dist/server.mjs"
+          test -f "${TARGET_DIR}/dist/ui/index.html"
+          test -f "${TARGET_DIR}/skills/colab-agent-workflow/SKILL.md"
+          test -d "${TARGET_DIR}/node_modules/@modelcontextprotocol/sdk"
+
+      - name: Smoke-test portable release packaging & SHA-256 verification
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          npm run package:release
+          (cd release && sha256sum -c SHA256SUMS.txt)

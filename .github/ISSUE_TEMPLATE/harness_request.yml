@@ -1,0 +1,54 @@
+name: Harness / Host Support Request · 申请适配新 Harness
+description: Request support for another coding harness or MCP host (Claude Code, Cursor, Codex, Windsurf, Cline, Zed, etc.) / 提出你想用的 Harness，我们会立刻增加兼容支持！
+title: "[Harness] Support for "
+labels: ["type/enhancement", "area/harness", "status/needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **Our Commitment / 宿主适配承诺**
+        > `Colab GPU` temporarily supports **Google Antigravity** first in `v1.0.0`.
+        > **As soon as you submit this Issue naming your harness**, we will prioritize adding adapter / installer / UI support for it!
+        >
+        > 本插件目前**暂时只支持 Antigravity**。只要你通过此表单提出目标 Harness，我们会**立刻增加对该 Harness 的支持**！
+
+  - type: input
+    id: harness_name
+    attributes:
+      label: Target Harness / Host Name · 目标 Harness 名称
+      description: Exact product name & version (e.g., Claude Code, Cursor, Codex CLI, Windsurf, Cline, Zed, OpenCode, etc.)
+      placeholder: "e.g. Claude Code v1.x / Cursor v0.x / Codex CLI"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Primary Operating System / 常用操作系统
+      options:
+        - Windows
+        - macOS
+        - Linux
+        - All / 跨平台都需要
+    validations:
+      required: true
+
+  - type: dropdown
+    id: ui_expectation
+    attributes:
+      label: Preferred Console Experience / 面板交互偏好
+      description: How does your harness typically render or pair with MCP plugins?
+      options:
+        - Native MCP Apps (`ui://`) Sidecar if supported, else local localhost (`127.0.0.1`) web console
+        - MCP Stdio tools + Skill / rules file only (headless CLI agent)
+        - Not sure — whichever works seamlessly in this harness / 都可以，能丝滑用就行
+    validations:
+      required: true
+
+  - type: textarea
+    id: host_details
+    attributes:
+      label: Config Paths, MCP Notes & Workflow Expectations / 配置路径与补充说明
+      description: Any helpful details about how this harness loads MCP servers, plugins, or skills/rules. / 如有该 Harness 的 MCP 配置方式、Skill 目录习惯或期望体验，欢迎补充。
+    validations:
+      required: false

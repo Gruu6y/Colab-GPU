@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <!-- ~10% safe padding baked in (14..114) -->
+  <rect x="16" y="24" width="96" height="80" rx="14" fill="#18181B" stroke="#F59E0B" stroke-width="5"/>
+  <!-- Top & bottom PCB pins -->
+  <path d="M36 14V24M54 14V24M74 14V24M92 14V24M36 104V114M54 104V114M74 104V114M92 104V114" stroke="#F59E0B" stroke-width="5" stroke-linecap="round"/>
+  <!-- Inner GPU die -->
+  <rect x="30" y="38" width="68" height="52" rx="8" fill="#27272A" stroke="#FBBF24" stroke-width="2.5"/>
+  <!-- Colab-amber lightning bolt -->
+  <path d="M68 44L49 67H63L59 84L79 60H65L68 44Z" fill="#F59E0B" stroke="#FEF3C7" stroke-width="2" stroke-linejoin="round"/>
+</svg>

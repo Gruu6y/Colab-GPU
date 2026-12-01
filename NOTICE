@@ -1,0 +1,59 @@
+Colab GPU (agy-colab) — Direct Google Colab GPU Orchestrator, Multi-Exit Proxy Pool & Agent Task Cockpit
+Copyright (C) 2026 Gruu6y (https://github.com/Gruu6y/Colab-GPU)
+
+================================================================================
+1. PRIMARY LICENSE & DOWNSTREAM DERIVATIVE OBLIGATIONS (GPL-3.0 + Section 7)
+================================================================================
+
+Colab GPU (internal plugin identifier: `agy-colab`) as a unified work and all
+original modules authored for this project are licensed under the GNU General
+Public License v3.0 (GPL-3.0-only). See the `LICENSE` file in the root
+directory for the full license text.
+
+Pursuant to Sections 4, 5, and 7 of the GNU General Public License v3.0, any
+person or entity distributing copies, modified versions, ports, repackaged
+plugins, or derivative works based on Colab GPU MUST comply with all of the
+following conditions:
+
+  (a) Copyleft / Open-Source Reciprocity (Sections 5 & 6):
+      Any modified or derivative work distributed in source, bundled MCP server,
+      or plugin package form MUST be licensed as a whole at no charge under the
+      GNU General Public License v3.0, with complete corresponding source code
+      made publicly accessible. Closed-source repackaging or proprietary
+      resale is strictly prohibited.
+
+  (b) Preservation of Legal & Attribution Notices (Section 7(b)):
+      You MUST retain all copyright notices, this `NOTICE` file, the
+      `THIRD_PARTY_NOTICES.md` file, and visible attribution crediting the
+      original project and author:
+        - Project: Colab GPU (`agy-colab`)
+        - Author:  Gruu6y
+        - Source:  https://github.com/Gruu6y/Colab-GPU
+      If a derivative work includes an interactive settings screen, control
+      panel, or documentation hub where credits or legal notices are shown,
+      equivalent attribution to Colab GPU (Gruu6y) MUST be preserved.
+
+  (c) Prominent Modification Marking & Non-Endorsement (Sections 5(a), 7(c)-(e)):
+      Modified files and derivative distributions MUST carry prominent notices
+      stating that you changed the files and the date of modification. You may
+      NOT use the name "Colab GPU", `agy-colab`, or the author handle "Gruu6y"
+      to endorse or promote derived products or misrepresent modified versions as
+      official releases without prior written permission.
+
+================================================================================
+2. THIRD-PARTY OPEN-SOURCE DEPENDENCIES
+================================================================================
+
+Permissively licensed open-source runtime and build-time libraries used by
+Colab GPU (MIT / Apache-2.0, compatible with GPL-3.0-only) are documented in
+`THIRD_PARTY_NOTICES.md`.
+
+================================================================================
+3. NON-AFFILIATION DISCLAIMER
+================================================================================
+
+Colab GPU is an independent open-source community project and is not affiliated
+with, sponsored by, or endorsed by Google LLC. "Google", "Google Colab",
+"Antigravity", and any referenced harness or IDE names are trademarks or product
+names of their respective owners, used strictly for compatibility and
+descriptive purposes.

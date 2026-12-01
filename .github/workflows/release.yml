@@ -1,0 +1,156 @@
+name: Release Bundles
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to verify & publish (defaults to ref_name)'
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify Release Readiness
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify single version SSOT & tag parity
+        shell: bash
+        env:
+          TARGET_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if [[ "${TARGET_TAG}" == v* ]]; then
+            node scripts/check-version.mjs --tag "${TARGET_TAG}"
+          else
+            npm run version:check
+          fi
+
+      - name: Run typecheck, build, gates & tests
+        run: |
+          npm run typecheck
+          npm run build
+          npm run test:gates
+          npm test
+
+  publish:
+    name: Package & Publish GitHub Release
+    needs: verify
+    if: github.event.repository.private == false
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies & build
+        run: |
+          npm ci
+          npm run build
+          npm run package:release
+
+      - name: Verify portable bundle checksums
+        shell: bash
+        run: |
+          (cd release && sha256sum -c SHA256SUMS.txt)
+          cat release/SHA256SUMS.txt
+
+      - name: Generate release notes from CHANGELOG.md
+        shell: bash
+        env:
+          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          VERSION="${TAG_NAME#v}"
+          SECTION_BODY="$(awk -v ver="${VERSION}" '
+            {
+              trimmed = $0
+              sub(/^[[:space:]]+/, "", trimmed)
+            }
+            index(trimmed, "## [" ver "]") == 1 || index(trimmed, "## [v" ver "]") == 1 { found=1; next }
+            found && index(trimmed, "## [") == 1 { exit }
+            found { print }
+          ' CHANGELOG.md)"
+
+          {
+            printf '## Colab GPU (`agy-colab`) %s\n\n' "${TAG_NAME}"
+            if [ -n "${SECTION_BODY}" ]; then
+              printf '%s\n\n' "${SECTION_BODY}"
+            else
+              printf 'Release %s of Colab GPU. See CHANGELOG.md for details.\n\n' "${TAG_NAME}"
+            fi
+            printf '### Portable Plugin Bundles / 免 `npm install` 便携安装包\n\n'
+            printf -- '- **Windows / Cross-Platform (`.zip`)**: `agy-colab-v%s.zip`\n' "${VERSION}"
+            printf -- '- **macOS / Linux (`.tar.gz`)**: `agy-colab-v%s.tar.gz`\n' "${VERSION}"
+            printf -- '- **SHA-256 Checksums**: `SHA256SUMS.txt`\n\n'
+            printf 'Extract the archive and run `node install-portable.mjs` inside the extracted `agy-colab/` directory, then toggle **Colab GPU (`agy-colab`)** on in Antigravity **Plugins Manager**.\n\n'
+            printf '> **Harness Support**: Currently `%s` targets **Google Antigravity** first. Need another harness (Claude Code, Cursor, Codex, Windsurf, Cline, etc.)? Open a [Harness Request Issue](https://github.com/%s/issues/new?template=harness_request.yml) and support will be added promptly!\n\n' \
+              "${TAG_NAME}" "${REPO_SLUG}"
+            printf '**Full Changelog**: [CHANGELOG.md](https://github.com/%s/blob/%s/CHANGELOG.md) · [Commits (%s)](https://github.com/%s/commits/%s)\n' \
+              "${REPO_SLUG}" "${TAG_NAME}" "${TAG_NAME}" "${REPO_SLUG}" "${TAG_NAME}"
+          } > release-notes.md
+
+      - name: Create or Update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+          REPO_SLUG: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          shopt -s nullglob
+          ASSETS=(release/agy-colab-*.zip release/agy-colab-*.tar.gz release/SHA256SUMS.txt)
+          PRERELEASE_CREATE_ARGS=()
+          PRERELEASE_EDIT_ARGS=(--prerelease=false)
+          if [[ "${TAG_NAME#v}" == *-* ]]; then
+            PRERELEASE_CREATE_ARGS=(--prerelease)
+            PRERELEASE_EDIT_ARGS=(--prerelease)
+          fi
+          if gh release view "${TAG_NAME}" --repo "${REPO_SLUG}" >/dev/null 2>&1; then
+            gh release upload "${TAG_NAME}" \
+              "${ASSETS[@]}" \
+              --clobber \
+              --repo "${REPO_SLUG}"
+            gh release edit "${TAG_NAME}" \
+              --repo "${REPO_SLUG}" \
+              --target "${COMMIT_SHA}" \
+              --title "Colab GPU ${TAG_NAME}" \
+              --notes-file release-notes.md \
+              "${PRERELEASE_EDIT_ARGS[@]}"
+          else
+            gh release create "${TAG_NAME}" \
+              --repo "${REPO_SLUG}" \
+              --target "${COMMIT_SHA}" \
+              "${ASSETS[@]}" \
+              --title "Colab GPU ${TAG_NAME}" \
+              --notes-file release-notes.md \
+              "${PRERELEASE_CREATE_ARGS[@]}"
+          fi

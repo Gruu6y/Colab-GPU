@@ -1,0 +1,28 @@
+title: "[Idea] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > Share ideas for racing strategies, proxy routing, Task Pool Phase 2 controls, or new host harnesses before opening a PR.
+        > 欢迎在动手前先讨论抢卡策略、代理路由、任务池交互或新宿主适配想法。
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Direction / 所属方向
+      options:
+        - Concurrent GPU Racer / 并发抢卡
+        - Multi-Exit Proxy Pool / 多出口代理池
+        - Idle-Burn Watchdog / 防空烧雷达
+        - Agent Task Pool / 任务池与 Skill
+        - Host Harness Expansion / 新 Harness 支持
+        - Other / 其他
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Idea & Motivation / 核心想法与使用痛点
+    validations:
+      required: true

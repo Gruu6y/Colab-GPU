@@ -1,0 +1,272 @@
+export type UiMode = 'live';
+export type AppPage = 'pools' | 'tasks';
+export type ThemeMode = 'light' | 'dark';
+
+export type GpuStrategy = 'worry_free' | 'economy';
+export type TaskUrgency = 'urgent' | 'normal' | 'relaxed';
+export type GpuCandidateId = 'T4' | 'L4' | 'A100_40' | 'A100_80' | 'H100' | 'G4';
+export type VramTierGb = 16 | 24 | 40 | 80 | 96;
+
+export type ProxyPoolStrategy = 'per_account' | 'fastest' | 'round_robin';
+
+export interface ProxyNodeConfig {
+  id: string;
+  name: string;
+  url: string;
+  enabled: boolean;
+}
+
+export interface ProxyNodeHealth {
+  id: string;
+  name: string;
+  url: string;
+  enabled: boolean;
+  healthy: boolean;
+  latencyMs: number | null;
+  consecutiveFailures: number;
+  successCount: number;
+  failureCount: number;
+  rateLimit429Count: number;
+  cooldownUntil: string | null;
+  lastCheckedAt: string | null;
+  lastError: string | null;
+}
+
+export interface ProxyPoolSnapshot {
+  enabled: boolean;
+  strategy: ProxyPoolStrategy;
+  totalCount: number;
+  enabledCount: number;
+  healthyCount: number;
+  nodes: ProxyNodeHealth[];
+}
+
+export interface PluginConfig {
+  proxyUrl: string;
+  proxyEnabled: boolean;
+  proxyPool?: ProxyNodeConfig[];
+  proxyPoolStrategy?: ProxyPoolStrategy;
+  uiMode: UiMode;
+  pollIntervalSec: number;
+  idleAlertMinutes: number;
+  defaultStrategy: GpuStrategy;
+  defaultUrgency: TaskUrgency;
+}
+
+export interface CcuInfo {
+  currentBalance: number;
+  consumptionRateHourly: number;
+  assignmentsCount: number;
+  eligibleGpus?: string[];
+  eligibleTpus?: string[];
+}
+
+export interface ExpiringBatchSummary {
+  remainingCu: number;
+  grantedAt: string;
+  expiresAt: string;
+  daysLeft: number;
+  trackedBatchCount: number;
+}
+
+export type AccountSyncState = 'fresh' | 'stale' | 'error';
+
+export interface AccountView {
+  id: string;
+  label: string;
+  email: string;
+  note: string;
+  tierTag?: string;
+  activeGpuCount: number;
+  rateLimited412?: boolean;
+  eligibleGpus?: string[];
+  eligibleTpus?: string[];
+  detectedTier?: string;
+  expiringBatch: ExpiringBatchSummary | null;
+  source: 'oauth' | 'imported';
+  createdAt: string;
+  hasLegacyLink: boolean;
+  lockedByActiveGpu: boolean;
+  status: 'ok' | 'error';
+  syncState?: AccountSyncState;
+  lastSyncedAt?: string;
+  consecutiveFailures?: number;
+  lastSyncError?: string;
+  error?: string;
+  ccu: CcuInfo | null;
+}
+
+export interface RuntimeResources {
+  gpuName: string | null;
+  vramUsedGb: number | null;
+  vramTotalGb: number | null;
+  gpuUtilPct: number | null;
+  ramUsedGb: number | null;
+  ramTotalGb: number | null;
+  diskUsedGb: number | null;
+  diskTotalGb: number | null;
+  fetchedAt: string;
+  stale?: boolean;
+}
+
+export type IdleReason = 'bare_idle' | 'vram_resident' | 'keepalive_idle' | 'ready_timeout';
+
+export interface RuntimeView {
+  endpoint: string;
+  sessionName: string;
+  isGhost: boolean;
+  accountId: string;
+  accountLabel: string;
+  accountEmail: string;
+  accelerator: string;
+  machineShape: 'High-RAM' | 'Standard';
+  region: string;
+  proxyUrl: string;
+  tokenExpiresInSeconds: number;
+  leaseState?: 'ready' | 'in_use';
+  owner: string;
+  ownerNote: string;
+  lastExecutionAt: string | null;
+  resources: RuntimeResources | null;
+  // UI-tracked process state
+  uptimeSec?: number;
+  hourlyRate?: number;
+  keepAliveEnabled?: boolean;
+  lastHeartbeatSecAgo?: number | null;
+  watchdogHours?: number | null;
+  logPath?: string;
+  logLines?: string[];
+  pidAlive?: boolean;
+  keepConfirmed?: boolean;
+  snoozeUntil?: string | null;
+  idleMinutes?: number;
+  idleThresholdMinutes?: number;
+  idleReason?: IdleReason | null;
+  kernelBusy?: boolean;
+  lastKernelActivityAt?: string | null;
+}
+
+export interface DashboardAlert {
+  id: string;
+  severity: 'critical' | 'warning';
+  code: 'GHOST_GPU' | 'IDLE_BURN' | 'ACCOUNT_ERROR';
+  title: string;
+  detail: string;
+  accountId?: string;
+  endpoint?: string;
+}
+
+export interface DashboardSnapshot {
+  protocolVersion?: number;
+  serverBuildId?: string;
+  proxyPoolStatus?: ProxyPoolSnapshot | null;
+  mode: UiMode;
+  config: PluginConfig;
+  accounts: AccountView[];
+  runtimes: RuntimeView[];
+  tasks?: PoolTask[];
+  alerts: DashboardAlert[];
+  totals: {
+    totalBalance: number;
+    totalHourlyBurn: number;
+    activeRuntimeCount: number;
+    inUseCount: number;
+    readyCount?: number;
+    idleBurnCount: number;
+    ghostCount: number;
+  };
+  syncSummary?: {
+    freshCount: number;
+    staleCount: number;
+    errorCount: number;
+  };
+  activeRace?: ActiveRaceState | null;
+  fetchedAt: string;
+}
+
+export type TaskStatus = 'queued' | 'running' | 'done' | 'failed';
+export type TaskStepStatus = 'pending' | 'running' | 'done' | 'failed';
+
+export interface PoolTaskStep {
+  id: string;
+  name: string;
+  status: TaskStepStatus;
+  note?: string;
+  minVramGb?: number;
+  assignedGpu?: string;
+  estMinutes?: number;
+}
+
+export interface PoolTask {
+  id: string;
+  title: string;
+  summary?: string;
+  sourceAgent?: string;
+  status: TaskStatus;
+  progress: number;
+  statusText?: string;
+  assignedEndpoint?: string;
+  assignedGpu?: string;
+  accountLabel?: string;
+  estimatedMinutes?: number;
+  estimatedFinishAt?: string;
+  steps: PoolTaskStep[];
+  createdAt: string;
+  startedAt?: string;
+  updatedAt: string;
+  finishedAt?: string;
+}
+
+export interface WonCardSummary {
+  endpoint: string;
+  sessionName: string;
+  accountId: string;
+  accountLabel: string;
+  accelerator: string;
+  machineShape: 'High-RAM' | 'Standard';
+  vramGb: number | null;
+}
+
+export interface ActiveRaceState {
+  id: string;
+  status: 'running' | 'cleaning' | 'completed' | 'stopped' | 'failed';
+  minVramGb: VramTierGb;
+  selectedSpecs?: GpuCandidateId[];
+  tierLabel: string;
+  targetCount: number;
+  wonCount: number;
+  wonCards: WonCardSummary[];
+  startedAt: string;
+  finishedAt?: string;
+  totalAttempts: number;
+  activeAccountCount: number;
+  statusMessage: string;
+  cleanupWarnings?: string[];
+  stepId?: string;
+  stepName?: string;
+}
+
+export interface DiscoveredLegacyAccount {
+  idHint: string;
+  dirPath: string;
+  adcPath: string;
+  sessionsPath: string | null;
+  activeSessionNames: string[];
+  alreadyImported: boolean;
+  isReserved: boolean;
+}
+
+export interface ProxyConnectivityReport {
+  proxyEnabled: boolean;
+  proxyUrl: string;
+  checkedAt: string;
+  overallOk: boolean;
+  probes: Array<{
+    name: string;
+    url: string;
+    ok: boolean;
+    status: number | null;
+    latencyMs: number;
+    error?: string;
+  }>;
+}

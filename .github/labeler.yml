@@ -1,0 +1,51 @@
+area/ui:
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'src/ui/**'
+
+area/racer-colab:
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'src/server/colab/**'
+
+area/proxy-pool:
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'src/server/net/**'
+
+area/state-watchdog:
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'src/server/state/**'
+
+area/mcp-tools:
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'src/server/index.ts'
+          - 'src/server/tools/**'
+
+area/skill:
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'skills/**'
+
+type/docs:
+  - changed-files:
+      - any-glob-to-any-file:
+          - '*.md'
+          - 'docs/**'
+          - '.github/**/*.md'
+          - 'CITATION.cff'
+
+type/chore:
+  - changed-files:
+      - any-glob-to-any-file:
+          - '.github/**'
+          - 'scripts/**'
+          - 'tests/**'
+          - 'package.json'
+          - 'package-lock.json'
+          - 'plugin.json'
+          - 'mcp_config.json'
+          - '.gitattributes'
+          - '.gitignore'

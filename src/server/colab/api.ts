@@ -1,0 +1,468 @@
+import crypto from 'node:crypto';
+import { httpRequest, stripXssi } from '../net/http.js';
+import type { PluginStore } from '../state/store.js';
+import type { AuthManager } from './auth.js';
+
+const COLAB_DOMAIN = 'https://colab.research.google.com';
+const TUN_ENDPOINT = '/tun/m';
+
+export type GpuAccelerator = 'T4' | 'L4' | 'A100' | 'H100' | 'G4';
+
+export interface AssignRequestOptions {
+  accelerator: GpuAccelerator;
+  highMem?: boolean;
+  notebookHash?: string;
+  signal?: AbortSignal;
+}
+
+export type AssignErrorCode =
+  | 'NO_CAPACITY'
+  | 'RATE_LIMITED'
+  | 'TOO_MANY_ASSIGNMENTS'
+  | 'NOT_ENTITLED'
+  | 'AUTH_ERROR'
+  | 'NETWORK_ERROR'
+  | 'ERROR';
+
+export type AssignResult =
+  | {
+      ok: true;
+      endpoint: string;
+      accelerator: string;
+      machineShape: 'High-RAM' | 'Standard';
+      runtimeProxyInfo: RuntimeProxyInfo;
+    }
+  | {
+      ok: false;
+      code: AssignErrorCode;
+      status: number;
+      message: string;
+      retryAfterMs?: number | null;
+    };
+
+export function uuidToWebSafeBase64(uuid: string): string {
+  const transformed = uuid.replace(/-/g, '_');
+  return transformed + '.'.repeat(Math.max(0, 44 - transformed.length));
+}
+
+function resolveHighMemParam(accelerator: GpuAccelerator, highMem?: boolean): boolean {
+  return Boolean(highMem) && accelerator !== 'L4';
+}
+
+function classifyAssignHttpError(
+  status: number,
+  text: string
+): { code: AssignErrorCode; message: string } {
+  if (status === 412) {
+    return { code: 'TOO_MANY_ASSIGNMENTS', message: '账号达到并发或配额上限 (412)' };
+  }
+  if (status === 429) {
+    return { code: 'RATE_LIMITED', message: '请求触发限流 (429)' };
+  }
+  if (status === 400) {
+    return { code: 'NOT_ENTITLED', message: '该账号无此卡型权限 (400)' };
+  }
+  if (status === 401) {
+    return { code: 'AUTH_ERROR', message: '账号授权已失效 (401)' };
+  }
+  if (status === 502 || status === 503 || status === 504) {
+    return { code: 'NO_CAPACITY', message: '当前暂无可用显卡库存' };
+  }
+  return {
+    code: 'ERROR',
+    message: text.slice(0, 180) || `HTTP ${status}`,
+  };
+}
+
+export interface CcuInfo {
+  currentBalance: number;
+  balanceKnown?: boolean;
+  consumptionRateHourly: number;
+  assignmentsCount: number;
+  eligibleGpus?: string[];
+  eligibleTpus?: string[];
+}
+
+export interface RuntimeProxyInfo {
+  token: string;
+  tokenExpiresInSeconds: number;
+  url: string;
+}
+
+export interface RefreshedProxyToken {
+  endpoint: string;
+  accountId: string;
+  accelerator: string;
+  machineShape: string | number;
+  proxyUrl: string;
+  proxyToken: string;
+  tokenExpiresInSeconds: number;
+  refreshedAt: string;
+}
+
+export interface ListedAssignment {
+  accelerator: string;
+  endpoint: string;
+  variant: string | number;
+  machineShape: string | number;
+  runtimeProxyInfo: RuntimeProxyInfo;
+}
+
+function parseAcceleratorList(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const set = new Set<string>();
+  for (const item of raw) {
+    if (typeof item === 'string' && item.trim()) {
+      set.add(item.trim().toUpperCase());
+    }
+  }
+  return set.size > 0 ? Array.from(set) : undefined;
+}
+
+export class ColabApiClient {
+  private readonly store: PluginStore;
+  private readonly auth: AuthManager;
+
+  constructor(store: PluginStore, auth: AuthManager) {
+    this.store = store;
+    this.auth = auth;
+  }
+
+  async getCcuInfo(accountId: string): Promise<CcuInfo> {
+    const data = await this.requestJson<{
+      currentBalance?: unknown;
+      consumptionRateHourly?: unknown;
+      assignmentsCount?: unknown;
+      eligibleGpus?: unknown;
+      eligibleTpus?: unknown;
+    }>(accountId, `${TUN_ENDPOINT}/ccu-info`);
+
+    const eligibleGpus = parseAcceleratorList(data.eligibleGpus);
+    const eligibleTpus = parseAcceleratorList(data.eligibleTpus);
+
+    const parsedBalance =
+      typeof data.currentBalance === 'number'
+        ? data.currentBalance
+        : typeof data.currentBalance === 'string' && data.currentBalance.trim() !== ''
+          ? Number(data.currentBalance)
+          : NaN;
+    const balanceKnown = Number.isFinite(parsedBalance);
+    const parsedRate = Number(data.consumptionRateHourly ?? 0);
+    const parsedCount = Number(data.assignmentsCount ?? 0);
+
+    return {
+      currentBalance: balanceKnown ? parsedBalance : 0,
+      balanceKnown,
+      consumptionRateHourly: Number.isFinite(parsedRate) ? parsedRate : 0,
+      assignmentsCount: Number.isFinite(parsedCount) ? parsedCount : 0,
+      ...(eligibleGpus ? { eligibleGpus } : {}),
+      ...(eligibleTpus ? { eligibleTpus } : {}),
+    };
+  }
+
+  async listAssignments(accountId: string): Promise<ListedAssignment[]> {
+    const data = await this.requestJson<{ assignments?: ListedAssignment[] }>(
+      accountId,
+      `${TUN_ENDPOINT}/assignments`
+    );
+    return Array.isArray(data.assignments) ? data.assignments : [];
+  }
+
+  async refreshRuntimeProxyToken(
+    accountId: string,
+    endpoint: string
+  ): Promise<RefreshedProxyToken | null> {
+    const targetEndpoint = endpoint.trim();
+    if (!targetEndpoint) return null;
+    const assignments = await this.listAssignments(accountId);
+    const match = assignments.find((a) => a.endpoint === targetEndpoint);
+    if (!match || !match.runtimeProxyInfo?.url || !match.runtimeProxyInfo?.token) {
+      return null;
+    }
+    const expiresRaw = Number(match.runtimeProxyInfo.tokenExpiresInSeconds ?? 0);
+    return {
+      endpoint: match.endpoint,
+      accountId,
+      accelerator: String(match.accelerator || 'GPU'),
+      machineShape: match.machineShape,
+      proxyUrl: match.runtimeProxyInfo.url,
+      proxyToken: match.runtimeProxyInfo.token,
+      tokenExpiresInSeconds: Number.isFinite(expiresRaw) ? expiresRaw : 0,
+      refreshedAt: new Date().toISOString(),
+    };
+  }
+
+  async unassignEndpoint(accountId: string, endpoint: string): Promise<void> {
+    const getResp = await this.requestJson<{ token?: string }>(
+      accountId,
+      `${TUN_ENDPOINT}/unassign/${encodeURIComponent(endpoint)}`
+    );
+    if (!getResp.token) {
+      throw new Error(`Colab unassign 未返回 XSRF token (endpoint=${endpoint})`);
+    }
+    await this.requestJson<Record<string, unknown>>(
+      accountId,
+      `${TUN_ENDPOINT}/unassign/${encodeURIComponent(endpoint)}`,
+      {
+        method: 'POST',
+        headers: { 'X-Goog-Colab-Token': getResp.token },
+      }
+    );
+  }
+
+  async stopAndVerify(
+    accountId: string,
+    endpoint: string
+  ): Promise<{ stopped: boolean; remainingCount: number; remainingEndpoints: string[] }> {
+    await this.unassignEndpoint(accountId, endpoint);
+
+    let remainingEndpoints: string[] = [];
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (attempt > 0) {
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+      const active = await this.listAssignments(accountId);
+      remainingEndpoints = active.map((a) => a.endpoint);
+      if (!remainingEndpoints.includes(endpoint)) {
+        return {
+          stopped: true,
+          remainingCount: remainingEndpoints.length,
+          remainingEndpoints,
+        };
+      }
+      if (attempt === 1) {
+        await this.unassignEndpoint(accountId, endpoint).catch(() => {});
+      }
+    }
+
+    return {
+      stopped: !remainingEndpoints.includes(endpoint),
+      remainingCount: remainingEndpoints.length,
+      remainingEndpoints,
+    };
+  }
+
+  async assignGpu(accountId: string, opts: AssignRequestOptions): Promise<AssignResult> {
+    const nbh = uuidToWebSafeBase64(opts.notebookHash || crypto.randomUUID());
+    const useHm = resolveHighMemParam(opts.accelerator, opts.highMem);
+    const machineShape: 'High-RAM' | 'Standard' = useHm ? 'High-RAM' : 'Standard';
+    const assignPath = `${TUN_ENDPOINT}/assign?nbh=${encodeURIComponent(nbh)}&variant=GPU&accelerator=${encodeURIComponent(opts.accelerator)}${useHm ? '&shape=hm' : ''}`;
+
+    try {
+      const getRes = await this.requestAssignRaw(accountId, assignPath, {
+        method: 'GET',
+        timeoutMs: 15000,
+        signal: opts.signal,
+      });
+      if (!getRes.ok) {
+        return {
+          ok: false,
+          status: getRes.status,
+          retryAfterMs: getRes.retryAfterMs,
+          ...classifyAssignHttpError(getRes.status, getRes.text),
+        };
+      }
+
+      const cleanedGet = stripXssi(getRes.text).trim();
+      const parsedGet = cleanedGet ? (JSON.parse(cleanedGet) as Record<string, unknown>) : {};
+      const existingProxy = parsedGet.runtimeProxyInfo as RuntimeProxyInfo | undefined;
+      if (typeof parsedGet.endpoint === 'string' && parsedGet.endpoint && existingProxy?.url) {
+        return {
+          ok: true,
+          endpoint: parsedGet.endpoint,
+          accelerator: String(parsedGet.accelerator || opts.accelerator),
+          machineShape,
+          runtimeProxyInfo: existingProxy,
+        };
+      }
+
+      if (opts.signal?.aborted) {
+        return {
+          ok: false,
+          code: 'ERROR',
+          status: 0,
+          message: '已取消',
+        };
+      }
+
+      const xsrfToken = typeof parsedGet.token === 'string' ? parsedGet.token : '';
+      if (!xsrfToken) {
+        return {
+          ok: false,
+          code: 'NO_CAPACITY',
+          status: getRes.status,
+          retryAfterMs: getRes.retryAfterMs,
+          message: '未获取到分配令牌',
+        };
+      }
+
+      // Intentionally do NOT forward opts.signal to POST so any in-flight allocation returns its endpoint for deterministic unassign
+      const postRes = await this.requestAssignRaw(accountId, assignPath, {
+        method: 'POST',
+        headers: { 'X-Goog-Colab-Token': xsrfToken },
+        timeoutMs: 25000,
+      });
+      if (!postRes.ok) {
+        return {
+          ok: false,
+          status: postRes.status,
+          retryAfterMs: postRes.retryAfterMs,
+          ...classifyAssignHttpError(postRes.status, postRes.text),
+        };
+      }
+
+      const cleanedPost = stripXssi(postRes.text).trim();
+      const data = cleanedPost ? (JSON.parse(cleanedPost) as Record<string, unknown>) : {};
+      const proxyInfo = data.runtimeProxyInfo as RuntimeProxyInfo | undefined;
+      if (typeof data.endpoint !== 'string' || !data.endpoint || !proxyInfo?.url) {
+        const outcome = String(data.outcome ?? '').toUpperCase();
+        if (outcome.includes('TOO_MANY') || outcome.includes('LIMIT')) {
+          return {
+            ok: false,
+            code: 'TOO_MANY_ASSIGNMENTS',
+            status: postRes.status,
+            message: '账号达到并发或配额上限',
+          };
+        }
+        return {
+          ok: false,
+          code: 'NO_CAPACITY',
+          status: postRes.status,
+          message: '当前暂无可用显卡库存',
+        };
+      }
+
+      return {
+        ok: true,
+        endpoint: String(data.endpoint),
+        accelerator: String(data.accelerator || opts.accelerator),
+        machineShape,
+        runtimeProxyInfo: proxyInfo,
+      };
+    } catch (err) {
+      if (opts.signal?.aborted) {
+        return {
+          ok: false,
+          code: 'ERROR',
+          status: 0,
+          message: '已取消',
+        };
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      const lower = msg.toLowerCase();
+      if (
+        lower.includes('invalid_grant') ||
+        lower.includes('revoked') ||
+        lower.includes('unauthorized_client') ||
+        lower.includes('(401)') ||
+        lower.includes(' 401') ||
+        lower.includes('缺少 refresh_token') ||
+        lower.includes('授权已过期') ||
+        lower.includes('重新登录')
+      ) {
+        return {
+          ok: false,
+          code: 'AUTH_ERROR',
+          status: 401,
+          message: msg,
+        };
+      }
+      return {
+        ok: false,
+        code: 'NETWORK_ERROR',
+        status: 0,
+        message: msg,
+      };
+    }
+  }
+
+  private async requestAssignRaw(
+    accountId: string,
+    pathWithQuery: string,
+    options: { method: string; headers?: Record<string, string>; timeoutMs: number; signal?: AbortSignal }
+  ): Promise<{ ok: boolean; status: number; text: string; retryAfterMs?: number | null }> {
+    const config = await this.store.getConfig();
+    const sep = pathWithQuery.includes('?') ? '&' : '?';
+    const url = `${COLAB_DOMAIN}${pathWithQuery}${sep}authuser=0`;
+
+    for (let retry = 0; retry < 2; retry += 1) {
+      const accessToken = await this.auth.getAccessToken(accountId, retry > 0);
+      const res = await httpRequest(url, {
+        method: options.method,
+        timeoutMs: options.timeoutMs,
+        retries: 0,
+        signal: options.signal,
+        accountId,
+        proxyConfig: config,
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          Accept: 'application/json',
+          'X-Colab-Client-Agent': 'colab-cli',
+          ...(options.headers || {}),
+        },
+      });
+
+      if (res.status === 401 && retry === 0) {
+        this.auth.invalidateToken(accountId);
+        continue;
+      }
+
+      return { ok: res.ok, status: res.status, text: res.text, retryAfterMs: res.retryAfterMs };
+    }
+
+    return { ok: false, status: 401, text: 'Unauthorized after token refresh' };
+  }
+
+  private async requestJson<T>(
+    accountId: string,
+    pathWithQuery: string,
+    options: { method?: string; headers?: Record<string, string>; body?: string; timeoutMs?: number } = {}
+  ): Promise<T> {
+    const config = await this.store.getConfig();
+    const sep = pathWithQuery.includes('?') ? '&' : '?';
+    const url = `${COLAB_DOMAIN}${pathWithQuery}${sep}authuser=0`;
+    const method = (options.method ?? 'GET').toUpperCase();
+    const retries = method === 'GET' ? 2 : 0;
+
+    for (let retry = 0; retry < 2; retry += 1) {
+      const accessToken = await this.auth.getAccessToken(accountId, retry > 0);
+      const res = await httpRequest(url, {
+        method,
+        timeoutMs: options.timeoutMs ?? 12000,
+        retries,
+        accountId,
+        proxyConfig: config,
+        body: options.body,
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          Accept: 'application/json',
+          'X-Colab-Client-Agent': 'colab-cli',
+          ...(options.headers || {}),
+        },
+      });
+
+      if (res.status === 401 && retry === 0) {
+        this.auth.invalidateToken(accountId);
+        continue;
+      }
+
+      if (!res.ok) {
+        if (res.status === 429) {
+          throw new Error('Colab 接口触发限流 (429)');
+        }
+        if (res.status === 502 || res.status === 503 || res.status === 504) {
+          throw new Error(`Colab 服务暂时繁忙 (${res.status})`);
+        }
+        throw new Error(`Colab API ${method} ${pathWithQuery} failed (${res.status}): ${res.text.slice(0, 240)}`);
+      }
+
+      const cleaned = stripXssi(res.text).trim();
+      if (!cleaned) {
+        return {} as T;
+      }
+      return JSON.parse(cleaned) as T;
+    }
+
+    throw new Error(`Colab API ${pathWithQuery} failed after token refresh`);
+  }
+}

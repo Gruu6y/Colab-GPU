@@ -1,0 +1,12 @@
+{
+  "name": "agy-colab",
+  "displayName": "Colab GPU",
+  "version": "1.0.0",
+  "description": "Direct Google Colab API multi-spec GPU racer, multi-exit proxy pool, live VRAM/CU visualizer, isolated multi-account OAuth, idle-burn watchdog, and read-only Agent Task Pool.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open the Colab GPU panel",
+    "Check my Colab accounts balance and active GPUs",
+    "Scan for any stranded or ghost Colab runtimes"
+  ]
+}
