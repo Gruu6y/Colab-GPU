@@ -42,10 +42,12 @@ Sub-Second API GPU Racing · Direct Colab API + OAuth2 PKCE · Multi-Exit Proxy 
 >
 > **Host Harness Scope**: `v1.0.0` currently targets **Google Antigravity** first. **As soon as any user opens an Issue requesting another harness or MCP host**, support for that harness will be implemented promptly — [Request a Harness](https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml).
 
-> **Why I Built This — Engineered for the Fastest Colab GPU Grabbing Speed on GitHub**
+> **Why I Built This — Because `colab-cli` Is Awful, and Every Open-Source Tool I Tried Still Couldn't Land a GPU**
 >
-> The author literally tried **virtually every open-source Google Colab project on GitHub**, and still couldn't land scarce high-VRAM GPUs (`G4 96G`, `H100`, `A100 80G`) because headless browsers, DOM polling, and single-threaded scripts lose every sub-second capacity window. Out of necessity, **Colab GPU (`agy-colab`)** was built from the ground up over direct Google Colab API calls (`undici`, zero browser overhead) specifically to deliver **the fastest Colab GPU grabbing speed on GitHub**:
-> - **450–900 ms no-capacity probe cadence** with `<= 180 ms` worker launch stagger — zero web UI hydration or DOM lag.
+> Honestly, **trying to use `colab-cli` in real multi-GPU / AI-Agent workflows is a miserable experience**: single-account serial commands, zero concurrent racing, zero multi-spec fallback, zero `per_account` proxy routing or `429` AIMD isolation, silent `A100 80G -> 40G` downgrades without warning, no live `proxyToken` renewal for >60m runs, and zero idle-burn protection while your Compute Units quietly evaporate.
+>
+> The author literally tried **`colab-cli` and virtually every other open-source Google Colab project on GitHub**, and still couldn't land scarce high-VRAM GPUs (`G4 96G`, `H100`, `A100 80G`) because clunky CLI loops, headless browsers, and DOM polling lose every sub-second capacity window. Out of sheer frustration, **Colab GPU (`agy-colab`)** was engineered from the ground up over direct Google Colab API calls (`undici`, zero browser overhead) specifically to deliver **the fastest Colab GPU grabbing speed on GitHub**:
+> - **450–900 ms no-capacity probe cadence** with `<= 180 ms` worker launch stagger — zero CLI cold-start overhead, zero web UI hydration or DOM lag.
 > - **Parallel multi-account + 2-worker single-spec fan-out** (`maxPerAccountConcurrency = 4`) across multi-tier priorities (`G4 > H100 > A100 80G > A100 40G > L4 > T4`).
 > - **`per_account` independent exit IP routing**, isolated per-account HTTP `429` AIMD throttling (`2s` account breather) & `412` cooldown (`10 min`) so one throttled account never slows healthy accounts.
 > - **Baseline-diff `stopAndVerify` (`1.2s` verify loop) & VRAM silent-downgrade guard**: snapshots active assignments before racing, probes real VRAM to reject stealth `A100 80G -> 40G` downgrades (`unassignRuntime`), and auto-cleans excess cards immediately.
@@ -62,16 +64,15 @@ Sub-Second API GPU Racing · Direct Colab API + OAuth2 PKCE · Multi-Exit Proxy 
 - **Multi-Signal Idle-Burn Watchdog, Ghost Radar & Persistent Snooze**: Evaluates GPU utilization, VRAM deltas, host RAM/disk motion, keepalive Python sleep loops (`vram_resident` fallback when GPU telemetry probes fail), cold-start grace windows, and Task Pool heartbeats (`< 10m`) before alerting — with per-runtime persisted Snooze and pure-OAuth `[GHOST]` detection.
 - **Atomic Ready-Card Lease Pool & Zero-Downtime Token Renewal**: Domain-locked `PluginStore` prevents lost updates under concurrent writes; AI agents atomically claim `READY` cards (`colab_claim_card`), drop negotiated tasks with mandatory ETA (`colab_task_create`), pulse heartbeats every `5–8` minutes (`colab_task_update`), renew expiring 60-minute proxy tokens without stopping kernels (`colab_refresh_card_token`), and cleanly return or stop billing (`colab_release_card`).
 
-### Why Direct Colab API + OAuth Instead of Browser / Cookie Scripts?
+### Why Colab GPU Instead of `colab-cli` or Browser / Cookie Scripts?
 
-| Dimension | Traditional Browser / Cookie Scripts | Colab GPU (`Direct Colab API + OAuth`) |
-| :--- | :--- | :--- |
-| **Grabbing Speed** | Slow browser reloads, DOM polling, single-account loops | **Sub-second `450–900 ms` parallel API racing** across accounts + 2-worker single-spec fan-out |
-| **Authentication** | Shared browser profiles, volatile cookies, frequent relogin | **Isolated multi-account OAuth2 PKCE** (auto-refresh `access_token`, zero cookies) |
-| **Footprint** | Heavy headless Chrome / Puppeteer processes & DOM breakages | **Zero-browser Node + `undici`** API calls (`~226 KiB` server bundle) |
-| **GCP Setup** | Often forces users to configure custom GCP projects first | **Works out of the box** (+ optional `AGY_COLAB_OAUTH_CLIENT_*` env override) |
-| **Long Jobs (>60m)** | Kernel token expires mid-run or forces web tab keepalive | **`colab_refresh_card_token`** renews `proxyToken` live without stopping kernels |
-| **Multi-Exit Egress** | All tabs share one browser proxy profile | **`per_account` / `fastest` / `round_robin` Proxy Pool** with circuit breaker |
+| Dimension | `colab-cli` (Painfully Barebones) | Browser / Cookie Scripts | Colab GPU (`Direct Colab API + OAuth`) |
+| :--- | :--- | :--- | :--- |
+| **Grabbing Speed** | Clunky single-account serial retries; misses every scarce GPU window | Slow browser reloads, DOM polling, fragile selectors | **Sub-second `450–900 ms` parallel API racing** across accounts + 2-worker single-spec fan-out |
+| **Multi-Spec & Downgrades** | Manual single-spec attempts; blindly eats silent `A100 40G` downgrades | No real VRAM verification or baseline-diff cleanup | **Multi-tier priority racing**, real VRAM check rejects stealth `40G` downgrades, auto-cleans excess cards |
+| **Authentication** | Awkward single-session/manual account switching | Shared browser profiles, volatile cookies, frequent relogin | **Isolated multi-account OAuth2 PKCE** (auto-refresh `access_token`, zero cookies, zero GCP setup) |
+| **Multi-Exit Egress & 429** | No proxy pool, no `429` AIMD isolation — one rate limit stalls you | All tabs share one browser proxy profile | **`per_account` / `fastest` / `round_robin` Proxy Pool** + circuit breaker + isolated `429`/`412` cooldown |
+| **Idle Burn & Long Jobs** | Zero idle-burn guardrails, zero ghost radar, no live token refresh | Forces brittle web tab keepalive; breaks on long runs | **Multi-signal Idle-Burn Watchdog** + **`colab_refresh_card_token`** live renewal (>60m) + Atomic Agent Task Pool |
 
 ---
 
