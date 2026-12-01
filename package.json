@@ -1,7 +1,7 @@
 {
   "name": "agy-colab-plugin",
   "version": "1.0.0",
-  "description": "Colab GPU (agy-colab) — Direct Google Colab GPU Orchestrator, Multi-Exit Proxy Pool, Multi-Signal Idle-Burn Watchdog & Agent Task Cockpit for Antigravity.",
+  "description": "Colab GPU (agy-colab) — Direct Google Colab API + Isolated OAuth GPU Orchestrator, Multi-Exit Proxy Pool, Multi-Signal Idle-Burn Watchdog & Agent Task Cockpit for Antigravity.",
   "license": "GPL-3.0-only",
   "author": "Gruu6y",
   "private": true,

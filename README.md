@@ -4,17 +4,18 @@
 
 # Colab GPU
 
-**Direct Google Colab GPU Orchestrator, Multi-Exit Proxy Pool & Agent Task Cockpit for Antigravity**
+**Direct Google Colab API + Isolated PKCE OAuth GPU Orchestrator · Zero Browser · Zero Cookie Scraping**
 
 **English (Current)** | [简体中文](./docs/README.zh-CN.md)
 
-Multi-Spec Concurrent GPU Racer · Multi-Exit Proxy Pool & Circuit Breaker · Isolated Multi-Account OAuth · Multi-Signal Idle-Burn Watchdog · Atomic Ready-Card Leases · Read-Only Agent Task Pool
+Direct Colab API + OAuth2 PKCE · Multi-Spec Concurrent GPU Racer · Multi-Exit Proxy Pool & Circuit Breaker · Multi-Signal Idle-Burn Watchdog · Atomic Ready-Card Leases · Read-Only Agent Task Pool
 
 [**Roadmap & Harness Support**](./docs/ROADMAP.md) · [**Architecture**](./.github/ARCHITECTURE.md) · [**Changelog**](./CHANGELOG.md) · [**Releases**](https://github.com/Gruu6y/Colab-GPU/releases) · [**Discussions**](https://github.com/Gruu6y/Colab-GPU/discussions) · [**Issues**](https://github.com/Gruu6y/Colab-GPU/issues)
 
 <p>
   <a href="https://github.com/Gruu6y/Colab-GPU/releases"><img src="https://img.shields.io/github/v/release/Gruu6y/Colab-GPU?style=flat-square&color=3186ff&label=Release" alt="Latest Release" /></a>
   <img src="https://img.shields.io/badge/Version-1.0.0-0f172a?style=flat-square" alt="Version 1.0.0" />
+  <img src="https://img.shields.io/badge/Protocol-Colab%20API%20%2B%20OAuth2%20PKCE-f59e0b?style=flat-square" alt="Colab API + OAuth2 PKCE" />
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-1e293b?style=flat-square" alt="Platform" />
   <img src="https://img.shields.io/badge/Node-%3E%3D22.0.0-16a34a?style=flat-square" alt="Node >= 22" />
   <a href="https://github.com/Gruu6y/Colab-GPU/actions"><img src="https://img.shields.io/github/actions/workflow/status/Gruu6y/Colab-GPU/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" /></a>
@@ -44,12 +45,22 @@ Multi-Spec Concurrent GPU Racer · Multi-Exit Proxy Pool & Circuit Breaker · Is
 
 ## Highlights
 
-- **Zero-Browser Direct Colab Orchestration**: Talks directly to Colab endpoints via Node + `undici` without spawning headless browsers or brittle page scrapers — packaged as a lightweight single-file MCP App (`ui://agy-colab/panel.html`) embedded inside the Antigravity Sidecar.
+- **Direct Google Colab API + Isolated PKCE OAuth (Zero Browser · Zero Cookie Fragility)**: Authenticates Google accounts with isolated OAuth2 PKCE tokens (zero GCP project setup required out of the box; optional `AGY_COLAB_OAUTH_CLIENT_*` overrides supported; scans existing `~/.colab-accounts` ADC files) and calls Colab endpoints directly over `undici` — no Puppeteer, no Playwright, and no brittle browser DOM scraping.
 - **Multi-Spec Concurrent GPU Racer (`AIMD 429` + Incremental Guard)**: Arm multiple GPU tiers (`G4 96G`, `A100 80G`, `A100 40G`, `V100 16G`, `L4 24G`, `T4 16G`) in parallel, fan out 2 concurrent workers on single-spec targets, snapshot per-account baseline assignments before racing so excess grabs are automatically cleaned up (`stopAndVerify`), guard against silent `A100 80G -> 40G` downgrades, and adapt concurrency on HTTP `429` rate limits.
 - **Multi-Exit Proxy Pool & Circuit Breaker**: Route Colab control-plane traffic via `direct`, `single`, or a multi-node `pool` with `per_account` deterministic affinity (+ automatic failover), `fastest` EMA latency routing, or `round_robin` rotation. Every node keeps an isolated `ProxyAgent`, backs off exponentially on failure / `429`, recovers cleanly via half-open probing, performs single transparent failover even when `retries === 0`, and scrubs all `user:pass` credentials from logs and responses.
-- **Isolated Multi-Account OAuth & 90-Day FIFO CU Ledger**: Add any number of Google accounts via isolated PKCE OAuth (`AGY_COLAB_OAUTH_CLIENT_*` env overrides supported) or scan existing `~/.colab-accounts` CLI credentials, track manual compute-unit refill batches with FIFO 90-day expiration estimates, and shield telemetry against single-sample zero-balance API glitches.
+- **90-Day FIFO CU Ledger & API Glitch Protection**: Track manual compute-unit refill batches with FIFO 90-day expiration estimates, real-time hourly burn rates, and single-sample zero-balance API glitch protection across every connected account.
 - **Multi-Signal Idle-Burn Watchdog, Ghost Radar & Persistent Snooze**: Evaluates GPU utilization, VRAM deltas, host RAM/disk motion, keepalive Python sleep loops (`vram_resident` fallback when GPU telemetry probes fail), cold-start grace windows, and Task Pool heartbeats (`< 10m`) before alerting — with per-runtime persisted Snooze and pure-OAuth `[GHOST]` detection.
 - **Atomic Ready-Card Lease Pool & Zero-Downtime Token Renewal**: Domain-locked `PluginStore` prevents lost updates under concurrent writes; AI agents atomically claim `READY` cards (`colab_claim_card`), drop negotiated tasks with mandatory ETA (`colab_task_create`), pulse heartbeats every `5–8` minutes (`colab_task_update`), renew expiring 60-minute proxy tokens without stopping kernels (`colab_refresh_card_token`), and cleanly return or stop billing (`colab_release_card`).
+
+### Why Direct Colab API + OAuth Instead of Browser / Cookie Scripts?
+
+| Dimension | Traditional Browser / Cookie Scripts | Colab GPU (`Direct Colab API + OAuth`) |
+| :--- | :--- | :--- |
+| **Authentication** | Shared browser profiles, volatile cookies, frequent relogin | **Isolated multi-account OAuth2 PKCE** (auto-refresh `access_token`, zero cookies) |
+| **Footprint** | Heavy headless Chrome / Puppeteer processes & DOM breakages | **Zero-browser Node + `undici`** API calls (`~226 KiB` server bundle) |
+| **GCP Setup** | Often forces users to configure custom GCP projects first | **Works out of the box** (+ optional `AGY_COLAB_OAUTH_CLIENT_*` env override) |
+| **Long Jobs (>60m)** | Kernel token expires mid-run or forces web tab keepalive | **`colab_refresh_card_token`** renews `proxyToken` live without stopping kernels |
+| **Multi-Exit Egress** | All tabs share one browser proxy profile | **`per_account` / `fastest` / `round_robin` Proxy Pool** with circuit breaker |
 
 ---
 

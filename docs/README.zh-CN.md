@@ -4,24 +4,25 @@
 
 # Colab GPU · Antigravity Colab 算力驾驶舱
 
-**直连 Google Colab API 的多规格并发抢卡引擎、多出口代理池与 Agent 协同算力插件**
+**直连 Google Colab API + 多账号隔离 PKCE OAuth · 零浏览器、免 Cookie 爬取的 GPU 算力驾驶舱**
 
 [English](../README.md) | **简体中文 (当前)**
 
-多规格并发抢卡 · 多出口代理池与熔断器 · 多账号隔离登录 · 多信号防空烧雷达 · 原子卡位租约 · Phase 1 只读 Agent 任务池
+Colab API + OAuth2 PKCE · 多规格并发抢卡 · 多出口代理池与熔断器 · 多信号防空烧雷达 · 原子卡位租约 · Phase 1 只读 Agent 任务池
 
 [**路线图与多宿主支持**](./ROADMAP.md) · [**架构宪章**](../.github/ARCHITECTURE.md) · [**更新日志**](../CHANGELOG.md) · [**下载发布包 (Releases)**](https://github.com/Gruu6y/Colab-GPU/releases) · [**社区讨论 (Discussions)**](https://github.com/Gruu6y/Colab-GPU/discussions) · [**问题反馈 (Issues)**](https://github.com/Gruu6y/Colab-GPU/issues)
 
 <p>
   <a href="https://github.com/Gruu6y/Colab-GPU/releases"><img src="https://img.shields.io/github/v/release/Gruu6y/Colab-GPU?style=flat-square&color=3186ff&label=Release" alt="Latest Release" /></a>
   <img src="https://img.shields.io/badge/Version-1.0.0-0f172a?style=flat-square" alt="Version 1.0.0" />
+  <img src="https://img.shields.io/badge/Protocol-Colab%20API%20%2B%20OAuth2%20PKCE-f59e0b?style=flat-square" alt="Colab API + OAuth2 PKCE" />
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-1e293b?style=flat-square" alt="Platform" />
   <img src="https://img.shields.io/badge/Node-%3E%3D22.0.0-16a34a?style=flat-square" alt="Node >= 22" />
   <a href="https://github.com/Gruu6y/Colab-GPU/actions"><img src="https://img.shields.io/github/actions/workflow/status/Gruu6y/Colab-GPU/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" /></a>
   <a href="../LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-2563eb?style=flat-square" alt="License: GPL-3.0" /></a>
   <a href="../NOTICE"><img src="https://img.shields.io/badge/Attribution-Required%20(NOTICE)-8b5cf6?style=flat-square" alt="Attribution Required" /></a>
 </p>
-<p><sub>🟢 <strong>v1.0.0 正式开源发布</strong> — 这个插件目前<strong>暂时只支持 Antigravity</strong>；只要有用户 **[提出 Issue](https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml)** 指定你想用的 Harness（如 Claude Code、Cursor、Codex、Windsurf、Cline 等），会<strong>立刻增加对用户提出的 Harness 的支持</strong>！</sub></p>
+<p><sub>🟢 <strong>v1.0.0 正式开源发布</strong> — 这个插件目前<strong>暂时只支持 Antigravity</strong>；只要有用户 <a href="https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml"><strong>提出 Issue</strong></a> 指定你想用的 Harness（如 Claude Code、Cursor、Codex、Windsurf、Cline 等），会<strong>立刻增加对用户提出的 Harness 的支持</strong>！</sub></p>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./images/hero-dark.png" />
@@ -44,12 +45,22 @@
 
 ## 核心亮点
 
-- **零浏览器、直连 Colab API 的原生 MCP App 控制台**：完全基于 Node + `undici` 与 Google Colab 服务端接口直连，不依赖 Puppeteer / 浏览器页面爬取，前端以单文件 MCP App (`ui://agy-colab/panel.html`) 原生嵌在 Antigravity 侧边栏（Sidecar）中。
+- **直连 Google Colab API + 多账号隔离 PKCE OAuth（零浏览器 · 免 Cookie 失效）**：原生采用 OAuth2 PKCE 授权与 Refresh Token 隔离持久化（开箱即用无需自建 GCP 项目，也支持 `AGY_COLAB_OAUTH_CLIENT_*` 环境变量覆盖，同时兼容一键扫描导入 `~/.colab-accounts` / `~/.colab-cinema` 历史 ADC 凭据），所有控制面与算力接口通过 Node + `undici` 直连 Colab API，彻底告别 Puppeteer / Playwright 与易失效的网页 Cookie 爬虫。
 - **多规格并发抢卡引擎（AIMD 429 退避 + 增量防超抢）**：支持同时勾选多张 GPU 规格（`G4 96G`、`A100 80G`、`A100 40G`、`V100 16G`、`L4 24G`、`T4 16G`），单卡自动 2 路并发抢占；抢卡前自动采样各账号存量卡基线并增量保留、超额自动清退校验（`stopAndVerify`），严防 A100 80G 隐式降级为 40G，并在遇到 HTTP `429` 时自适应减半并发与尊重 `Retry-After`。
 - **多出口代理池与熔断器（Multi-Exit Proxy Pool）**：支持 `direct` 直连、`single` 单代理与多节点 `pool`，提供按账号确定性亲和（`per_account`，故障自动切换）、最低延迟优选（`fastest` EMA 测速）与轮询（`round_robin`）三种策略；内建节点级 `ProxyAgent` 复用、指数冷却熔断与半开试探、`retries === 0` 单次透明故障转移、不污染线上池的隔离探针测速，以及全链路代理账密脱敏。
-- **多账号隔离 OAuth 与 90 天 FIFO 算力账本**：内置 PKCE OAuth 多账号隔离登录（支持通过环境变量 `AGY_COLAB_OAUTH_CLIENT_ID` / `AGY_COLAB_OAUTH_CLIENT_SECRET` 覆盖自有 GCP Client），兼容一键扫描导入 `~/.colab-accounts` 与 `~/.colab-cinema` 历史 ADC 凭据；支持算力充值批次登记、90 天 FIFO 过期推演与单次接口异常归零保护。
+- **90 天 FIFO 算力账本与偶发归零保护**：支持算力充值批次登记、90 天 FIFO 过期推演、实时每小时烧卡速率汇总，并对上游接口偶发单次归零做平滑防误报隔离。
 - **多信号防空烧雷达、幽灵卡探测与持久化静音（Snooze）**：综合 GPU 利用率、VRAM 显存波动、宿主 RAM / 磁盘字节增量、死循环保活脚本（`vram_resident` 且无探针盲区误报）、冷启动宽限、待用卡超时 `ready_timeout` 以及 `< 10` 分钟的 Agent 任务心跳进行精准告警，支持按卡持久化 Snooze 与纯网页 `[GHOST]` 幽灵卡感知。
 - **原子卡位租约池 + Phase 1 只读任务池**：`PluginStore` 按域加锁保障并发不丢更新；Agent 通过 `colab_claim_card` 原子认领、通过 `colab_task_create`（**强制填写 ETA**）向只读任务池丢入双方协商好的任务，训练期间每 `5–8` 分钟发送 `colab_task_update` 心跳防误报，超 50 分钟长任务可通过 `colab_refresh_card_token` 热续期 `proxyToken` 不断内核，完成后通过 `colab_release_card` 放回待用或彻底关停计费。
+
+### 为什么坚持「Colab API + OAuth」而不是网页脚本 / 浏览器爬虫？
+
+| 对比维度 | 传统网页脚本 / 浏览器自动化 | Colab GPU（`直连 Colab API + OAuth`） |
+| :--- | :--- | :--- |
+| **身份凭据** | 共用浏览器上下文、Cookie 易过期频繁重登 | **多账号隔离 OAuth2 PKCE**（独立 `refresh_token` 自动换取新 Token） |
+| **资源开销** | 常驻无头浏览器进程重、DOM 改版即失效 | **零浏览器 Node + `undici` 直连**（服务端单文件约 `226 KiB`） |
+| **配置门槛** | 往往要求先去 GCP 控制台建项目开 OAuth | **开箱即用零配置**（亦支持 `AGY_COLAB_OAUTH_CLIENT_*` 自带 Client） |
+| **超 60 分钟长任务** | 需要假保活网页标签防断连 | **`colab_refresh_card_token`** 原地热续期 `proxyToken`，不断内核 |
+| **多出口分流** | 单浏览器共享同一全局代理规则 | **`per_account` / `fastest` / `round_robin` 多出口代理池**与熔断切换 |
 
 ---
 
