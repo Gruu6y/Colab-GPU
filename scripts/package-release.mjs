@@ -55,12 +55,37 @@ if (targetDir === fsRoot || targetDir === path.resolve(os.homedir()) || targetDi
 }
 
 fs.mkdirSync(targetDir, { recursive: true });
-const copyList = ['plugin.json', 'mcp_config.json', 'assets', 'dist', 'skills', 'node_modules', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md'];
+function removeEntrySafe(targetPath) {
+  let stat;
+  try {
+    stat = fs.lstatSync(targetPath);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return;
+    throw err;
+  }
+  if (stat.isSymbolicLink()) {
+    try {
+      fs.unlinkSync(targetPath);
+      return;
+    } catch {
+      try {
+        fs.rmdirSync(targetPath);
+        return;
+      } catch {
+        fs.rmSync(targetPath, { recursive: true, force: true });
+        return;
+      }
+    }
+  }
+  fs.rmSync(targetPath, { recursive: true, force: true });
+}
+
+const copyList = ['plugin.json', 'mcp_config.json', 'assets', 'dist', 'skills', 'node_modules', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md', 'update-plugin.mjs'];
 for (const entry of copyList) {
   const src = path.join(__dirname, entry);
   if (!fs.existsSync(src)) continue;
   const dst = path.join(targetDir, entry);
-  fs.rmSync(dst, { recursive: true, force: true });
+  removeEntrySafe(dst);
   fs.cpSync(src, dst, { recursive: true, force: true, dereference: true });
 }
 
@@ -133,6 +158,10 @@ export function packageRelease() {
   }
 
   fs.writeFileSync(path.join(stageDir, 'install-portable.mjs'), buildPortableInstallerScript(), 'utf8');
+  const cliUpdaterSrc = path.join(repoRoot, 'scripts', 'update-plugin.mjs');
+  if (fs.existsSync(cliUpdaterSrc)) {
+    fs.copyFileSync(cliUpdaterSrc, path.join(stageDir, 'update-plugin.mjs'));
+  }
 
   const tarName = `agy-colab-v${version}.tar.gz`;
   const zipName = `agy-colab-v${version}.zip`;
@@ -168,9 +197,20 @@ export function packageRelease() {
   };
 }
 
-const res = packageRelease();
-console.log(`[package:release] Packaged Colab GPU v${res.version} (${res.packageCount} prod deps):`);
-for (const item of res.artifacts) {
-  console.log(`  - ${item.name}: ${(item.bytes / 1024).toFixed(1)} KiB (sha256:${item.sha256})`);
+function isDirectExecution() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  }
 }
-console.log(`  - SHA256SUMS.txt -> ${res.checksumPath}`);
+
+if (isDirectExecution()) {
+  const res = packageRelease();
+  console.log(`[package:release] Packaged Colab GPU v${res.version} (${res.packageCount} prod deps):`);
+  for (const item of res.artifacts) {
+    console.log(`  - ${item.name}: ${(item.bytes / 1024).toFixed(1)} KiB (sha256:${item.sha256})`);
+  }
+  console.log(`  - SHA256SUMS.txt -> ${res.checksumPath}`);
+}

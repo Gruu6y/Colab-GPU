@@ -19,6 +19,7 @@ import {
   scanLegacyAccounts,
 } from '../state/legacy-sync.js';
 import type { PluginStore } from '../state/store.js';
+import type { PluginUpdater } from '../updater/updater.js';
 import { buildLiveDashboard } from './dashboard.js';
 
 const proxyNodeInputSchema = z.object({
@@ -55,7 +56,8 @@ export function registerAppOnlyTools(
   api: ColabApiClient,
   cache?: DashboardCache,
   racer?: RaceManager,
-  serverBuildId?: string
+  serverBuildId?: string,
+  updater?: PluginUpdater
 ): void {
   const appMeta = {
     ui: {
@@ -74,7 +76,11 @@ export function registerAppOnlyTools(
       _meta: appMeta,
     },
     async () => {
-      const data = await buildLiveDashboard(store, auth, api, cache, racer, { serverBuildId });
+      const data = await buildLiveDashboard(store, auth, api, cache, racer, {
+        serverBuildId,
+        pluginVersion: updater?.getCurrentVersion(),
+        updatePendingVersion: updater?.getAppliedVersion() ?? null,
+      });
       return {
         content: [{ type: 'text', text: `Live dashboard: ${data.accounts.length} accounts, ${data.runtimes.length} runtimes` }],
         structuredContent: {
@@ -98,6 +104,8 @@ export function registerAppOnlyTools(
       const data = await buildLiveDashboard(store, auth, api, cache, racer, {
         force: true,
         serverBuildId,
+        pluginVersion: updater?.getCurrentVersion(),
+        updatePendingVersion: updater?.getAppliedVersion() ?? null,
       });
       return {
         content: [
@@ -652,6 +660,64 @@ export function registerAppOnlyTools(
       return {
         content: [{ type: 'text', text: 'dismissed' }],
         structuredContent: { race } as unknown as Record<string, unknown>,
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
+    'app_check_update',
+    {
+      title: 'Check for Colab GPU Plugin Updates',
+      description: 'Check GitHub Releases for a newer version of the agy-colab plugin without modifying local files.',
+      inputSchema: {
+        force: z.boolean().optional(),
+      },
+      _meta: appMeta,
+    },
+    async (args) => {
+      if (!updater) {
+        throw new Error('Plugin updater is not initialized.');
+      }
+      const result = await updater.checkForUpdate({ force: Boolean(args.force) });
+      const summary = result.error
+        ? `Update check failed: ${result.error}`
+        : result.restartRequired && result.appliedVersion
+          ? `Updated to v${result.appliedVersion} on disk; reload plugin to activate.`
+          : result.updateAvailable && result.latestVersion
+            ? `Update available: v${result.currentVersion} -> v${result.latestVersion}`
+            : `Up to date (v${result.currentVersion})`;
+      return {
+        content: [{ type: 'text', text: summary }],
+        structuredContent: result as unknown as Record<string, unknown>,
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
+    'app_apply_update',
+    {
+      title: 'Download and Apply Verified Plugin Update',
+      description:
+        'Download the latest GitHub Release portable bundle, verify SHA-256 checksums, and atomically update the plugin installation with automatic rollback while preserving plugin_data.',
+      inputSchema: {
+        targetTag: z.string().min(1).max(64).optional(),
+        force: z.boolean().optional(),
+      },
+      _meta: appMeta,
+    },
+    async (args) => {
+      if (!updater) {
+        throw new Error('Plugin updater is not initialized.');
+      }
+      const result = await updater.applyUpdate({
+        targetTag: args.targetTag,
+        force: Boolean(args.force),
+      });
+      return {
+        content: [{ type: 'text', text: result.message }],
+        structuredContent: result as unknown as Record<string, unknown>,
       };
     }
   );

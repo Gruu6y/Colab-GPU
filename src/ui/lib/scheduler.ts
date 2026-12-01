@@ -454,6 +454,12 @@ export function normalizeDashboardSnapshot(
     ...(typeof raw?.serverBuildId === 'string' && raw.serverBuildId
       ? { serverBuildId: raw.serverBuildId }
       : {}),
+    ...(typeof raw?.pluginVersion === 'string' && raw.pluginVersion
+      ? { pluginVersion: raw.pluginVersion }
+      : {}),
+    ...(raw?.updatePendingVersion !== undefined
+      ? { updatePendingVersion: raw.updatePendingVersion }
+      : {}),
     ...(proxyPoolStatus !== undefined ? { proxyPoolStatus } : {}),
     mode: 'live',
     config,

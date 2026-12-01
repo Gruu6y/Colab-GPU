@@ -22,6 +22,7 @@ import type {
   GpuCandidateId,
   PluginConfig,
   RuntimeView,
+  UpdateCheckResult,
   VramTierGb,
 } from './types';
 
@@ -158,6 +159,10 @@ export const App: React.FC = () => {
   });
   const [toast, setToast] = useState<string | null>(null);
   const [backendStale, setBackendStale] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateApplying, setUpdateApplying] = useState(false);
+  const updateCheckedOnBootRef = useRef(false);
   const toastTimer = useRef<number | null>(null);
   const syncTrackerRef = useRef(createClientSyncTracker());
   const lastLiveSnapRef = useRef<DashboardSnapshot | null>(null);
@@ -187,6 +192,7 @@ export const App: React.FC = () => {
       const isStale =
         !rawSnap ||
         rawSnap.protocolVersion !== EXPECTED_PROTOCOL_VERSION ||
+        Boolean(rawSnap.updatePendingVersion) ||
         Boolean(diskBuildId && rawSnap.serverBuildId && rawSnap.serverBuildId !== diskBuildId);
       setBackendStale(isStale);
 
@@ -459,6 +465,120 @@ export const App: React.FC = () => {
       window.clearInterval(timer);
     };
   }, [isLiveRaceRunning, fetchLive, showToast]);
+
+  const handleCheckUpdate = useCallback(
+    async (force = false) => {
+      if (!mcpClient.isHostConnected()) {
+        if (force) {
+          showToast(
+            isEnRef.current
+              ? 'Not connected to Antigravity host; reconnect first.'
+              : '尚未连接到 Antigravity 宿主，请先重连宿主'
+          );
+        }
+        return;
+      }
+      setUpdateChecking(true);
+      try {
+        const res = await mcpClient.checkUpdate(force);
+        setUpdateInfo(res);
+        if (res.restartRequired) {
+          setBackendStale(true);
+        }
+        if (force) {
+          if (res.error) {
+            showToast(
+              isEnRef.current ? `Update check failed: ${res.error}` : `检查更新失败: ${res.error}`
+            );
+          } else if (res.restartRequired && res.appliedVersion) {
+            showToast(
+              isEnRef.current
+                ? `v${res.appliedVersion} already installed — toggle agy-colab off/on to reload.`
+                : `已安装 v${res.appliedVersion}，请在 Plugins Manager 重载插件生效`
+            );
+          } else if (res.updateAvailable && res.latestVersion) {
+            showToast(
+              isEnRef.current
+                ? `New version v${res.latestVersion} available!`
+                : `发现新版本 v${res.latestVersion}！`
+            );
+          } else {
+            showToast(
+              isEnRef.current
+                ? `Already up to date (v${res.currentVersion})`
+                : `当前已是最新版本 (v${res.currentVersion})`
+            );
+          }
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (force) {
+          showToast(isEnRef.current ? `Update check failed: ${msg}` : `检查更新失败: ${msg}`);
+        }
+      } finally {
+        setUpdateChecking(false);
+      }
+    },
+    [showToast]
+  );
+
+  const handleApplyUpdate = useCallback(
+    async (opts?: { force?: boolean }) => {
+      if (!mcpClient.isHostConnected()) {
+        showToast(
+          isEnRef.current
+            ? 'Not connected to Antigravity host; reconnect first.'
+            : '尚未连接到 Antigravity 宿主，请先重连宿主'
+        );
+        return;
+      }
+      setUpdateApplying(true);
+      try {
+        const res = await mcpClient.applyUpdate({ force: Boolean(opts?.force) });
+        setBackendStale(true);
+        setUpdateInfo((prev) => ({
+          currentVersion: prev?.currentVersion || res.fromVersion,
+          latestVersion: res.toVersion,
+          updateAvailable: false,
+          repo: prev?.repo || 'Gruu6y/Colab-GPU',
+          releaseTag: res.releaseTag,
+          releaseName: prev?.releaseName || res.releaseTag,
+          releaseUrl: res.releaseUrl || prev?.releaseUrl || null,
+          publishedAt: prev?.publishedAt || null,
+          releaseNotes: prev?.releaseNotes || null,
+          assetName: res.assetName,
+          assetSizeBytes: prev?.assetSizeBytes ?? null,
+          hasChecksum: true,
+          installDir: res.installDir,
+          installMode: 'portable',
+          canAutoUpdate: true,
+          autoUpdateBlockedReason: null,
+          appliedVersion: res.toVersion,
+          restartRequired: true,
+          checkedAt: res.appliedAt,
+          error: null,
+        }));
+        showToast(
+          isEnRef.current
+            ? `Updated to v${res.toVersion} (SHA-256 verified). Toggle agy-colab off/on in Plugins Manager to reload.`
+            : `已更新到 v${res.toVersion}（SHA-256 校验通过），请在 Plugins Manager 重载 agy-colab 生效`
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast(isEnRef.current ? `Update failed: ${msg}` : `更新失败: ${msg}`);
+      } finally {
+        setUpdateApplying(false);
+      }
+    },
+    [showToast]
+  );
+
+  // Quietly check GitHub Releases once after connecting to host
+  useEffect(() => {
+    if (!hostConnected || updateCheckedOnBootRef.current) return;
+    updateCheckedOnBootRef.current = true;
+    void handleCheckUpdate(false);
+  }, [hostConnected, handleCheckUpdate]);
 
   const handleReconnectHost = async () => {
     if (reconnecting) return;
@@ -936,6 +1056,7 @@ export const App: React.FC = () => {
         loading={loading}
         backgroundSyncing={backgroundSyncing}
         backendStale={backendStale}
+        updateInfo={updateInfo}
         fetchedAt={dashboard.fetchedAt}
         syncSummary={dashboard.syncSummary}
         pollIntervalSec={dashboard.config?.pollIntervalSec}
@@ -965,6 +1086,12 @@ export const App: React.FC = () => {
           setModalState({
             open: true,
             tab: dashboard.accounts.length === 0 ? 'import' : 'accounts',
+          })
+        }
+        onOpenUpdateTab={() =>
+          setModalState({
+            open: true,
+            tab: 'update',
           })
         }
         onEmergencyStopAlert={(alert) => {
@@ -1248,6 +1375,13 @@ export const App: React.FC = () => {
         config={dashboard.config || DEFAULT_LIVE_CONFIG}
         accounts={dashboard.accounts}
         proxyPoolStatus={dashboard.proxyPoolStatus ?? null}
+        pluginVersion={dashboard.pluginVersion}
+        updateInfo={updateInfo}
+        updateChecking={updateChecking}
+        updateApplying={updateApplying}
+        isRaceRunning={isLiveRaceRunning}
+        onCheckUpdate={handleCheckUpdate}
+        onApplyUpdate={handleApplyUpdate}
         onClose={() => setModalState((s) => ({ ...s, open: false }))}
         onConfigUpdated={(nextCfg) => {
           setDashboard((prev) => {

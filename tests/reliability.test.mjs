@@ -682,27 +682,35 @@ test('Multi-signal idle detection handles missing gpuUtil, disk/ram/vram motion,
   }
 });
 
-test('fetchRuntimeResources keeps gpuUtilPct=1 as 1 (not 100), scales fractions (0,1), and honors AbortSignal', async () => {
-  const { runtimeMod } = await loadModules();
-  const { fetchRuntimeResources, fetchRuntimeKernels } = runtimeMod;
+test('fetchRuntimeResources scales Colab [0,1] gpuUtilization (including 1.0 -> 100%), handles percents, and honors AbortSignal', async () => {
+  const { runtimeMod, cacheMod } = await loadModules();
+  const { fetchRuntimeResources, fetchRuntimeKernels, normalizeGpuUtilPct } = runtimeMod;
+  const { DashboardCache } = cacheMod;
 
   let currentUtil = 1;
+  let usePercentField = false;
   let requestCount = 0;
 
   const server = http.createServer((req, res) => {
     requestCount += 1;
     if (req.url === '/api/colab/resources') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
+      const gpuPayload = usePercentField
+        ? {
+            name: 'NVIDIA A100-SXM4-80GB',
+            memoryUsedBytes: 10 * 1024 ** 3,
+            memoryTotalBytes: 80 * 1024 ** 3,
+            gpuUtilizationPercent: currentUtil,
+          }
+        : {
+            name: 'NVIDIA A100-SXM4-80GB',
+            memoryUsedBytes: 10 * 1024 ** 3,
+            memoryTotalBytes: 80 * 1024 ** 3,
+            gpuUtilization: currentUtil,
+          };
       res.end(
         JSON.stringify({
-          gpus: [
-            {
-              name: 'NVIDIA A100-SXM4-80GB',
-              memoryUsedBytes: 10 * 1024 ** 3,
-              memoryTotalBytes: 80 * 1024 ** 3,
-              gpuUtilization: currentUtil,
-            },
-          ],
+          gpus: [gpuPayload],
           memory: {
             totalBytes: 80 * 1024 ** 3,
             freeBytes: 60 * 1024 ** 3,
@@ -739,15 +747,32 @@ test('fetchRuntimeResources keeps gpuUtilPct=1 as 1 (not 100), scales fractions 
   const directProxyCfg = { proxyEnabled: false, proxyUrl: '', proxyPool: [], proxyPoolStrategy: 'per_account' };
 
   try {
-    // gpuUtilization === 1 MUST stay 1, NOT be multiplied by 100 into 100!
+    // Official Google Colab _resource_monitor.py reports int(util)/100 in [0.0, 1.0]:
+    // 1.0 (JSON 1) represents 100% load, 0.01 represents 1% load.
     currentUtil = 1;
-    const r1 = await fetchRuntimeResources(baseUrl, 'tok-1', directProxyCfg);
-    assert.ok(r1);
-    assert.equal(r1.gpuUtilPct, 1, 'gpuUtilization=1 must stay 1% (not 100%)');
-    assert.equal(r1.vramUsedGb, 10);
-    assert.equal(r1.vramTotalGb, 80);
-    assert.equal(r1.ramUsedGb, 20);
-    assert.equal(r1.diskUsedGb, 25);
+    usePercentField = false;
+    const rFull = await fetchRuntimeResources(baseUrl, 'tok-1', directProxyCfg);
+    assert.ok(rFull);
+    assert.equal(rFull.gpuUtilPct, 100, 'Colab gpuUtilization=1 (1.0) must normalize to 100%');
+    assert.equal(rFull.vramUsedGb, 10);
+    assert.equal(rFull.vramTotalGb, 80);
+    assert.equal(rFull.ramUsedGb, 20);
+    assert.equal(rFull.diskUsedGb, 25);
+
+    // 100%-loaded GPU must NEVER trigger idle-burn even with static VRAM and idle kernel
+    let fakeNow = Date.parse('2026-12-02T01:00:00.000Z');
+    const idleCache = new DashboardCache(() => fakeNow);
+    const t0 = idleCache.reconcileRuntimeTelemetry('m-full-load', rFull, null, 15);
+    assert.equal(t0.idleReason, null);
+    fakeNow += 30 * 60_000;
+    const t1 = idleCache.reconcileRuntimeTelemetry('m-full-load', rFull, null, 15);
+    assert.equal(t1.idleReason, null, '100% GPU load must not trigger false idle-burn alert');
+    assert.equal(t1.idleMinutes, 0);
+
+    // Fractional 0.01 -> 1%
+    currentUtil = 0.01;
+    const rOnePct = await fetchRuntimeResources(baseUrl, 'tok-1', directProxyCfg);
+    assert.equal(rOnePct?.gpuUtilPct, 1, 'Colab gpuUtilization=0.01 must normalize to 1%');
 
     // Fractional 0.42 -> 42%
     currentUtil = 0.42;
@@ -759,10 +784,33 @@ test('fetchRuntimeResources keeps gpuUtilPct=1 as 1 (not 100), scales fractions 
     const rZero = await fetchRuntimeResources(baseUrl, 'tok-1', directProxyCfg);
     assert.equal(rZero?.gpuUtilPct, 0);
 
-    // Integer 98 -> 98%
+    // Already-scaled percentage > 1 (e.g. 98 -> 98%, 150 -> clamped to 100%)
     currentUtil = 98;
     const rHigh = await fetchRuntimeResources(baseUrl, 'tok-1', directProxyCfg);
     assert.equal(rHigh?.gpuUtilPct, 98);
+
+    currentUtil = 150;
+    const rOver = await fetchRuntimeResources(baseUrl, 'tok-1', directProxyCfg);
+    assert.equal(rOver?.gpuUtilPct, 100);
+
+    // Negative / invalid -> null
+    currentUtil = -0.1;
+    const rNeg = await fetchRuntimeResources(baseUrl, 'tok-1', directProxyCfg);
+    assert.equal(rNeg?.gpuUtilPct, null);
+
+    // Explicit percent field keeps 1 as 1%
+    usePercentField = true;
+    currentUtil = 1;
+    const rExplicitPct = await fetchRuntimeResources(baseUrl, 'tok-1', directProxyCfg);
+    assert.equal(rExplicitPct?.gpuUtilPct, 1);
+
+    // Direct normalizeGpuUtilPct unit checks
+    assert.equal(normalizeGpuUtilPct('1'), 100);
+    assert.equal(normalizeGpuUtilPct('0.01'), 1);
+    assert.equal(normalizeGpuUtilPct(0.996), 100);
+    assert.equal(normalizeGpuUtilPct(1, { unit: 'percent' }), 1);
+    assert.equal(normalizeGpuUtilPct(Number.NaN), null);
+    assert.equal(normalizeGpuUtilPct(null), null);
 
     // Kernels probe works against local mock
     const kernels = await fetchRuntimeKernels(baseUrl, 'tok-1', directProxyCfg);

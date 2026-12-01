@@ -19,6 +19,8 @@ export const PROTOCOL_VERSION = 3;
 export interface BuildLiveDashboardOptions {
   force?: boolean;
   serverBuildId?: string;
+  pluginVersion?: string;
+  updatePendingVersion?: string | null;
 }
 
 export interface AccountDashboardView {
@@ -86,6 +88,8 @@ export interface LiveDashboardSnapshot {
   mode: 'live';
   protocolVersion: number;
   serverBuildId: string;
+  pluginVersion?: string;
+  updatePendingVersion?: string | null;
   config: PluginConfig;
   proxyPoolStatus: ProxyPoolSnapshot;
   accounts: AccountDashboardView[];
@@ -451,6 +455,10 @@ export async function buildLiveDashboard(
     ...base,
     protocolVersion: PROTOCOL_VERSION,
     serverBuildId,
+    ...(options?.pluginVersion ? { pluginVersion: options.pluginVersion } : {}),
+    ...(options?.updatePendingVersion !== undefined
+      ? { updatePendingVersion: options.updatePendingVersion }
+      : {}),
     proxyPoolStatus: globalProxyPool.getSnapshot(base.config),
     tasks: enrichTasksWithRuntimes(rawTasks, base.runtimes),
   };

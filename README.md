@@ -14,7 +14,7 @@ Sub-Second API GPU Racing · Direct Colab API + OAuth2 PKCE · Multi-Exit Proxy 
 
 <p>
   <a href="https://github.com/Gruu6y/Colab-GPU/releases"><img src="https://img.shields.io/github/v/release/Gruu6y/Colab-GPU?style=flat-square&color=3186ff&label=Release" alt="Latest Release" /></a>
-  <img src="https://img.shields.io/badge/Version-1.0.0-0f172a?style=flat-square" alt="Version 1.0.0" />
+  <img src="https://img.shields.io/badge/Version-1.1.0-0f172a?style=flat-square" alt="Version 1.1.0" />
   <img src="https://img.shields.io/badge/Grab%20Speed-Fastest%20on%20GitHub%20(Sub--Second%20API%20Race)-ef4444?style=flat-square" alt="Fastest GPU Grabbing Speed on GitHub" />
   <img src="https://img.shields.io/badge/Protocol-Colab%20API%20%2B%20OAuth2%20PKCE-f59e0b?style=flat-square" alt="Colab API + OAuth2 PKCE" />
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-1e293b?style=flat-square" alt="Platform" />
@@ -23,12 +23,12 @@ Sub-Second API GPU Racing · Direct Colab API + OAuth2 PKCE · Multi-Exit Proxy 
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-2563eb?style=flat-square" alt="License: GPL-3.0" /></a>
   <a href="./NOTICE"><img src="https://img.shields.io/badge/Attribution-Required%20(NOTICE)-8b5cf6?style=flat-square" alt="Attribution Required" /></a>
 </p>
-<p><sub>🟢 <strong>v1.0.0 Stable Release</strong> — Currently supports <strong>Google Antigravity</strong> first. Need another host/harness (Claude Code, Cursor, Codex, Windsurf, Cline, Zed, etc.)? <a href="https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml"><strong>Open an Issue</strong></a> and support for your requested harness will be added right away!</sub></p>
+<p><sub>🟢 <strong>v1.1.0 Stable Release</strong> — Currently supports <strong>Google Antigravity</strong> first. Need another host/harness (Claude Code, Cursor, Codex, Windsurf, Cline, Zed, etc.)? <a href="https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml"><strong>Open an Issue</strong></a> and support for your requested harness will be added right away!</sub></p>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-dark.png" />
   <source media="(prefers-color-scheme: light)" srcset="docs/images/hero-light.png" />
-  <img src="docs/images/hero-dark.png" width="100%" alt="Colab GPU v1.0.0 Bilingual Sidecar Console (Real UI Screenshot)" />
+  <img src="docs/images/hero-dark.png" width="100%" alt="Colab GPU v1.1.0 Bilingual Sidecar Console (Real UI Screenshot)" />
 </picture>
 
 <sub>Real dark &amp; light screenshots captured directly from the compiled <code>dist/ui/index.html</code> bundle using fictional <code>@example.com</code> accounts and sample tasks — zero real credentials, tokens, or user workspaces exposed. Switch <code>EN / 中文</code> anytime from the top-right header toggle.</sub>
@@ -40,7 +40,7 @@ Sub-Second API GPU Racing · Direct Colab API + OAuth2 PKCE · Multi-Exit Proxy 
 > **Colab GPU (`agy-colab`) is an independent open-source project and is not affiliated with or endorsed by Google LLC.**
 > References to “Google”, “Google Colab”, and “Antigravity” are strictly for compatibility and descriptive purposes.
 >
-> **Host Harness Scope**: `v1.0.0` currently targets **Google Antigravity** first. **As soon as any user opens an Issue requesting another harness or MCP host**, support for that harness will be implemented promptly — [Request a Harness](https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml).
+> **Host Harness Scope**: `v1.1.0` currently targets **Google Antigravity** first. **As soon as any user opens an Issue requesting another harness or MCP host**, support for that harness will be implemented promptly — [Request a Harness](https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml).
 
 > **Why I Built This — Because `colab-cli` Is Awful, and Every Open-Source Tool I Tried Still Couldn't Land a GPU**
 >
@@ -63,6 +63,7 @@ Sub-Second API GPU Racing · Direct Colab API + OAuth2 PKCE · Multi-Exit Proxy 
 - **90-Day FIFO CU Ledger & API Glitch Protection**: Track manual compute-unit refill batches with FIFO 90-day expiration estimates, real-time hourly burn rates, and single-sample zero-balance API glitch protection across every connected account.
 - **Multi-Signal Idle-Burn Watchdog, Ghost Radar & Persistent Snooze**: Evaluates GPU utilization, VRAM deltas, host RAM/disk motion, keepalive Python sleep loops (`vram_resident` fallback when GPU telemetry probes fail), cold-start grace windows, and Task Pool heartbeats (`< 10m`) before alerting — with per-runtime persisted Snooze and pure-OAuth `[GHOST]` detection.
 - **Atomic Ready-Card Lease Pool & Zero-Downtime Token Renewal**: Domain-locked `PluginStore` prevents lost updates under concurrent writes; AI agents atomically claim `READY` cards (`colab_claim_card`), drop negotiated tasks with mandatory ETA (`colab_task_create`), pulse heartbeats every `5–8` minutes (`colab_task_update`), renew expiring 60-minute proxy tokens without stopping kernels (`colab_refresh_card_token`), and cleanly return or stop billing (`colab_release_card`).
+- **One-Click Verified Self-Updater (Sidecar UI + Standalone CLI)**: Check and apply GitHub Releases directly from **Settings → Updates** (or via `node update-plugin.mjs` / `npm run update:plugin`), with mandatory `SHA256SUMS.txt` verification, Zip-Slip/symlink protection, junction-safe atomic rollback, and zero impact on `${PLUGIN_DATA}` accounts, leases, or tasks.
 
 ### Why Colab GPU Instead of `colab-cli` or Browser / Cookie Scripts?
 
@@ -97,9 +98,9 @@ Sub-Second API GPU Racing · Direct Colab API + OAuth2 PKCE · Multi-Exit Proxy 
   <img src="docs/images/architecture.png" width="100%" alt="Colab GPU dual-visibility MCP server architecture" />
 </p>
 
-**Strict Tool Privilege Isolation (`10` Model-Visible Agent Tools vs. `19` App-Only UI Tools)**:
+**Strict Tool Privilege Isolation (`10` Model-Visible Agent Tools vs. `21` App-Only UI Tools)**:
 - **Model-Visible Agent Tools (`colab_*`)**: `colab_open_panel`, `colab_status`, `colab_discover_ready_cards`, `colab_claim_card`, `colab_refresh_card_token`, `colab_release_card`, `colab_task_create`, `colab_task_update`, `colab_task_list`, `colab_task_remove`.
-- **App-Only Sidecar UI Tools (`app_*`, `visibility: ['app']`)**: Hidden from LLM context (`app_get_dashboard`, `app_refresh_dashboard`, `app_set_config`, `app_test_proxy_pool`, `app_test_proxy`, `app_oauth_start`, `app_oauth_complete`, `app_legacy_scan`, `app_legacy_import`, `app_account_update`, `app_account_remove`, `app_add_balance_batch`, `app_stop_runtime`, `app_update_lease`, `app_snooze_idle`, `app_race_start`, `app_race_status`, `app_race_stop`, `app_race_dismiss`).
+- **App-Only Sidecar UI Tools (`app_*`, `visibility: ['app']`)**: Hidden from LLM context (`app_get_dashboard`, `app_refresh_dashboard`, `app_set_config`, `app_test_proxy_pool`, `app_test_proxy`, `app_oauth_start`, `app_oauth_complete`, `app_legacy_scan`, `app_legacy_import`, `app_account_update`, `app_account_remove`, `app_add_balance_batch`, `app_stop_runtime`, `app_update_lease`, `app_snooze_idle`, `app_race_start`, `app_race_status`, `app_race_stop`, `app_race_dismiss`, `app_check_update`, `app_apply_update`).
 
 <details>
 <summary><strong>Technical Deep Dive: Concurrency, Proxy Circuit Breaker, Idle Detection & State Safety (click to expand)</strong></summary>
@@ -132,7 +133,7 @@ Sub-Second API GPU Racing · Direct Colab API + OAuth2 PKCE · Multi-Exit Proxy 
 
 ### Option A: Portable Release Bundle (Recommended · Zero `npm install`)
 
-1. Download **`agy-colab-v1.0.0.zip`** (Windows) or **`agy-colab-v1.0.0.tar.gz`** (macOS / Linux) from [**GitHub Releases**](https://github.com/Gruu6y/Colab-GPU/releases/latest) (verify checksums against `SHA256SUMS.txt`).
+1. Download **`agy-colab-v1.1.0.zip`** (Windows) or **`agy-colab-v1.1.0.tar.gz`** (macOS / Linux) from [**GitHub Releases**](https://github.com/Gruu6y/Colab-GPU/releases/latest) (verify checksums against `SHA256SUMS.txt`).
 2. Extract the archive and run the bundled installer from the extracted `agy-colab/` folder:
 
 ```bash
@@ -140,6 +141,8 @@ node install-portable.mjs
 ```
 
 3. Open **Plugins Manager** in Antigravity, toggle **`Colab GPU` (`agy-colab`)** on (or off/on after an upgrade), and run `"Open the Colab GPU panel"` or invoke `colab_open_panel`.
+
+> **Upgrading Later**: Once `v1.1.0+` is installed, open **Settings → Updates** inside the Sidecar panel for one-click SHA-256 verified upgrades, or run `node ~/.gemini/config/plugins/agy-colab/update-plugin.mjs` from a terminal.
 
 ### Option B: Build & Install from Source (Developers)
 
@@ -156,7 +159,7 @@ npm run install:plugin
 
 ### Need Another Harness? (Claude Code / Cursor / Codex / Windsurf / Cline / etc.)
 
-`v1.0.0` temporarily supports **Google Antigravity** first (MCP Stdio + `ui://` MCP App sidecar panel).
+`v1.1.0` temporarily supports **Google Antigravity** first (MCP Stdio + `ui://` MCP App sidecar panel).
 If you want **Colab GPU** running on another coding harness or MCP client, please **[open a Harness Support Issue](https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml)** naming your harness — we will add native adapter/UI/skill support right away!
 
 ---
@@ -177,7 +180,7 @@ The bundled skill [`skills/colab-agent-workflow/SKILL.md`](./skills/colab-agent-
 ## FAQ
 
 - **Which host harnesses are currently supported?**
-  **Google Antigravity** is fully supported out of the box in `v1.0.0`. Because this plugin speaks standard MCP (`@modelcontextprotocol/sdk` + `@modelcontextprotocol/ext-apps`), adapting to other harnesses (Claude Code, Cursor, Codex, Windsurf, Cline, Zed, etc.) is straightforward — **open an Issue and we will add support immediately**.
+  **Google Antigravity** is fully supported out of the box in `v1.1.0`. Because this plugin speaks standard MCP (`@modelcontextprotocol/sdk` + `@modelcontextprotocol/ext-apps`), adapting to other harnesses (Claude Code, Cursor, Codex, Windsurf, Cline, Zed, etc.) is straightforward — **open an Issue and we will add support immediately**.
 - **Do I need to configure my own Google Cloud OAuth app?**
   No. `src/server/colab/auth.ts` uses Google's public installed desktop OAuth client parameters (RFC 8252 + PKCE) out of the box, or you can set `AGY_COLAB_OAUTH_CLIENT_ID` and `AGY_COLAB_OAUTH_CLIENT_SECRET` in `mcp_config.json` to use your own GCP OAuth client. Credentials stay strictly inside `~/.gemini/antigravity/plugin_data/agy-colab` (or your `${PLUGIN_DATA}` directory).
 - **Will updating or toggling the plugin delete my active GPU leases or credentials?**
@@ -197,6 +200,7 @@ npm run build            # Build single-file UI HTML and bundled ESM MCP server
 npm run test:gates       # Run architecture, XSS/secret hygiene, zero-demo & asset-budget gates
 npm test                 # Run full zero-mocked-network + MCP stdio integration suite
 npm run install:plugin   # Install into ~/.gemini/config/plugins/agy-colab (-- --copy-deps supported)
+npm run update:plugin    # Check or apply verified GitHub Release updates (-- --check supported)
 npm run package:release  # Build portable .zip / .tar.gz bundles + SHA256SUMS.txt into release/
 ```
 
@@ -211,16 +215,17 @@ Colab-GPU/
 ├── assets/logo.svg                       # Compact vector plugin emblem (< 256 KiB budget)
 ├── docs/                                 # README.zh-CN.md, ROADMAP.md, ADRs, CONTRIBUTORS & showcase images
 ├── skills/colab-agent-workflow/          # Bundled Agent collaboration protocol skill (SKILL.md)
-├── scripts/                              # install-plugin.mjs, check-version.mjs, package-release.mjs
+├── scripts/                              # install-plugin.mjs, update-plugin.mjs, check-version.mjs, package-release.mjs
 ├── src/
 │   ├── server/
 │   │   ├── index.ts                      # MCP stdio entry, ui:// resource host & build-id injection
 │   │   ├── colab/                        # auth.ts (PKCE OAuth), api.ts, racer.ts (AIMD), runtime.ts (telemetry)
 │   │   ├── net/                          # http.ts (failover/scrubbing), proxy-pool.ts (affinity/fastest/breaker)
 │   │   ├── state/                        # store.ts (domain locks), balance-ledger.ts (FIFO), dashboard-cache.ts, legacy-sync.ts
-│   │   └── tools/                        # agent-tools.ts (10 colab_* tools), app-tools.ts (19 app_* UI tools), dashboard.ts
+│   │   ├── updater/                      # updater.ts (GitHub Release check, SHA-256 verify, Zip-Slip guard & rollback)
+│   │   └── tools/                        # agent-tools.ts (10 colab_* tools), app-tools.ts (21 app_* UI tools), dashboard.ts
 │   └── ui/                               # React 19 single-file MCP App console (App.tsx, components/, lib/, theme.css)
-└── tests/                                # 7 domain suites + architectural/security gates (node:test)
+└── tests/                                # 8 domain suites + architectural/security gates (node:test)
 ```
 
 </details>
@@ -251,7 +256,7 @@ Any fork, modification, port, or redistribution must comply with all three requi
   author       = {Gruu6y},
   title        = {{Colab GPU (agy-colab): Direct Google Colab GPU Orchestrator, Multi-Exit Proxy Pool & Agent Task Cockpit}},
   year         = {2026},
-  version      = {1.0.0},
+  version      = {1.1.0},
   license      = {GPL-3.0-only},
   url          = {https://github.com/Gruu6y/Colab-GPU}
 }

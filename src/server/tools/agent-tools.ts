@@ -8,6 +8,7 @@ import type { RaceManager } from '../colab/racer.js';
 import type { DashboardCache } from '../state/dashboard-cache.js';
 import { removeLegacySessionByEndpoint } from '../state/legacy-sync.js';
 import type { PluginStore } from '../state/store.js';
+import type { PluginUpdater } from '../updater/updater.js';
 import { buildLiveDashboard } from './dashboard.js';
 
 function inferVramGb(accelerator: string, machineShape: 'High-RAM' | 'Standard'): number {
@@ -27,7 +28,8 @@ export function registerAgentTools(
   api: ColabApiClient,
   cache?: DashboardCache,
   racer?: RaceManager,
-  serverBuildId?: string
+  serverBuildId?: string,
+  updater?: PluginUpdater
 ): void {
   registerAppTool(
     server,
@@ -48,7 +50,11 @@ export function registerAgentTools(
       },
     },
     async () => {
-      const data = await buildLiveDashboard(store, auth, api, cache, racer, { serverBuildId });
+      const data = await buildLiveDashboard(store, auth, api, cache, racer, {
+        serverBuildId,
+        pluginVersion: updater?.getCurrentVersion(),
+        updatePendingVersion: updater?.getAppliedVersion() ?? null,
+      });
       const summary =
         data.accounts.length === 0
           ? 'Colab GPU 面板已打开（当前尚未导入或登录账号，可在面板中一键登录 Google 账号或导入本机账号）。'

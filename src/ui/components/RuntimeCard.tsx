@@ -405,7 +405,7 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
           <div className="meter-track">
             <div
               className={`meter-fill ${showLowUtilWarn ? 'crit' : 'ok'}`}
-              style={{ width: `${gpuUtil ?? 0}%` }}
+              style={{ width: `${Math.min(100, Math.max(0, gpuUtil ?? 0))}%` }}
             />
           </div>
         </div>
