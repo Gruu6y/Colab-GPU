@@ -248,7 +248,7 @@ test('PluginUpdater end-to-end: check caching, junction-safe apply, fail-closed 
   writeFakePluginTree(path.join(bundleStageParent, 'agy-colab'), '1.2.0', 'release-1.2.0-body');
   const archives = buildReleaseArchives(bundleStageParent, '1.2.0', archivesDir);
 
-  let mode = 'normal'; // 'normal' | 'bad-sha' | 'no-sums' | 'error'
+  let mode = 'normal'; // 'normal' | 'bad-sha' | 'no-sums' | 'error' | 'rate-limit'
   let latestCalls = 0;
 
   const server = http.createServer((req, res) => {
@@ -257,6 +257,11 @@ test('PluginUpdater end-to-end: check caching, junction-safe apply, fail-closed 
 
     if (urlPath === '/repos/Gruu6y/Colab-GPU/releases/latest') {
       latestCalls += 1;
+      if (mode === 'rate-limit') {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ message: 'API rate limit exceeded for test IP' }));
+        return;
+      }
       if (mode === 'error') {
         res.writeHead(502, { 'Content-Type': 'text/plain' });
         res.end('Upstream error');
@@ -295,7 +300,12 @@ test('PluginUpdater end-to-end: check caching, junction-safe apply, fail-closed 
       return;
     }
 
-    if (urlPath === '/dl/SHA256SUMS.txt') {
+    if (urlPath === '/Gruu6y/Colab-GPU/releases/latest') {
+      res.writeHead(302, { Location: `${baseUrl}/Gruu6y/Colab-GPU/releases/tag/v1.2.0` });
+      res.end();
+      return;
+    }
+    if (urlPath === '/Gruu6y/Colab-GPU/releases/download/v1.2.0/SHA256SUMS.txt' || urlPath === '/dl/SHA256SUMS.txt') {
       res.writeHead(200, { 'Content-Type': 'text/plain' });
       if (mode === 'bad-sha') {
         res.end(`${'0'.repeat(64)}  ${archives.zipName}\n${'0'.repeat(64)}  ${archives.tarName}\n`);
@@ -305,12 +315,12 @@ test('PluginUpdater end-to-end: check caching, junction-safe apply, fail-closed 
       return;
     }
 
-    if (urlPath === `/dl/${archives.zipName}`) {
+    if (urlPath === `/dl/${archives.zipName}` || urlPath === `/Gruu6y/Colab-GPU/releases/download/v1.2.0/${archives.zipName}`) {
       res.writeHead(200, { 'Content-Type': 'application/zip' });
       res.end(archives.zipBuf);
       return;
     }
-    if (urlPath === `/dl/${archives.tarName}`) {
+    if (urlPath === `/dl/${archives.tarName}` || urlPath === `/Gruu6y/Colab-GPU/releases/download/v1.2.0/${archives.tarName}`) {
       res.writeHead(200, { 'Content-Type': 'application/gzip' });
       res.end(archives.tarBuf);
       return;
@@ -493,6 +503,37 @@ test('PluginUpdater end-to-end: check caching, junction-safe apply, fail-closed 
     assert.equal(cliApplyJson.updated, true);
     assert.equal(cliApplyJson.toVersion, '1.2.0');
     assert.equal(JSON.parse(fs.readFileSync(path.join(cliTargetDir, 'plugin.json'), 'utf8')).version, '1.2.0');
+
+    // 11. GitHub API HTTP 403 rate-limit -> automatic web-redirect + SHA256SUMS.txt fallback (both backend & CLI)
+    mode = 'rate-limit';
+    const rlTargetDir = path.join(workDir, 'rate-limit-installed-agy-colab');
+    writeFakePluginTree(rlTargetDir, '1.0.0', 'rl-initial');
+    const rlUpdater = new PluginUpdater({
+      pluginRoot: rlTargetDir,
+      currentVersion: '1.0.0',
+      apiBaseUrl,
+      webBaseUrl: apiBaseUrl,
+    });
+    const rlCheck = await rlUpdater.checkForUpdate({ force: true });
+    assert.equal(rlCheck.updateAvailable, true);
+    assert.equal(rlCheck.latestVersion, '1.2.0');
+    assert.equal(rlCheck.hasChecksum, true);
+    const rlApplied = await rlUpdater.applyUpdate();
+    assert.equal(rlApplied.updated, true);
+    assert.equal(rlApplied.toVersion, '1.2.0');
+    assert.equal(JSON.parse(fs.readFileSync(path.join(rlTargetDir, 'plugin.json'), 'utf8')).version, '1.2.0');
+
+    const rlCliDir = path.join(workDir, 'rate-limit-cli-agy-colab');
+    writeFakePluginTree(rlCliDir, '1.0.0', 'rl-cli-initial');
+    const { stdout: rlCliOut } = await execFileAsync(
+      process.execPath,
+      [cliScript, '--json', '--no-proxy', '--target', rlCliDir, '--api-base', apiBaseUrl, '--web-base', apiBaseUrl],
+      { encoding: 'utf8' }
+    );
+    const rlCliJson = JSON.parse(rlCliOut);
+    assert.equal(rlCliJson.updated, true);
+    assert.equal(rlCliJson.toVersion, '1.2.0');
+    assert.equal(JSON.parse(fs.readFileSync(path.join(rlCliDir, 'plugin.json'), 'utf8')).version, '1.2.0');
   } finally {
     server.closeAllConnections?.();
     await new Promise((resolve) => server.close(resolve));

@@ -16,6 +16,7 @@ import type { PluginStore } from '../state/store.js';
 
 export const DEFAULT_UPDATE_REPO = 'Gruu6y/Colab-GPU';
 export const DEFAULT_GITHUB_API_BASE = 'https://api.github.com';
+export const DEFAULT_GITHUB_WEB_BASE = 'https://github.com';
 export const UPDATE_CHECK_TTL_MS = 30 * 60 * 1000;
 export const MAX_ARCHIVE_BYTES = 50 * 1024 * 1024;
 export const MAX_RELEASE_NOTES_CHARS = 8000;
@@ -113,6 +114,7 @@ export interface PluginUpdaterOptions {
   racer?: RaceManager;
   repo?: string;
   apiBaseUrl?: string;
+  webBaseUrl?: string;
   platform?: NodeJS.Platform;
   proxyPool?: ProxyPoolManager;
   fetchFn?: typeof undiciFetch;
@@ -804,6 +806,7 @@ export class PluginUpdater {
   private readonly racer?: RaceManager;
   private readonly repo: string;
   private readonly apiBaseUrl: string;
+  private readonly webBaseUrl: string;
   private readonly allowLocalhost: boolean;
   private readonly platform: NodeJS.Platform;
   private readonly proxyPool: ProxyPoolManager;
@@ -828,6 +831,14 @@ export class PluginUpdater {
       .replace(/\/+$/, '');
     this.apiBaseUrl = rawBase || DEFAULT_GITHUB_API_BASE;
     this.allowLocalhost = isLocalhostUrl(this.apiBaseUrl);
+    const rawWebBase = (
+      options.webBaseUrl ??
+      process.env.AGY_COLAB_UPDATE_WEB_BASE ??
+      (this.allowLocalhost ? this.apiBaseUrl : DEFAULT_GITHUB_WEB_BASE)
+    )
+      .trim()
+      .replace(/\/+$/, '');
+    this.webBaseUrl = rawWebBase || DEFAULT_GITHUB_WEB_BASE;
     this.platform = options.platform ?? process.platform;
     this.proxyPool = options.proxyPool ?? globalProxyPool;
     this.fetchFn = options.fetchFn ?? undiciFetch;
@@ -896,11 +907,178 @@ export class PluginUpdater {
     };
   }
 
+  private async fetchTextWithRedirects(initialUrl: string, maxBytes = 256 * 1024): Promise<string> {
+    if (!isAllowedDownloadUrl(initialUrl, this.allowLocalhost)) {
+      throw new Error(`Blocked untrusted URL: ${scrubProxyCredentialsFromText(initialUrl)}`);
+    }
+
+    const proxyConfig = await this.resolveProxyConfig(initialUrl);
+    const excludedNodeIds = new Set<string>();
+    const maxAttempts = proxyConfig.proxyEnabled ? 2 : 1;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      let currentUrl = initialUrl;
+      const selected = proxyConfig.proxyEnabled
+        ? this.proxyPool.selectNode(proxyConfig, {
+            excludeNodeIds: excludedNodeIds.size > 0 ? excludedNodeIds : undefined,
+          })
+        : null;
+
+      try {
+        for (let hops = 0; hops <= 5; hops += 1) {
+          const controller = new AbortController();
+          const timeoutId = setTimeout(() => controller.abort(), 15_000);
+          try {
+            const init: UndiciRequestInit = {
+              method: 'GET',
+              redirect: 'manual',
+              signal: controller.signal,
+              headers: {
+                'User-Agent': `agy-colab/${this.currentVersion}`,
+                Accept: 'text/plain, */*',
+              },
+              ...(selected && !isLocalhostUrl(currentUrl) ? { dispatcher: selected.dispatcher } : {}),
+            };
+            const resp = await this.fetchFn(currentUrl, init);
+            if (resp.status >= 300 && resp.status < 400) {
+              const loc = resp.headers.get('location');
+              await resp.body?.cancel().catch(() => {});
+              if (!loc) {
+                throw new Error(`HTTP ${resp.status} redirect missing Location header.`);
+              }
+              const nextUrl = new URL(loc, currentUrl).href;
+              if (!isAllowedRedirectUrl(nextUrl, this.allowLocalhost)) {
+                throw new Error(`Blocked insecure redirect URL: ${scrubProxyCredentialsFromText(nextUrl)}`);
+              }
+              currentUrl = nextUrl;
+              continue;
+            }
+            if (!resp.ok) {
+              await resp.body?.cancel().catch(() => {});
+              throw new Error(`HTTP ${resp.status} (${resp.statusText || 'error'})`);
+            }
+            const buf = Buffer.from(await resp.arrayBuffer());
+            if (buf.length > maxBytes) {
+              throw new Error(`Response exceeds safety limit (${buf.length} bytes > ${maxBytes} bytes).`);
+            }
+            if (selected) {
+              this.proxyPool.recordSuccess(selected.node.id, 0);
+            }
+            return buf.toString('utf8');
+          } finally {
+            clearTimeout(timeoutId);
+          }
+        }
+        throw new Error('Too many HTTP redirects while fetching release metadata.');
+      } catch (err) {
+        if (selected && attempt + 1 < maxAttempts) {
+          this.proxyPool.recordFailure(selected.node.id, err instanceof Error ? err.message : String(err));
+          excludedNodeIds.add(selected.node.id);
+          continue;
+        }
+        throw new Error(scrubProxyCredentialsFromText(formatReadableNetworkError(err)));
+      }
+    }
+
+    throw new Error('Failed to fetch release metadata after proxy failover.');
+  }
+
+  private async fetchReleaseMetadataViaWebFallback(targetTag?: string): Promise<GithubReleasePayload> {
+    let tagName = targetTag?.trim() || '';
+
+    if (!tagName) {
+      const latestWebUrl = `${this.webBaseUrl}/${this.repo}/releases/latest`;
+      if (!isAllowedDownloadUrl(latestWebUrl, this.allowLocalhost)) {
+        throw new Error(`Blocked untrusted release URL: ${scrubProxyCredentialsFromText(latestWebUrl)}`);
+      }
+      const proxyConfig = await this.resolveProxyConfig(latestWebUrl);
+      const selected = proxyConfig.proxyEnabled ? this.proxyPool.selectNode(proxyConfig) : null;
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 15_000);
+      try {
+        const resp = await this.fetchFn(latestWebUrl, {
+          method: 'GET',
+          redirect: 'manual',
+          signal: controller.signal,
+          headers: {
+            'User-Agent': `agy-colab/${this.currentVersion}`,
+          },
+          ...(selected && !isLocalhostUrl(latestWebUrl) ? { dispatcher: selected.dispatcher } : {}),
+        });
+        const loc = resp.headers.get('location');
+        await resp.body?.cancel().catch(() => {});
+        if (resp.status < 300 || resp.status >= 400 || !loc) {
+          throw new Error(
+            `GitHub API rate limit reached and web fallback (${latestWebUrl}) returned HTTP ${resp.status}.`
+          );
+        }
+        const resolvedLoc = new URL(loc, latestWebUrl).href;
+        if (!isAllowedDownloadUrl(resolvedLoc, this.allowLocalhost)) {
+          throw new Error(`Blocked untrusted release redirect: ${scrubProxyCredentialsFromText(resolvedLoc)}`);
+        }
+        const tagMatch = resolvedLoc.match(/\/releases\/tag\/([^/?#]+)$/);
+        if (!tagMatch) {
+          throw new Error('Unable to parse release tag from GitHub latest release redirect.');
+        }
+        tagName = decodeURIComponent(tagMatch[1]);
+      } finally {
+        clearTimeout(timeoutId);
+      }
+    }
+
+    const encodedTag = encodeURIComponent(tagName);
+    const sumsUrl = `${this.webBaseUrl}/${this.repo}/releases/download/${encodedTag}/SHA256SUMS.txt`;
+    const sumsText = await this.fetchTextWithRedirects(sumsUrl, 256 * 1024);
+    const sums = parseSha256Sums(sumsText);
+    if (sums.size === 0) {
+      throw new Error(`Release ${tagName} SHA256SUMS.txt contained no valid checksum entries.`);
+    }
+
+    const assets: GithubReleaseAsset[] = [];
+    for (const [fileName, sha] of sums.entries()) {
+      assets.push({
+        name: fileName,
+        browser_download_url: `${this.webBaseUrl}/${this.repo}/releases/download/${encodedTag}/${encodeURIComponent(fileName)}`,
+        size: 0,
+        digest: `sha256:${sha}`,
+      });
+    }
+    assets.push({
+      name: 'SHA256SUMS.txt',
+      browser_download_url: sumsUrl,
+      size: Buffer.byteLength(sumsText, 'utf8'),
+    });
+
+    return {
+      tag_name: tagName,
+      name: `Colab GPU ${tagName}`,
+      html_url: `${this.webBaseUrl}/${this.repo}/releases/tag/${encodedTag}`,
+      published_at: null,
+      body: '',
+      assets,
+    };
+  }
+
   private async fetchReleaseMetadata(targetTag?: string): Promise<GithubReleasePayload> {
     const cleanTag = targetTag?.trim();
     const url = cleanTag
       ? `${this.apiBaseUrl}/repos/${this.repo}/releases/tags/${encodeURIComponent(cleanTag)}`
       : `${this.apiBaseUrl}/repos/${this.repo}/releases/latest`;
+
+    const headers: Record<string, string> = {
+      Accept: 'application/vnd.github+json',
+      'User-Agent': `agy-colab/${this.currentVersion}`,
+      'X-GitHub-Api-Version': '2022-11-28',
+    };
+    const ghToken = (
+      process.env.AGY_COLAB_GITHUB_TOKEN ||
+      process.env.GITHUB_TOKEN ||
+      process.env.GH_TOKEN ||
+      ''
+    ).trim();
+    if (ghToken && this.apiBaseUrl === DEFAULT_GITHUB_API_BASE) {
+      headers.Authorization = `Bearer ${ghToken}`;
+    }
 
     const proxyConfig = await this.resolveProxyConfig(url);
     const res = await httpRequest(url, {
@@ -910,11 +1088,7 @@ export class PluginUpdater {
       proxyConfig,
       proxyPool: this.proxyPool,
       fetchFn: this.fetchFn,
-      headers: {
-        Accept: 'application/vnd.github+json',
-        'User-Agent': `agy-colab/${this.currentVersion}`,
-        'X-GitHub-Api-Version': '2022-11-28',
-      },
+      headers,
     });
 
     if (res.status === 404) {
@@ -924,8 +1098,8 @@ export class PluginUpdater {
           : `No published GitHub Release found in ${this.repo}.`
       );
     }
-    if (res.status === 403 && /rate limit/i.test(res.text)) {
-      throw new Error('GitHub API rate limit reached. Try again later or update via CLI.');
+    if (res.status === 403 || res.status === 429) {
+      return this.fetchReleaseMetadataViaWebFallback(cleanTag);
     }
     if (!res.ok) {
       throw new Error(`GitHub Release API returned HTTP ${res.status} (${res.statusText || 'error'}).`);

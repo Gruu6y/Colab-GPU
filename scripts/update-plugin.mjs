@@ -21,6 +21,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const DEFAULT_REPO = 'Gruu6y/Colab-GPU';
 const DEFAULT_API_BASE = 'https://api.github.com';
+const DEFAULT_WEB_BASE = 'https://github.com';
 const MAX_ARCHIVE_BYTES = 50 * 1024 * 1024;
 const MANAGED_ENTRIES = [
   'plugin.json',
@@ -632,6 +633,112 @@ async function downloadToFile(url, destPath, client, allowLocalhost, maxBytes = 
   throw new Error('Too many redirects while downloading release asset.');
 }
 
+async function fetchTextWithRedirects(url, client, allowLocalhost, maxBytes = 256 * 1024) {
+  if (!isAllowedDownloadUrl(url, allowLocalhost)) {
+    throw new Error(`Blocked untrusted URL: ${scrubProxyText(url)}`);
+  }
+  let currentUrl = url;
+  for (let hops = 0; hops <= 5; hops += 1) {
+    const useDispatcher = client.dispatcher && !isLocalhostUrl(currentUrl) ? client.dispatcher : undefined;
+    const resp = await client.fetchImpl(currentUrl, {
+      method: 'GET',
+      redirect: 'manual',
+      headers: {
+        'User-Agent': 'agy-colab-updater/1',
+        Accept: 'text/plain, */*',
+      },
+      ...(useDispatcher ? { dispatcher: useDispatcher } : {}),
+    });
+
+    if (resp.status >= 300 && resp.status < 400) {
+      const loc = resp.headers.get('location');
+      await resp.body?.cancel().catch(() => {});
+      if (!loc) throw new Error(`HTTP ${resp.status} redirect missing Location header.`);
+      const nextUrl = new URL(loc, currentUrl).href;
+      if (!isAllowedRedirectUrl(nextUrl, allowLocalhost)) {
+        throw new Error(`Blocked insecure redirect URL: ${scrubProxyText(nextUrl)}`);
+      }
+      currentUrl = nextUrl;
+      continue;
+    }
+
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
+      throw new Error(`Request failed with HTTP ${resp.status}`);
+    }
+
+    const buf = Buffer.from(await resp.arrayBuffer());
+    if (buf.length > maxBytes) {
+      throw new Error(`Downloaded response exceeds safety limit (${buf.length} bytes > ${maxBytes} bytes).`);
+    }
+    return buf.toString('utf8');
+  }
+  throw new Error('Too many redirects while fetching release metadata.');
+}
+
+async function fetchReleaseViaWebFallback({ repo, webBase, targetTag, client, allowLocalhost, installedVersion }) {
+  let tagName = (targetTag || '').trim();
+  if (!tagName) {
+    const latestWebUrl = `${webBase}/${repo}/releases/latest`;
+    if (!isAllowedDownloadUrl(latestWebUrl, allowLocalhost)) {
+      throw new Error(`Blocked untrusted release URL: ${scrubProxyText(latestWebUrl)}`);
+    }
+    const useDispatcher = client.dispatcher && !isLocalhostUrl(latestWebUrl) ? client.dispatcher : undefined;
+    const resp = await client.fetchImpl(latestWebUrl, {
+      method: 'GET',
+      redirect: 'manual',
+      headers: { 'User-Agent': `agy-colab-updater/${installedVersion}` },
+      ...(useDispatcher ? { dispatcher: useDispatcher } : {}),
+    });
+    const loc = resp.headers.get('location');
+    await resp.body?.cancel().catch(() => {});
+    if (resp.status < 300 || resp.status >= 400 || !loc) {
+      throw new Error(`GitHub API rate limited and web fallback (${latestWebUrl}) returned HTTP ${resp.status}.`);
+    }
+    const resolvedLoc = new URL(loc, latestWebUrl).href;
+    if (!isAllowedDownloadUrl(resolvedLoc, allowLocalhost)) {
+      throw new Error(`Blocked untrusted release redirect: ${scrubProxyText(resolvedLoc)}`);
+    }
+    const match = resolvedLoc.match(/\/releases\/tag\/([^/?#]+)$/);
+    if (!match) {
+      throw new Error('Unable to parse release tag from GitHub latest release redirect.');
+    }
+    tagName = decodeURIComponent(match[1]);
+  }
+
+  const encodedTag = encodeURIComponent(tagName);
+  const sumsUrl = `${webBase}/${repo}/releases/download/${encodedTag}/SHA256SUMS.txt`;
+  const sumsText = await fetchTextWithRedirects(sumsUrl, client, allowLocalhost, 256 * 1024);
+  const sums = parseSha256Sums(sumsText);
+  if (sums.size === 0) {
+    throw new Error(`Release ${tagName} SHA256SUMS.txt contained no valid checksum entries.`);
+  }
+
+  const assets = [];
+  for (const [fileName, sha] of sums.entries()) {
+    assets.push({
+      name: fileName,
+      browser_download_url: `${webBase}/${repo}/releases/download/${encodedTag}/${encodeURIComponent(fileName)}`,
+      size: 0,
+      digest: `sha256:${sha}`,
+    });
+  }
+  assets.push({
+    name: 'SHA256SUMS.txt',
+    browser_download_url: sumsUrl,
+    size: Buffer.byteLength(sumsText, 'utf8'),
+  });
+
+  return {
+    tag_name: tagName,
+    name: `Colab GPU ${tagName}`,
+    html_url: `${webBase}/${repo}/releases/tag/${encodedTag}`,
+    published_at: null,
+    body: '',
+    assets,
+  };
+}
+
 function parseCliArgs(argv) {
   const opts = {
     check: false,
@@ -644,6 +751,7 @@ function parseCliArgs(argv) {
     proxy: '',
     repo: (process.env.AGY_COLAB_UPDATE_REPO || '').trim() || DEFAULT_REPO,
     apiBase: (process.env.AGY_COLAB_UPDATE_API_BASE || '').trim() || DEFAULT_API_BASE,
+    webBase: (process.env.AGY_COLAB_UPDATE_WEB_BASE || '').trim() || '',
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -669,11 +777,14 @@ function parseCliArgs(argv) {
     else if (arg.startsWith('--repo=')) opts.repo = arg.slice('--repo='.length).trim();
     else if (arg === '--api-base') opts.apiBase = nextValue();
     else if (arg.startsWith('--api-base=')) opts.apiBase = arg.slice('--api-base='.length).trim();
+    else if (arg === '--web-base') opts.webBase = nextValue();
+    else if (arg.startsWith('--web-base=')) opts.webBase = arg.slice('--web-base='.length).trim();
     else throw new Error(`Unknown option: ${arg}`);
   }
 
   opts.targetDir = path.resolve(opts.targetDir);
   opts.apiBase = opts.apiBase.replace(/\/+$/, '');
+  opts.webBase = opts.webBase.replace(/\/+$/, '');
   return opts;
 }
 
@@ -694,6 +805,7 @@ export async function runCliUpdate(options) {
   const repo = options.repo || DEFAULT_REPO;
   const apiBase = (options.apiBase || DEFAULT_API_BASE).replace(/\/+$/, '');
   const allowLocalhost = isLocalhostUrl(apiBase);
+  const webBase = (options.webBase || (allowLocalhost ? apiBase : DEFAULT_WEB_BASE)).replace(/\/+$/, '');
 
   const releaseUrl = options.version
     ? `${apiBase}/repos/${repo}/releases/tags/${encodeURIComponent(options.version)}`
@@ -710,20 +822,44 @@ export async function runCliUpdate(options) {
   const client = await createHttpClient(effectiveProxy, targetDir);
   try {
     const useDispatcher = client.dispatcher && !isLocalhostUrl(releaseUrl) ? client.dispatcher : undefined;
+    const apiHeaders = {
+      Accept: 'application/vnd.github+json',
+      'User-Agent': `agy-colab-updater/${installedVersion}`,
+      'X-GitHub-Api-Version': '2022-11-28',
+    };
+    const ghToken = (
+      process.env.AGY_COLAB_GITHUB_TOKEN ||
+      process.env.GITHUB_TOKEN ||
+      process.env.GH_TOKEN ||
+      ''
+    ).trim();
+    if (ghToken && apiBase === DEFAULT_API_BASE) {
+      apiHeaders.Authorization = `Bearer ${ghToken}`;
+    }
+
     const resp = await client.fetchImpl(releaseUrl, {
       method: 'GET',
-      headers: {
-        Accept: 'application/vnd.github+json',
-        'User-Agent': `agy-colab-updater/${installedVersion}`,
-        'X-GitHub-Api-Version': '2022-11-28',
-      },
+      headers: apiHeaders,
       ...(useDispatcher ? { dispatcher: useDispatcher } : {}),
     });
 
-    if (!resp.ok) {
+    let release;
+    if (resp.status === 403 || resp.status === 429) {
+      await resp.body?.cancel().catch(() => {});
+      release = await fetchReleaseViaWebFallback({
+        repo,
+        webBase,
+        targetTag: options.version,
+        client,
+        allowLocalhost,
+        installedVersion,
+      });
+    } else if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
       throw new Error(`GitHub Release API returned HTTP ${resp.status} for ${releaseUrl}`);
+    } else {
+      release = await resp.json();
     }
-    const release = await resp.json();
     const targetVersion = cleanVersion(release.tag_name || '');
     if (!targetVersion) {
       throw new Error('Release metadata missing tag_name.');
@@ -836,38 +972,38 @@ if (isDirectExecution()) {
           'Options:',
           '  --check               Check for updates without modifying files',
           `  --target <dir>        Override install target (default: ${defaultTargetDir})`,
-          '  --version <tag>       Install a specific release tag (e.g. v1.1.0)',
+          '  --version <tag>       Install a specific release tag (e.g. v1.1.1)',
           '  --force               Reinstall even if already at the target version',
           '  --proxy <url>         Explicit HTTP/HTTPS proxy URL',
           '  --no-proxy            Disable automatic proxy detection',
           `  --repo <owner/name>   Override GitHub repository (default: ${DEFAULT_REPO})`,
           '  --api-base <url>      Override GitHub API base URL',
+          '  --web-base <url>      Override GitHub web base URL (rate-limit fallback)',
           '  --json                Output JSON result',
           '  -h, --help            Show this help message',
         ].join('\n')
       );
-      process.exit(0);
-    }
-
-    const res = await runCliUpdate(opts);
-    if (opts.json) {
-      console.log(JSON.stringify(res, null, 2));
-    } else if (opts.check) {
-      console.log(`[agy-colab] Installed: v${res.currentVersion} | Latest: v${res.latestVersion} (${res.releaseTag})`);
-      console.log(
-        res.updateAvailable
-          ? `[agy-colab] Update available! Run without --check to upgrade ${res.targetDir}`
-          : `[agy-colab] Already up to date.`
-      );
-    } else if (res.updated) {
-      console.log(`[agy-colab] ${res.message}`);
-      console.log(`[agy-colab] Verified SHA-256: ${res.sha256}`);
-      console.log('[agy-colab] Toggle agy-colab off/on in Antigravity Plugins Manager (or reload window) to activate.');
     } else {
-      console.log(`[agy-colab] ${res.message}`);
+      const res = await runCliUpdate(opts);
+      if (opts.json) {
+        console.log(JSON.stringify(res, null, 2));
+      } else if (opts.check) {
+        console.log(`[agy-colab] Installed: v${res.currentVersion} | Latest: v${res.latestVersion} (${res.releaseTag})`);
+        console.log(
+          res.updateAvailable
+            ? `[agy-colab] Update available! Run without --check to upgrade ${res.targetDir}`
+            : `[agy-colab] Already up to date.`
+        );
+      } else if (res.updated) {
+        console.log(`[agy-colab] ${res.message}`);
+        console.log(`[agy-colab] Verified SHA-256: ${res.sha256}`);
+        console.log('[agy-colab] Toggle agy-colab off/on in Antigravity Plugins Manager (or reload window) to activate.');
+      } else {
+        console.log(`[agy-colab] ${res.message}`);
+      }
     }
   } catch (err) {
     console.error(`[agy-colab] Update error: ${scrubProxyText(err instanceof Error ? err.message : String(err))}`);
-    process.exit(1);
+    process.exitCode = 1;
   }
 }
