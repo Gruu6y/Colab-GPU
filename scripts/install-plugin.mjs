@@ -10,7 +10,16 @@ export const defaultTargetDir = path.join(os.homedir(), '.gemini', 'config', 'pl
 const MAX_UI_BYTES = 10 * 1024 * 1024;
 const MANAGED_FILES = ['plugin.json', 'mcp_config.json'];
 const MANAGED_DIRS = ['assets', 'dist', 'skills'];
-const MANAGED_TOP_LEVEL = new Set([...MANAGED_FILES, ...MANAGED_DIRS, 'node_modules']);
+const MANAGED_TOP_LEVEL = new Set([
+  ...MANAGED_FILES,
+  ...MANAGED_DIRS,
+  'node_modules',
+  'LICENSE',
+  'NOTICE',
+  'THIRD_PARTY_NOTICES.md',
+  'install-portable.mjs',
+  'update-plugin.mjs',
+]);
 
 function parseCliArgs(argv) {
   let targetDir = (process.env.AGY_COLAB_INSTALL_DIR || '').trim() || defaultTargetDir;

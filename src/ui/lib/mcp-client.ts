@@ -10,6 +10,8 @@ import type {
   ProxyNodeConfig,
   ProxyPoolSnapshot,
   ProxyPoolStrategy,
+  UpdateApplyResult,
+  UpdateCheckResult,
 } from '../types';
 
 export const EXPECTED_PROTOCOL_VERSION = 3;
@@ -93,7 +95,7 @@ class McpBridgeClient {
         await oldApp.close().catch(() => {});
       }
 
-      const app = new App({ name: 'Colab GPU', version: '1.0.0' }, {});
+      const app = new App({ name: 'Colab GPU', version: '1.1.0' }, {});
 
       app.ontoolresult = (result) => {
         const sc = result?.structuredContent as Partial<DashboardSnapshot> | undefined;
@@ -266,6 +268,39 @@ class McpBridgeClient {
           getCurrentLocale() === 'en'
             ? 'Backend server not yet reloaded (proxy pool probe unavailable). Toggle agy-colab off/on in Plugins Manager.'
             : '后端进程尚未重载（不支持代理池全池测速），请重载 agy-colab 插件后重试'
+        );
+      }
+      throw err;
+    }
+  }
+
+  async checkUpdate(force = false): Promise<UpdateCheckResult> {
+    try {
+      return await this.callTool<UpdateCheckResult>('app_check_update', { force });
+    } catch (err) {
+      if (isUnknownToolError(err)) {
+        throw new Error(
+          getCurrentLocale() === 'en'
+            ? 'Backend server not yet reloaded (plugin updater unavailable). Toggle agy-colab off/on in Plugins Manager.'
+            : '后端进程尚未重载（暂不支持内置更新检查），请在 Plugins Manager 重载 agy-colab 后重试'
+        );
+      }
+      throw err;
+    }
+  }
+
+  async applyUpdate(args: { targetTag?: string; force?: boolean } = {}): Promise<UpdateApplyResult> {
+    try {
+      return await this.callTool<UpdateApplyResult>(
+        'app_apply_update',
+        args as Record<string, unknown>
+      );
+    } catch (err) {
+      if (isUnknownToolError(err)) {
+        throw new Error(
+          getCurrentLocale() === 'en'
+            ? 'Backend server not yet reloaded (plugin updater unavailable). Toggle agy-colab off/on in Plugins Manager.'
+            : '后端进程尚未重载（暂不支持内置一键更新），请在 Plugins Manager 重载 agy-colab 后重试'
         );
       }
       throw err;

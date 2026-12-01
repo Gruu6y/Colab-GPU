@@ -1972,3 +1972,116 @@ button {
   outline: 2px solid var(--st-race);
   outline-offset: -1px;
 }
+
+/* Plugin Self-Updater UI */
+.update-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--bg-2);
+  color: var(--text-1);
+  transition: border-color 0.12s, background-color 0.12s;
+  white-space: nowrap;
+}
+
+.update-pill.available {
+  border-color: rgba(14, 165, 233, 0.45);
+  background: var(--st-race-bg);
+  color: var(--st-race);
+}
+
+.update-pill.available:hover {
+  border-color: var(--st-race);
+}
+
+.update-pill.applied {
+  border-color: rgba(16, 185, 129, 0.45);
+  background: var(--st-idle-bg);
+  color: var(--st-idle);
+}
+
+.update-pill.applied:hover {
+  border-color: var(--st-idle);
+}
+
+.tab-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--st-race);
+  margin-left: 5px;
+  vertical-align: middle;
+}
+
+.tab-dot.ok {
+  background: var(--st-idle);
+}
+
+.update-summary-card {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-0);
+}
+
+.update-summary-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.update-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  font-size: 11.5px;
+}
+
+@media (max-width: 480px) {
+  .update-meta-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.update-meta-label {
+  display: block;
+  font-size: 11px;
+  color: var(--text-3);
+  margin-bottom: 2px;
+}
+
+.update-meta-value {
+  display: block;
+  color: var(--text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.update-notes-box {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-0);
+  color: var(--text-2);
+  font-family: var(--font-ui);
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 180px;
+  overflow-y: auto;
+}

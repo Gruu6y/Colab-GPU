@@ -12,10 +12,27 @@ import { DashboardCache } from './state/dashboard-cache.js';
 import { PluginStore } from './state/store.js';
 import { registerAgentTools } from './tools/agent-tools.js';
 import { registerAppOnlyTools } from './tools/app-tools.js';
+import { PluginUpdater } from './updater/updater.js';
 
 const APP_URI = 'ui://agy-colab/panel.html';
 const SERVER_ENTRY_PATH = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(SERVER_ENTRY_PATH);
+const PLUGIN_ROOT = path.resolve(__dirname, '..');
+
+function resolveBootVersion(fallback: string): string {
+  try {
+    const manifestPath = path.join(PLUGIN_ROOT, 'plugin.json');
+    if (fs.existsSync(manifestPath)) {
+      const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as { version?: unknown };
+      if (typeof parsed.version === 'string' && parsed.version.trim()) {
+        return parsed.version.trim();
+      }
+    }
+  } catch {
+    // ignore and use compiled fallback
+  }
+  return fallback;
+}
 
 function computeServerBuildId(filePath = SERVER_ENTRY_PATH): string {
   try {
@@ -64,6 +81,12 @@ async function main(): Promise<void> {
   const api = new ColabApiClient(store, auth);
   const cache = new DashboardCache();
   const racer = new RaceManager(store, api, cache);
+  const updater = new PluginUpdater({
+    pluginRoot: PLUGIN_ROOT,
+    currentVersion: resolveBootVersion('1.1.0'),
+    store,
+    racer,
+  });
 
   let shuttingDown = false;
   const gracefulShutdown = async (reason: string): Promise<void> => {
@@ -99,7 +122,7 @@ async function main(): Promise<void> {
   const server = new McpServer(
     {
       name: 'agy-colab',
-      version: '1.0.0',
+      version: '1.1.0',
     },
     {
       capabilities: {
@@ -132,8 +155,8 @@ async function main(): Promise<void> {
     })
   );
 
-  registerAgentTools(server, APP_URI, store, auth, api, cache, racer, SERVER_BOOT_BUILD_ID);
-  registerAppOnlyTools(server, APP_URI, store, auth, api, cache, racer, SERVER_BOOT_BUILD_ID);
+  registerAgentTools(server, APP_URI, store, auth, api, cache, racer, SERVER_BOOT_BUILD_ID, updater);
+  registerAppOnlyTools(server, APP_URI, store, auth, api, cache, racer, SERVER_BOOT_BUILD_ID, updater);
 
   const transport = new StdioServerTransport();
   await server.connect(transport);

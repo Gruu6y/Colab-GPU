@@ -6,6 +6,7 @@ import type {
   DashboardAlert,
   ProxyPoolSnapshot,
   ProxyPoolStrategy,
+  UpdateCheckResult,
 } from '../types';
 
 interface StatusBeaconProps {
@@ -14,6 +15,7 @@ interface StatusBeaconProps {
   loading: boolean;
   backgroundSyncing?: boolean;
   backendStale?: boolean;
+  updateInfo?: UpdateCheckResult | null;
   fetchedAt?: string;
   syncSummary?: {
     freshCount: number;
@@ -42,6 +44,7 @@ interface StatusBeaconProps {
   onRefresh: () => void;
   onToggleRacer: () => void;
   onOpenSettings: () => void;
+  onOpenUpdateTab?: () => void;
   onEmergencyStopAlert: (alert: DashboardAlert) => void;
 }
 
@@ -73,6 +76,7 @@ export const StatusBeacon: React.FC<StatusBeaconProps> = ({
   loading,
   backgroundSyncing = false,
   backendStale = false,
+  updateInfo = null,
   fetchedAt,
   syncSummary,
   pollIntervalSec,
@@ -89,6 +93,7 @@ export const StatusBeacon: React.FC<StatusBeaconProps> = ({
   onRefresh,
   onToggleRacer,
   onOpenSettings,
+  onOpenUpdateTab,
   onEmergencyStopAlert,
 }) => {
   const { isEn, toggleLocale, pick } = useI18n();
@@ -269,16 +274,44 @@ export const StatusBeacon: React.FC<StatusBeaconProps> = ({
             </span>
           )}
 
-          {backendStale && (
-            <span
-              className="badge run"
+          {updateInfo?.restartRequired && updateInfo.appliedVersion ? (
+            <button
+              type="button"
+              className="update-pill applied tabular"
+              onClick={onOpenUpdateTab || onOpenSettings}
               title={pick(
-                '插件前端已更新，但后台 MCP 进程仍为旧版；请在 Plugins Manager 关闭再开启 agy-colab（或重载窗口）以启用最新能力',
-                'UI bundle updated on disk while host MCP server process is older. Toggle agy-colab off/on in Plugins Manager to reload.'
+                `已下载并安装 v${updateInfo.appliedVersion}，请在 Plugins Manager 关闭再开启 agy-colab 生效`,
+                `Installed v${updateInfo.appliedVersion} on disk. Toggle agy-colab off/on in Plugins Manager to activate.`
               )}
             >
-              {pick('后端待重载', 'Reload Needed')}
-            </span>
+              {isEn
+                ? `✓ v${updateInfo.appliedVersion} · Reload`
+                : `✓ v${updateInfo.appliedVersion} · 请重载`}
+            </button>
+          ) : updateInfo?.updateAvailable && updateInfo.latestVersion ? (
+            <button
+              type="button"
+              className="update-pill available tabular"
+              onClick={onOpenUpdateTab || onOpenSettings}
+              title={pick(
+                `发现新版本 v${updateInfo.latestVersion}（当前 v${updateInfo.currentVersion}），点击查看并一键更新`,
+                `New version v${updateInfo.latestVersion} available (current v${updateInfo.currentVersion}). Click to review & update.`
+              )}
+            >
+              {`⬆ v${updateInfo.latestVersion}`}
+            </button>
+          ) : (
+            backendStale && (
+              <span
+                className="badge run"
+                title={pick(
+                  '插件前端已更新，但后台 MCP 进程仍为旧版；请在 Plugins Manager 关闭再开启 agy-colab（或重载窗口）以启用最新能力',
+                  'UI bundle updated on disk while host MCP server process is older. Toggle agy-colab off/on in Plugins Manager to reload.'
+                )}
+              >
+                {pick('后端待重载', 'Reload Needed')}
+              </span>
+            )
           )}
 
           <button

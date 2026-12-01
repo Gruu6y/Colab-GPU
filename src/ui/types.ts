@@ -159,6 +159,8 @@ export interface DashboardAlert {
 export interface DashboardSnapshot {
   protocolVersion?: number;
   serverBuildId?: string;
+  pluginVersion?: string;
+  updatePendingVersion?: string | null;
   proxyPoolStatus?: ProxyPoolSnapshot | null;
   mode: UiMode;
   config: PluginConfig;
@@ -269,4 +271,45 @@ export interface ProxyConnectivityReport {
     latencyMs: number;
     error?: string;
   }>;
+}
+
+export type PluginInstallMode = 'portable' | 'dev-link' | 'source-checkout' | 'unknown';
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string | null;
+  updateAvailable: boolean;
+  repo: string;
+  releaseTag: string | null;
+  releaseName: string | null;
+  releaseUrl: string | null;
+  publishedAt: string | null;
+  releaseNotes: string | null;
+  assetName: string | null;
+  assetSizeBytes: number | null;
+  hasChecksum: boolean;
+  installDir: string;
+  installMode: PluginInstallMode;
+  canAutoUpdate: boolean;
+  autoUpdateBlockedReason: string | null;
+  appliedVersion: string | null;
+  restartRequired: boolean;
+  checkedAt: string;
+  fromCache?: boolean;
+  error?: string | null;
+}
+
+export interface UpdateApplyResult {
+  updated: boolean;
+  fromVersion: string;
+  toVersion: string;
+  releaseTag: string;
+  releaseUrl: string | null;
+  assetName: string;
+  sha256: string;
+  installDir: string;
+  previousInstallMode: PluginInstallMode;
+  restartRequired: boolean;
+  appliedAt: string;
+  message: string;
 }

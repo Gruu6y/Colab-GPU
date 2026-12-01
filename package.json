@@ -1,6 +1,6 @@
 {
   "name": "agy-colab-plugin",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Colab GPU (agy-colab) — Fastest Colab GPU Racer on GitHub via Direct Google Colab API + Isolated PKCE OAuth, Multi-Exit Proxy Pool, Idle-Burn Watchdog & Bilingual EN/ZH Cockpit for Antigravity.",
   "license": "GPL-3.0-only",
   "author": "Gruu6y",
@@ -33,6 +33,7 @@
     "typecheck": "tsc --noEmit && tsc -p tsconfig.server.json --noEmit",
     "build": "npm run build:ui && npm run build:server",
     "install:plugin": "node scripts/install-plugin.mjs",
+    "update:plugin": "node scripts/update-plugin.mjs",
     "package:release": "node scripts/package-release.mjs",
     "version:check": "node scripts/check-version.mjs",
     "test:gates": "node --test tests/gates.test.mjs",

@@ -5,13 +5,15 @@ import type {
   AccountView,
   DiscoveredLegacyAccount,
   PluginConfig,
+  PluginInstallMode,
   ProxyNodeConfig,
   ProxyNodeHealth,
   ProxyPoolSnapshot,
   ProxyPoolStrategy,
+  UpdateCheckResult,
 } from '../types';
 
-export type SettingsModalTab = 'oauth' | 'import' | 'accounts' | 'proxy';
+export type SettingsModalTab = 'oauth' | 'import' | 'accounts' | 'proxy' | 'update';
 
 interface AuthProxyModalProps {
   open: boolean;
@@ -19,6 +21,13 @@ interface AuthProxyModalProps {
   config: PluginConfig;
   accounts: AccountView[];
   proxyPoolStatus?: ProxyPoolSnapshot | null;
+  pluginVersion?: string;
+  updateInfo?: UpdateCheckResult | null;
+  updateChecking?: boolean;
+  updateApplying?: boolean;
+  isRaceRunning?: boolean;
+  onCheckUpdate?: (force?: boolean) => Promise<void> | void;
+  onApplyUpdate?: (opts?: { force?: boolean }) => Promise<void> | void;
   onClose: () => void;
   onConfigUpdated: (next: PluginConfig) => void;
   onUpdateAccountNote: (accountId: string, note: string) => Promise<void> | void;
@@ -201,12 +210,38 @@ function resolveNodeHealthBadge(
   return { cls: 'muted', text: isEn ? 'Untested' : '未测速' };
 }
 
+function formatInstallModeLabel(mode: PluginInstallMode | undefined, isEn: boolean): string {
+  switch (mode) {
+    case 'portable':
+      return isEn ? 'Portable Bundle' : '便携版安装';
+    case 'dev-link':
+      return isEn ? 'Linked Dev Install' : '链接安装（可升级为便携版）';
+    case 'source-checkout':
+      return isEn ? 'Source Checkout' : '源码仓库模式';
+    default:
+      return isEn ? 'Unknown' : '未知模式';
+  }
+}
+
+function formatByteSize(bytes: number | null | undefined): string {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return '--';
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+  return `${(bytes / 1024).toFixed(1)} KiB`;
+}
+
 export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
   open,
   initialTab,
   config,
   accounts,
   proxyPoolStatus,
+  pluginVersion,
+  updateInfo = null,
+  updateChecking = false,
+  updateApplying = false,
+  isRaceRunning = false,
+  onCheckUpdate,
+  onApplyUpdate,
   onClose,
   onConfigUpdated,
   onUpdateAccountNote,
@@ -305,12 +340,19 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
     void scanLegacy();
   }, [open, tab]);
 
+  useEffect(() => {
+    if (!open || tab !== 'update') return;
+    if (!updateInfo && !updateChecking && onCheckUpdate && mcpClient.isHostConnected()) {
+      void onCheckUpdate(false);
+    }
+  }, [open, tab, updateInfo, updateChecking, onCheckUpdate]);
+
   // Escape key closes modal (cancelling inline rename/delete confirmation first)
   useEffect(() => {
     if (!open) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
-      if (busy || probingPool) return;
+      if (busy || probingPool || updateApplying) return;
       if (renamingId) {
         e.preventDefault();
         setRenamingId(null);
@@ -326,7 +368,7 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [open, busy, probingPool, renamingId, confirmDeleteId, onClose]);
+  }, [open, busy, probingPool, updateApplying, renamingId, confirmDeleteId, onClose]);
 
   const effectivePoolSnapshot = probedPool || proxyPoolStatus || null;
 
@@ -884,7 +926,7 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
     <div
       className="modal-backdrop"
       onClick={() => {
-        if (!busy && !probingPool) onClose();
+        if (!busy && !probingPool && !updateApplying) onClose();
       }}
     >
       <div
@@ -895,12 +937,12 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
       >
         <div className="panel-head" style={{ marginBottom: 0 }}>
           <div className="panel-title" style={{ fontSize: 14 }}>
-            {pick('账号登录 · 账号管理 · 代理池与护栏', 'Google OAuth · Account Manager · Proxy Pool & Guardrails')}
+            {pick('账号登录 · 账号管理 · 代理池 · 插件更新', 'Google OAuth · Accounts · Proxy Pool · Updates')}
           </div>
           <button
             type="button"
             className="btn"
-            disabled={busy || probingPool}
+            disabled={busy || probingPool || updateApplying}
             onClick={onClose}
           >
             {pick('✕ 关闭', '✕ Close')}
@@ -935,6 +977,16 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
             onClick={() => setTab('proxy')}
           >
             {pick('代理池与护栏', 'Proxy Pool & Guardrails')}
+          </button>
+          <button
+            type="button"
+            className={`tab-btn ${tab === 'update' ? 'active' : ''}`}
+            onClick={() => setTab('update')}
+          >
+            <span>{pick('⬆ 插件更新', '⬆ Updates')}</span>
+            {(updateInfo?.updateAvailable || updateInfo?.restartRequired) && (
+              <span className={`tab-dot ${updateInfo?.restartRequired ? 'ok' : ''}`} />
+            )}
           </button>
         </div>
 
@@ -1575,6 +1627,181 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
               >
                 {busy ? pick('保存中…', 'Saving…') : pick('保存配置', 'Save Settings')}
               </button>
+            </div>
+          </div>
+        )}
+
+        {tab === 'update' && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div className="update-summary-card">
+              <div className="update-summary-head">
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <strong style={{ fontSize: 13.5 }}>
+                    {pick('Colab GPU (agy-colab)', 'Colab GPU (agy-colab)')}
+                  </strong>
+                  <span className="badge tabular">
+                    {isEn
+                      ? `Running v${updateInfo?.currentVersion || pluginVersion || '--'}`
+                      : `当前运行 v${updateInfo?.currentVersion || pluginVersion || '--'}`}
+                  </span>
+                  {updateInfo?.restartRequired && updateInfo.appliedVersion ? (
+                    <span className="badge ok tabular">
+                      {isEn
+                        ? `✓ Installed v${updateInfo.appliedVersion} · Reload Required`
+                        : `✓ 已安装 v${updateInfo.appliedVersion} · 待重载`}
+                    </span>
+                  ) : updateInfo?.updateAvailable && updateInfo.latestVersion ? (
+                    <span className="badge race tabular">
+                      {isEn
+                        ? `⬆ Update Ready: v${updateInfo.latestVersion}`
+                        : `⬆ 发现新版 v${updateInfo.latestVersion}`}
+                    </span>
+                  ) : updateInfo && !updateInfo.error && updateInfo.latestVersion ? (
+                    <span className="badge ok">
+                      {pick('✓ 已是最新版本', '✓ Up to date')}
+                    </span>
+                  ) : null}
+                </div>
+
+                {updateInfo?.installMode && (
+                  <span className="badge">
+                    {formatInstallModeLabel(updateInfo.installMode, isEn)}
+                  </span>
+                )}
+              </div>
+
+              <div className="update-meta-grid tabular">
+                <div>
+                  <span className="update-meta-label">{pick('最新发行版', 'Latest Release')}</span>
+                  <span className="update-meta-value">
+                    {updateInfo?.latestVersion
+                      ? `v${updateInfo.latestVersion}${updateInfo.publishedAt ? ` (${updateInfo.publishedAt.slice(0, 10)})` : ''}`
+                      : updateChecking
+                        ? pick('检查中…', 'Checking…')
+                        : '--'}
+                  </span>
+                </div>
+                <div>
+                  <span className="update-meta-label">{pick('发行包 & 校验', 'Asset & Integrity')}</span>
+                  <span className="update-meta-value mono">
+                    {updateInfo?.assetName
+                      ? `${updateInfo.assetName} (${formatByteSize(updateInfo.assetSizeBytes)})${updateInfo.hasChecksum ? ' · SHA-256 ✓' : ''}`
+                      : '--'}
+                  </span>
+                </div>
+                {updateInfo?.installDir && (
+                  <div style={{ gridColumn: '1 / -1' }}>
+                    <span className="update-meta-label">{pick('安装目录', 'Install Directory')}</span>
+                    <span className="update-meta-value mono" title={updateInfo.installDir}>
+                      {updateInfo.installDir}
+                    </span>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {updateInfo?.restartRequired && updateInfo.appliedVersion && (
+              <div
+                className="badge ok"
+                style={{ padding: '8px 10px', borderRadius: 6, whiteSpace: 'normal', lineHeight: 1.5 }}
+                role="status"
+              >
+                {isEn
+                  ? `v${updateInfo.appliedVersion} has been verified (SHA-256) and installed to disk. Toggle agy-colab off and back on in Antigravity Plugins Manager (or reload the window) to activate the new server. All accounts & settings in plugin_data are preserved.`
+                  : `v${updateInfo.appliedVersion} 已通过 SHA-256 校验并写入插件目录。请在 Antigravity Plugins Manager 中关闭再开启 agy-colab（或重载窗口）即可生效；plugin_data 中的账号凭据与配置均完整保留。`}
+              </div>
+            )}
+
+            {updateInfo?.error && (
+              <div
+                className="badge crit"
+                style={{ padding: '7px 10px', borderRadius: 6, whiteSpace: 'normal', lineHeight: 1.45 }}
+                role="alert"
+              >
+                {pick(`检查更新失败：${updateInfo.error}`, `Update check failed: ${updateInfo.error}`)}
+              </div>
+            )}
+
+            {updateInfo && !updateInfo.canAutoUpdate && updateInfo.autoUpdateBlockedReason && (
+              <div
+                className="badge run"
+                style={{ padding: '7px 10px', borderRadius: 6, whiteSpace: 'normal', lineHeight: 1.45 }}
+              >
+                {updateInfo.installMode === 'source-checkout'
+                  ? pick(
+                      '当前处于源码仓库目录模式（检测到 .git 或 src/），已锁定禁止覆盖源码。请使用 git pull && npm run build 更新，或通过便携版安装后启用面板一键更新。',
+                      updateInfo.autoUpdateBlockedReason
+                    )
+                  : updateInfo.autoUpdateBlockedReason}
+              </div>
+            )}
+
+            {isRaceRunning && updateInfo?.updateAvailable && updateInfo.canAutoUpdate && (
+              <div
+                className="badge run"
+                style={{ padding: '7px 10px', borderRadius: 6, whiteSpace: 'normal' }}
+              >
+                {pick(
+                  '当前有抢卡任务正在运行，请先停止抢卡后再执行一键更新。',
+                  'A GPU race is currently running. Stop the race before applying an update.'
+                )}
+              </div>
+            )}
+
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={updateChecking || updateApplying}
+                  onClick={() => void onCheckUpdate?.(true)}
+                >
+                  {updateChecking ? pick('检查中…', 'Checking…') : pick('↻ 立即检查更新', '↻ Check for Updates')}
+                </button>
+                {updateInfo?.releaseUrl && (
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={updateApplying}
+                    onClick={() => void mcpClient.openExternalUrl(updateInfo.releaseUrl!)}
+                  >
+                    {pick('GitHub Release ↗', 'View Release ↗')}
+                  </button>
+                )}
+              </div>
+
+              {updateInfo?.updateAvailable && updateInfo.canAutoUpdate && !updateInfo.restartRequired && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={updateChecking || updateApplying || isRaceRunning}
+                  onClick={() => void onApplyUpdate?.()}
+                >
+                  {updateApplying
+                    ? pick('正在下载并校验更新…', 'Downloading & Verifying…')
+                    : isEn
+                      ? `⬇ Update to v${updateInfo.latestVersion}`
+                      : `⬇ 一键更新到 v${updateInfo.latestVersion}`}
+                </button>
+              )}
+            </div>
+
+            {updateInfo?.releaseNotes && (
+              <div className="field">
+                <label>
+                  {isEn
+                    ? `Release Notes (${updateInfo.releaseTag || updateInfo.latestVersion})`
+                    : `版本更新说明（${updateInfo.releaseTag || updateInfo.latestVersion}）`}
+                </label>
+                <pre className="update-notes-box">{updateInfo.releaseNotes}</pre>
+              </div>
+            )}
+
+            <div className="field-hint">
+              {pick(
+                '安全说明：更新仅从 GitHub Releases 下载便携包并强制校验 SHA256SUMS.txt，替换失败自动回滚，全程不修改 ~/.gemini/antigravity/plugin_data/agy-colab 中的账号、余额账本与代理配置。',
+                'Safety: Updates download verified portable bundles from GitHub Releases with mandatory SHA256SUMS.txt checks and automatic rollback on error. Accounts, ledger, and settings in plugin_data are never touched.'
+              )}
             </div>
           </div>
         )}

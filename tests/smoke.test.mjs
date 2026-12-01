@@ -112,6 +112,12 @@ test('MCP stdio server initializes, serves ui:// resource, and enforces visibili
     assert.ok(byName.app_add_balance_batch, 'app_add_balance_batch must exist');
     assert.deepEqual(byName.app_add_balance_batch._meta?.ui?.visibility, ['app']);
 
+    assert.ok(byName.app_check_update, 'app_check_update must exist');
+    assert.deepEqual(byName.app_check_update._meta?.ui?.visibility, ['app']);
+
+    assert.ok(byName.app_apply_update, 'app_apply_update must exist');
+    assert.deepEqual(byName.app_apply_update._meta?.ui?.visibility, ['app']);
+
     assert.ok(byName.colab_refresh_card_token, 'colab_refresh_card_token must exist');
     assert.equal(byName.colab_refresh_card_token._meta?.ui?.visibility, undefined, 'colab_refresh_card_token must be model-visible');
 
@@ -141,6 +147,7 @@ test('MCP stdio server initializes, serves ui:// resource, and enforces visibili
     assert.equal(dashRes.structuredContent.mode, 'live');
     assert.equal(dashRes.structuredContent.protocolVersion, 3);
     assert.equal(dashRes.structuredContent.serverBuildId, diskBuildId);
+    assert.ok(typeof dashRes.structuredContent.pluginVersion === 'string' && dashRes.structuredContent.pluginVersion.length > 0);
     assert.ok(dashRes.structuredContent.proxyPoolStatus);
 
     const refreshRes = await client.request('tools/call', { name: 'app_refresh_dashboard', arguments: {} });
