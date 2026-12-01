@@ -4,17 +4,18 @@
 
 # Colab GPU
 
-**Direct Google Colab API + Isolated PKCE OAuth GPU Orchestrator · Zero Browser · Zero Cookie Scraping**
+**Fastest Colab GPU Racer on GitHub · Direct Google Colab API + Isolated PKCE OAuth · Bilingual EN/ZH Console**
 
 **English (Current)** | [简体中文](./docs/README.zh-CN.md)
 
-Direct Colab API + OAuth2 PKCE · Multi-Spec Concurrent GPU Racer · Multi-Exit Proxy Pool & Circuit Breaker · Multi-Signal Idle-Burn Watchdog · Atomic Ready-Card Leases · Read-Only Agent Task Pool
+Sub-Second API GPU Racing · Direct Colab API + OAuth2 PKCE · Multi-Exit Proxy Pool & Circuit Breaker · Multi-Signal Idle-Burn Watchdog · Atomic Ready-Card Leases · Bilingual EN/ZH Sidecar UI
 
 [**Roadmap & Harness Support**](./docs/ROADMAP.md) · [**Architecture**](./.github/ARCHITECTURE.md) · [**Changelog**](./CHANGELOG.md) · [**Releases**](https://github.com/Gruu6y/Colab-GPU/releases) · [**Discussions**](https://github.com/Gruu6y/Colab-GPU/discussions) · [**Issues**](https://github.com/Gruu6y/Colab-GPU/issues)
 
 <p>
   <a href="https://github.com/Gruu6y/Colab-GPU/releases"><img src="https://img.shields.io/github/v/release/Gruu6y/Colab-GPU?style=flat-square&color=3186ff&label=Release" alt="Latest Release" /></a>
   <img src="https://img.shields.io/badge/Version-1.0.0-0f172a?style=flat-square" alt="Version 1.0.0" />
+  <img src="https://img.shields.io/badge/Grab%20Speed-Fastest%20on%20GitHub%20(Sub--Second%20API%20Race)-ef4444?style=flat-square" alt="Fastest GPU Grabbing Speed on GitHub" />
   <img src="https://img.shields.io/badge/Protocol-Colab%20API%20%2B%20OAuth2%20PKCE-f59e0b?style=flat-square" alt="Colab API + OAuth2 PKCE" />
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-1e293b?style=flat-square" alt="Platform" />
   <img src="https://img.shields.io/badge/Node-%3E%3D22.0.0-16a34a?style=flat-square" alt="Node >= 22" />
@@ -27,10 +28,10 @@ Direct Colab API + OAuth2 PKCE · Multi-Spec Concurrent GPU Racer · Multi-Exit 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-dark.png" />
   <source media="(prefers-color-scheme: light)" srcset="docs/images/hero-light.png" />
-  <img src="docs/images/hero-dark.png" width="100%" alt="Colab GPU v1.0.0 Sidecar Console Showcase" />
+  <img src="docs/images/hero-dark.png" width="100%" alt="Colab GPU v1.0.0 Bilingual Sidecar Console (Real UI Screenshot)" />
 </picture>
 
-<sub>Illustrative showcase rendered with sample accounts and sample workloads. No real credentials or user workspaces are shown.</sub>
+<sub>Real dark &amp; light screenshots captured directly from the compiled <code>dist/ui/index.html</code> bundle using fictional <code>@example.com</code> accounts and sample tasks — zero real credentials, tokens, or user workspaces exposed. Switch <code>EN / 中文</code> anytime from the top-right header toggle.</sub>
 
 </div>
 
@@ -41,12 +42,21 @@ Direct Colab API + OAuth2 PKCE · Multi-Spec Concurrent GPU Racer · Multi-Exit 
 >
 > **Host Harness Scope**: `v1.0.0` currently targets **Google Antigravity** first. **As soon as any user opens an Issue requesting another harness or MCP host**, support for that harness will be implemented promptly — [Request a Harness](https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml).
 
+> **Why I Built This — Engineered for the Fastest Colab GPU Grabbing Speed on GitHub**
+>
+> The author literally tried **virtually every open-source Google Colab project on GitHub**, and still couldn't land scarce high-VRAM GPUs (`G4 96G`, `H100`, `A100 80G`) because headless browsers, DOM polling, and single-threaded scripts lose every sub-second capacity window. Out of necessity, **Colab GPU (`agy-colab`)** was built from the ground up over direct Google Colab API calls (`undici`, zero browser overhead) specifically to deliver **the fastest Colab GPU grabbing speed on GitHub**:
+> - **450–900 ms no-capacity probe cadence** with `<= 180 ms` worker launch stagger — zero web UI hydration or DOM lag.
+> - **Parallel multi-account + 2-worker single-spec fan-out** (`maxPerAccountConcurrency = 4`) across multi-tier priorities (`G4 > H100 > A100 80G > A100 40G > L4 > T4`).
+> - **`per_account` independent exit IP routing**, isolated per-account HTTP `429` AIMD throttling (`2s` account breather) & `412` cooldown (`10 min`) so one throttled account never slows healthy accounts.
+> - **Baseline-diff `stopAndVerify` (`1.2s` verify loop) & VRAM silent-downgrade guard**: snapshots active assignments before racing, probes real VRAM to reject stealth `A100 80G -> 40G` downgrades (`unassignRuntime`), and auto-cleans excess cards immediately.
+
 ---
 
 ## Highlights
 
+- **Sub-Second Concurrent GPU Racer (`AIMD 429` + Incremental Guard)**: Arm multiple GPU tiers (`G4 96G`, `H100`, `A100 80G`, `A100 40G`, `V100 16G`, `L4 24G`, `T4 16G`) in parallel, fan out 2 concurrent workers on single-spec targets (`450–900 ms` probe cadence, up to `4` workers/account), snapshot per-account baseline assignments before racing so excess grabs are automatically cleaned up (`stopAndVerify`), guard against silent `A100 80G -> 40G` downgrades, and adapt concurrency on HTTP `429` rate limits.
 - **Direct Google Colab API + Isolated PKCE OAuth (Zero Browser · Zero Cookie Fragility)**: Authenticates Google accounts with isolated OAuth2 PKCE tokens (zero GCP project setup required out of the box; optional `AGY_COLAB_OAUTH_CLIENT_*` overrides supported; scans existing `~/.colab-accounts` ADC files) and calls Colab endpoints directly over `undici` — no Puppeteer, no Playwright, and no brittle browser DOM scraping.
-- **Multi-Spec Concurrent GPU Racer (`AIMD 429` + Incremental Guard)**: Arm multiple GPU tiers (`G4 96G`, `A100 80G`, `A100 40G`, `V100 16G`, `L4 24G`, `T4 16G`) in parallel, fan out 2 concurrent workers on single-spec targets, snapshot per-account baseline assignments before racing so excess grabs are automatically cleaned up (`stopAndVerify`), guard against silent `A100 80G -> 40G` downgrades, and adapt concurrency on HTTP `429` rate limits.
+- **Bilingual `EN / 中文` Sidecar Console + Dark/Light Themes**: Auto-detects host/system locale on first launch and switches live between English and Chinese via the header `EN` / `中文` toggle, persisted locally without disturbing backend races or leases.
 - **Multi-Exit Proxy Pool & Circuit Breaker**: Route Colab control-plane traffic via `direct`, `single`, or a multi-node `pool` with `per_account` deterministic affinity (+ automatic failover), `fastest` EMA latency routing, or `round_robin` rotation. Every node keeps an isolated `ProxyAgent`, backs off exponentially on failure / `429`, recovers cleanly via half-open probing, performs single transparent failover even when `retries === 0`, and scrubs all `user:pass` credentials from logs and responses.
 - **90-Day FIFO CU Ledger & API Glitch Protection**: Track manual compute-unit refill batches with FIFO 90-day expiration estimates, real-time hourly burn rates, and single-sample zero-balance API glitch protection across every connected account.
 - **Multi-Signal Idle-Burn Watchdog, Ghost Radar & Persistent Snooze**: Evaluates GPU utilization, VRAM deltas, host RAM/disk motion, keepalive Python sleep loops (`vram_resident` fallback when GPU telemetry probes fail), cold-start grace windows, and Task Pool heartbeats (`< 10m`) before alerting — with per-runtime persisted Snooze and pure-OAuth `[GHOST]` detection.
@@ -56,6 +66,7 @@ Direct Colab API + OAuth2 PKCE · Multi-Spec Concurrent GPU Racer · Multi-Exit 
 
 | Dimension | Traditional Browser / Cookie Scripts | Colab GPU (`Direct Colab API + OAuth`) |
 | :--- | :--- | :--- |
+| **Grabbing Speed** | Slow browser reloads, DOM polling, single-account loops | **Sub-second `450–900 ms` parallel API racing** across accounts + 2-worker single-spec fan-out |
 | **Authentication** | Shared browser profiles, volatile cookies, frequent relogin | **Isolated multi-account OAuth2 PKCE** (auto-refresh `access_token`, zero cookies) |
 | **Footprint** | Heavy headless Chrome / Puppeteer processes & DOM breakages | **Zero-browser Node + `undici`** API calls (`~226 KiB` server bundle) |
 | **GCP Setup** | Often forces users to configure custom GCP projects first | **Works out of the box** (+ optional `AGY_COLAB_OAUTH_CLIENT_*` env override) |

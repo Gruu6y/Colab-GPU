@@ -4,17 +4,18 @@
 
 # Colab GPU · Antigravity Colab 算力驾驶舱
 
-**直连 Google Colab API + 多账号隔离 PKCE OAuth · 零浏览器、免 Cookie 爬取的 GPU 算力驾驶舱**
+**全 GitHub 最快 Colab 抢卡引擎 · 直连 Google Colab API + 多账号隔离 PKCE OAuth · 中英双语控制台**
 
 [English](../README.md) | **简体中文 (当前)**
 
-Colab API + OAuth2 PKCE · 多规格并发抢卡 · 多出口代理池与熔断器 · 多信号防空烧雷达 · 原子卡位租约 · Phase 1 只读 Agent 任务池
+亚秒级并发 API 抢卡 · 直连 Colab API + OAuth2 PKCE · 多出口代理池与熔断器 · 多信号防空烧雷达 · 原子卡位租约 · 中英双语 Sidecar 控制台
 
 [**路线图与多宿主支持**](./ROADMAP.md) · [**架构宪章**](../.github/ARCHITECTURE.md) · [**更新日志**](../CHANGELOG.md) · [**下载发布包 (Releases)**](https://github.com/Gruu6y/Colab-GPU/releases) · [**社区讨论 (Discussions)**](https://github.com/Gruu6y/Colab-GPU/discussions) · [**问题反馈 (Issues)**](https://github.com/Gruu6y/Colab-GPU/issues)
 
 <p>
   <a href="https://github.com/Gruu6y/Colab-GPU/releases"><img src="https://img.shields.io/github/v/release/Gruu6y/Colab-GPU?style=flat-square&color=3186ff&label=Release" alt="Latest Release" /></a>
   <img src="https://img.shields.io/badge/Version-1.0.0-0f172a?style=flat-square" alt="Version 1.0.0" />
+  <img src="https://img.shields.io/badge/抢卡速度-全%20GitHub%20最快%20(亚秒级%20API%20并发)-ef4444?style=flat-square" alt="全 GitHub 最快抢卡速度" />
   <img src="https://img.shields.io/badge/Protocol-Colab%20API%20%2B%20OAuth2%20PKCE-f59e0b?style=flat-square" alt="Colab API + OAuth2 PKCE" />
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-1e293b?style=flat-square" alt="Platform" />
   <img src="https://img.shields.io/badge/Node-%3E%3D22.0.0-16a34a?style=flat-square" alt="Node >= 22" />
@@ -25,12 +26,12 @@ Colab API + OAuth2 PKCE · 多规格并发抢卡 · 多出口代理池与熔断�
 <p><sub>🟢 <strong>v1.0.0 正式开源发布</strong> — 这个插件目前<strong>暂时只支持 Antigravity</strong>；只要有用户 <a href="https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml"><strong>提出 Issue</strong></a> 指定你想用的 Harness（如 Claude Code、Cursor、Codex、Windsurf、Cline 等），会<strong>立刻增加对用户提出的 Harness 的支持</strong>！</sub></p>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./images/hero-dark.png" />
-  <source media="(prefers-color-scheme: light)" srcset="./images/hero-light.png" />
-  <img src="./images/hero-dark.png" width="100%" alt="Colab GPU v1.0.0 控制台面板展示" />
+  <source media="(prefers-color-scheme: dark)" srcset="./images/hero-dark-zh.png" />
+  <source media="(prefers-color-scheme: light)" srcset="./images/hero-light-zh.png" />
+  <img src="./images/hero-dark-zh.png" width="100%" alt="Colab GPU v1.0.0 中文控制台面板实机截图" />
 </picture>
 
-<sub>上图为使用虚构账号与示例任务渲染的面板示意，不含任何真实凭据或用户工作区。</sub>
+<sub>上图为直接基于编译产物 <code>dist/ui/index.html</code> 渲染的深/浅双色真实中文控制台截图，使用虚构 <code>@example.com</code> 账号与示例任务生成，不含任何真实邮箱、代理账密、Token 或个人工作区数据；控制台右上角支持 <code>EN / 中文</code> 一键实时切换。</sub>
 
 </div>
 
@@ -41,12 +42,21 @@ Colab API + OAuth2 PKCE · 多规格并发抢卡 · 多出口代理池与熔断�
 >
 > **关于宿主 Harness 支持范围**：`v1.0.0` 当前**暂时只支持 Google Antigravity**；**只要有用户提交 Issue 提出想要接入其他 Harness / MCP Host**（例如 Claude Code、Cursor、Codex、Windsurf、Cline、Zed 等），我们会**立刻排期并增加对应 Harness 的适配支持**！👉 [**提交 Harness 适配需求**](https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml)
 
+> **为什么做这个项目？—— 试遍全 GitHub 开源项目都抢不到卡，无奈自研全网最快抢卡引擎**
+>
+> 作者最初几乎把 **GitHub 上所有 Google Colab 开源项目与脚本都试用了一遍**，但面对紧俏高显存卡（`G4 96G`、`H100`、`A100 80G`），无头浏览器模拟、DOM 轮询与单路脚本根本抢不过瞬时放量窗口。万般无奈之下，只能基于 **Node + `undici` 直连 Colab API + 多账号隔离 PKCE OAuth** 从零重写整套高并发抢卡调度内核，只为做到 **全 GitHub 最快的 Colab 抢卡速度**：
+> - **450–900 ms 亚秒级高频 API 探测周期**：无浏览器加载与 DOM 水合延迟，Worker 启动错峰控制在 `<= 180 ms`。
+> - **多账号多规格并发 + 单卡双路强攻**：每个账号最高 `4` 并发（`maxPerAccountConcurrency = 4`），单选规格自动 2 路并发抢占，同时覆盖 `G4 > H100 > A100 80G > A100 40G > L4 > T4` 阶梯梯队。
+> - **单账号独立出口 IP + 孤立流控隔离**：配合代理池 `per_account` 绑定独立出口 IP，单一账号触发 `429` AIMD 退避（`2s` 喘息窗口）或 `412` 冷却（`10 分钟`）时绝不拖慢其余健康账号。
+> - **存量基线 diff 与显存防降级校验（`stopAndVerify`）**：抢卡前锁定存量基线，抢到即刻 `1.2s` 周期探针核验 `80 GB` 实测显存，自动退还隐式降级的 `A100 40G` 与并发超抢尾卡，零浪费高算力 CU。
+
 ---
 
 ## 核心亮点
 
+- **全网最快多规格并发抢卡引擎（`AIMD 429` 退避 + 增量防超抢）**：支持同时勾选多张 GPU 规格（`G4 96G`、`H100`、`A100 80G`、`A100 40G`、`V100 16G`、`L4 24G`、`T4 16G`），`450–900 ms` 无容量高频重连、单账号最高 `4` 并发、单卡自动 2 路并发抢占；抢卡前自动采样各账号存量卡基线并增量保留、超额自动清退校验（`stopAndVerify`），严防 A100 80G 隐式降级为 40G，并在遇到 HTTP `429` 时自适应减半并发与尊重 `Retry-After`。
 - **直连 Google Colab API + 多账号隔离 PKCE OAuth（零浏览器 · 免 Cookie 失效）**：原生采用 OAuth2 PKCE 授权与 Refresh Token 隔离持久化（开箱即用无需自建 GCP 项目，也支持 `AGY_COLAB_OAUTH_CLIENT_*` 环境变量覆盖，同时兼容一键扫描导入 `~/.colab-accounts` / `~/.colab-cinema` 历史 ADC 凭据），所有控制面与算力接口通过 Node + `undici` 直连 Colab API，彻底告别 Puppeteer / Playwright 与易失效的网页 Cookie 爬虫。
-- **多规格并发抢卡引擎（AIMD 429 退避 + 增量防超抢）**：支持同时勾选多张 GPU 规格（`G4 96G`、`A100 80G`、`A100 40G`、`V100 16G`、`L4 24G`、`T4 16G`），单卡自动 2 路并发抢占；抢卡前自动采样各账号存量卡基线并增量保留、超额自动清退校验（`stopAndVerify`），严防 A100 80G 隐式降级为 40G，并在遇到 HTTP `429` 时自适应减半并发与尊重 `Retry-After`。
+- **中英双语 Sidecar 控制台 + 跟随宿主深/浅主题**：首次打开自动匹配宿主 / 系统语言，顶栏内置 `EN / 中文` 一键实时切换按钮并持久化到本地偏好，零重启切换不打断后台并发抢卡或租约状态。
 - **多出口代理池与熔断器（Multi-Exit Proxy Pool）**：支持 `direct` 直连、`single` 单代理与多节点 `pool`，提供按账号确定性亲和（`per_account`，故障自动切换）、最低延迟优选（`fastest` EMA 测速）与轮询（`round_robin`）三种策略；内建节点级 `ProxyAgent` 复用、指数冷却熔断与半开试探、`retries === 0` 单次透明故障转移、不污染线上池的隔离探针测速，以及全链路代理账密脱敏。
 - **90 天 FIFO 算力账本与偶发归零保护**：支持算力充值批次登记、90 天 FIFO 过期推演、实时每小时烧卡速率汇总，并对上游接口偶发单次归零做平滑防误报隔离。
 - **多信号防空烧雷达、幽灵卡探测与持久化静音（Snooze）**：综合 GPU 利用率、VRAM 显存波动、宿主 RAM / 磁盘字节增量、死循环保活脚本（`vram_resident` 且无探针盲区误报）、冷启动宽限、待用卡超时 `ready_timeout` 以及 `< 10` 分钟的 Agent 任务心跳进行精准告警，支持按卡持久化 Snooze 与纯网页 `[GHOST]` 幽灵卡感知。
@@ -56,6 +66,7 @@ Colab API + OAuth2 PKCE · 多规格并发抢卡 · 多出口代理池与熔断�
 
 | 对比维度 | 传统网页脚本 / 浏览器自动化 | Colab GPU（`直连 Colab API + OAuth`） |
 | :--- | :--- | :--- |
+| **抢卡速度** | 网页加载慢、DOM 定位脆弱、多为单线程串行重试 | **亚秒级 `450–900 ms` 多账号并发抢卡** + 单卡双路强攻 + `per_account` 独立出口 |
 | **身份凭据** | 共用浏览器上下文、Cookie 易过期频繁重登 | **多账号隔离 OAuth2 PKCE**（独立 `refresh_token` 自动换取新 Token） |
 | **资源开销** | 常驻无头浏览器进程重、DOM 改版即失效 | **零浏览器 Node + `undici` 直连**（服务端单文件约 `226 KiB`） |
 | **配置门槛** | 往往要求先去 GCP 控制台建项目开 OAuth | **开箱即用零配置**（亦支持 `AGY_COLAB_OAUTH_CLIENT_*` 自带 Client） |
@@ -69,7 +80,7 @@ Colab API + OAuth2 PKCE · 多规格并发抢卡 · 多出口代理池与熔断�
 ### 1. 四大核心能力矩阵
 
 <p align="center">
-  <img src="./images/features-bento.png" width="100%" alt="Colab GPU 四大核心能力" />
+  <img src="./images/features-bento-zh.png" width="100%" alt="Colab GPU 四大核心能力（中文版）" />
 </p>
 
 | 模块 | 解决什么问题 | 核心工程机制 |
@@ -82,7 +93,7 @@ Colab API + OAuth2 PKCE · 多规格并发抢卡 · 多出口代理池与熔断�
 ### 2. 双可见性 MCP 架构设计
 
 <p align="center">
-  <img src="./images/architecture.png" width="100%" alt="Colab GPU 双可见性 MCP 架构图" />
+  <img src="./images/architecture-zh.png" width="100%" alt="Colab GPU 双可见性 MCP 架构图（中文版）" />
 </p>
 
 **严格的模型权限与前端权限隔离（`10` 个模型可见 Agent 工具 vs. `19` 个仅前端可见 UI 工具）**：

@@ -213,6 +213,12 @@ button {
   color: var(--st-race);
 }
 
+.lang-btn {
+  font-weight: 600;
+  min-width: 40px;
+  padding: 0 8px;
+}
+
 .btn-primary {
   background: #0ea5e9;
   border-color: #0ea5e9;

@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { useI18n } from '../lib/i18n';
 import { classifyRuntimeUsage, isRuntimeSnoozed } from '../lib/scheduler';
 import type { RuntimeView } from '../types';
 
@@ -29,10 +30,30 @@ function formatDuration(sec?: number): string | null {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
-function formatIdleVerdict(rt: RuntimeView): string {
+function formatIdleVerdict(rt: RuntimeView, isEn: boolean): string {
   const mins = rt.idleMinutes ? ` ${rt.idleMinutes}m` : '';
   const util = rt.resources?.gpuUtilPct;
-  const utilText = util !== null && util !== undefined ? `GPU ${util}%` : '无硬件波动';
+  const utilText =
+    util !== null && util !== undefined
+      ? `GPU ${util}%`
+      : isEn
+        ? 'No HW activity'
+        : '无硬件波动';
+
+  if (isEn) {
+    switch (rt.idleReason) {
+      case 'bare_idle':
+        return `🟡 Suspected Bare Idle (near-zero VRAM · ${utilText}${mins}) — Keep?`;
+      case 'vram_resident':
+        return `🟡 VRAM Resident Idle (allocated VRAM, zero compute${mins}) — Job finished?`;
+      case 'keepalive_idle':
+        return `🟡 Suspected Keepalive Spin (kernel busy, near-empty VRAM${mins})`;
+      case 'ready_timeout':
+        return `🟡 Ready Card Timed Out${mins || ' idle'} (still billing) — Keep?`;
+      default:
+        return `🟡 Suspected Idle Burn (${utilText}${mins}) — Still needed?`;
+    }
+  }
 
   switch (rt.idleReason) {
     case 'bare_idle':
@@ -48,7 +69,11 @@ function formatIdleVerdict(rt: RuntimeView): string {
   }
 }
 
-function formatSnoozeRemaining(snoozeUntil: string | null | undefined, nowMs: number): string | null {
+function formatSnoozeRemaining(
+  snoozeUntil: string | null | undefined,
+  nowMs: number,
+  isEn: boolean
+): string | null {
   if (!snoozeUntil) return null;
   const ts = Date.parse(snoozeUntil);
   if (!Number.isFinite(ts) || ts <= nowMs) return null;
@@ -56,7 +81,7 @@ function formatSnoozeRemaining(snoozeUntil: string | null | undefined, nowMs: nu
   const d = new Date(ts);
   const hh = String(d.getHours()).padStart(2, '0');
   const mm = String(d.getMinutes()).padStart(2, '0');
-  return `约剩 ${remMin} 分钟 · 至 ${hh}:${mm}`;
+  return isEn ? `~${remMin}m left · until ${hh}:${mm}` : `约剩 ${remMin} 分钟 · 至 ${hh}:${mm}`;
 }
 
 export const RuntimeCard: React.FC<RuntimeCardProps> = ({
@@ -69,6 +94,7 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
   onRefreshLog,
   onRestartKernel,
 }) => {
+  const { isEn, pick } = useI18n();
   const [showLogs, setShowLogs] = useState<boolean>(
     Boolean(onRefreshLog && runtime.logLines && runtime.logLines.length > 0)
   );
@@ -131,7 +157,7 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
   const isUnconfirmedIdle = usage === 'idle_burn' && !snoozed;
   const isConfirmedStandby = usage === 'idle_burn' && snoozed;
   const showLowUtilWarn = isUnconfirmedIdle;
-  const snoozeText = isConfirmedStandby ? formatSnoozeRemaining(runtime.snoozeUntil, nowMs) : null;
+  const snoozeText = isConfirmedStandby ? formatSnoozeRemaining(runtime.snoozeUntil, nowMs, isEn) : null;
   const selectedSnoozeLabel =
     SNOOZE_CHOICES.find((c) => c.minutes === snoozeMinutes)?.label || `${snoozeMinutes}m`;
 
@@ -147,33 +173,40 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
       {/* Usage Verdict Banner */}
       {usage === 'ghost' ? (
         <div className="usage-verdict ghost">
-          <span>🔴 无主幽灵卡 · 后台计费中且本地无登记</span>
+          <span>
+            {pick(
+              '🔴 无主幽灵卡 · 后台计费中且本地无登记',
+              '🔴 Unregistered Ghost GPU · Billing in background'
+            )}
+          </span>
           <button
             type="button"
             className="btn btn-danger"
             style={{ height: 24, fontSize: 11.5 }}
             onClick={() => onRequestStop(runtime)}
           >
-            ☠ 立即强杀
+            {pick('☠ 立即强杀', '☠ Kill Ghost')}
           </button>
         </div>
       ) : usage === 'ready' ? (
         <div className="usage-verdict standby">
-          <span>🟢 待用 · 已就绪，等待 Agent 认领</span>
+          <span>
+            {pick('🟢 待用 · 已就绪，等待 Agent 认领', '🟢 Ready · Awaiting Agent Claim')}
+          </span>
           <button
             type="button"
             className="btn"
             style={{ height: 24, fontSize: 11.5 }}
             onClick={() => onRequestStop(runtime)}
           >
-            ■ 关停
+            {pick('■ 关停', '■ Stop')}
           </button>
         </div>
       ) : isUnconfirmedIdle ? (
         <div className="usage-verdict idle-burn">
-          <span>{formatIdleVerdict(runtime)}</span>
+          <span>{formatIdleVerdict(runtime, isEn)}</span>
           <div className="snooze-controls">
-            <div className="snooze-pills" role="group" aria-label="选择静默保留时长">
+            <div className="snooze-pills" role="group" aria-label={pick('选择静默保留时长', 'Select snooze duration')}>
               {SNOOZE_CHOICES.map((opt) => (
                 <button
                   key={opt.minutes}
@@ -192,7 +225,7 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
               style={{ height: 24, fontSize: 11.5 }}
               onClick={() => onToggleKeepConfirmed(runtime.endpoint, true, snoozeMinutes)}
             >
-              ✓ 保留 {selectedSnoozeLabel}
+              {isEn ? `✓ Keep ${selectedSnoozeLabel}` : `✓ 保留 ${selectedSnoozeLabel}`}
             </button>
             <button
               type="button"
@@ -200,15 +233,24 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
               style={{ height: 24, fontSize: 11.5 }}
               onClick={() => onRequestStop(runtime)}
             >
-              ■ 立即关停
+              {pick('■ 立即关停', '■ Stop Now')}
             </button>
           </div>
         </div>
       ) : isConfirmedStandby ? (
         <div className="usage-verdict standby">
           <span>
-            🟢 {runtime.leaseState === 'ready' ? '待用 · ' : ''}已静默保留
-            {snoozeText ? `（${snoozeText}）` : ''}
+            {isEn ? (
+              <>
+                🟢 {runtime.leaseState === 'ready' ? 'Ready · ' : ''}Snoozed
+                {snoozeText ? ` (${snoozeText})` : ''}
+              </>
+            ) : (
+              <>
+                🟢 {runtime.leaseState === 'ready' ? '待用 · ' : ''}已静默保留
+                {snoozeText ? `（${snoozeText}）` : ''}
+              </>
+            )}
           </span>
           <div style={{ display: 'flex', gap: 5, flexShrink: 0 }}>
             <button
@@ -217,7 +259,7 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
               style={{ height: 24, fontSize: 11.5 }}
               onClick={() => onToggleKeepConfirmed(runtime.endpoint, false)}
             >
-              恢复提醒
+              {pick('恢复提醒', 'Resume Alerts')}
             </button>
             {runtime.leaseState === 'ready' && (
               <button
@@ -226,14 +268,16 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
                 style={{ height: 24, fontSize: 11.5 }}
                 onClick={() => onRequestStop(runtime)}
               >
-                ■ 关停
+                {pick('■ 关停', '■ Stop')}
               </button>
             )}
           </div>
         </div>
       ) : (
         <div className="usage-verdict in-use">
-          <span>🟢 正在用 · {runtime.owner}</span>
+          <span>
+            {isEn ? `🟢 In Use · ${runtime.owner}` : `🟢 正在用 · ${runtime.owner}`}
+          </span>
           <span className="tabular" style={{ fontWeight: 700 }}>
             GPU {gpuUtil ?? '--'}%
           </span>
@@ -245,7 +289,7 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
         <div style={{ minWidth: 0 }}>
           <div className="rt-title">
             <span>{runtime.sessionName}</span>
-            {runtime.isGhost && <span className="badge crit">☠ 幽灵卡 [?]</span>}
+            {runtime.isGhost && <span className="badge crit">{pick('☠ 幽灵卡 [?]', '☠ Ghost [?]')}</span>}
             <span className="badge">{runtime.accountLabel}</span>
             <span className="badge">{runtime.region}</span>
           </div>
@@ -267,7 +311,7 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
           </div>
           {uptimeText && (
             <div style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
-              运行 {uptimeText}
+              {isEn ? `Uptime ${uptimeText}` : `运行 ${uptimeText}`}
             </div>
           )}
         </div>
@@ -292,18 +336,20 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
                   setEditingOwner(false);
                 }
               }}
-              placeholder="输入任务归属标签，如 60s大片"
+              placeholder={pick('输入任务归属标签，如 agent-trainer', 'Enter owner label, e.g. agent-trainer')}
             />
             <button type="button" className="btn btn-primary" style={{ height: 26 }} onClick={saveOwner}>
-              保存
+              {pick('保存', 'Save')}
             </button>
             <button type="button" className="btn" style={{ height: 26 }} onClick={() => setEditingOwner(false)}>
-              取消
+              {pick('取消', 'Cancel')}
             </button>
           </div>
         ) : (
           <>
-            <span className="badge">归属: {runtime.owner}</span>
+            <span className="badge">
+              {isEn ? `Owner: ${runtime.owner}` : `归属: ${runtime.owner}`}
+            </span>
             <button
               type="button"
               className="btn"
@@ -313,7 +359,7 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
                 setEditingOwner(true);
               }}
             >
-              改归属
+              {pick('改归属', 'Edit')}
             </button>
             {runtime.ownerNote && <span style={{ color: 'var(--text-3)' }}>{runtime.ownerNote}</span>}
           </>
@@ -324,11 +370,14 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
       <div className="meter-group">
         <div className="meter-row">
           <div className="meter-label tabular">
-            <span>VRAM 显存{res?.stale ? ' (缓存)' : ''}</span>
+            <span>
+              {pick('VRAM 显存', 'VRAM')}
+              {res?.stale ? pick(' (缓存)', ' (Cached)') : ''}
+            </span>
             <strong>
               {hasVram
                 ? `${res!.vramUsedGb!.toFixed(1)} / ${res!.vramTotalGb!.toFixed(1)} GB (${vramPct}%)`
-                : '实时探针等待中'}
+                : pick('实时探针等待中', 'Waiting for probe')}
             </strong>
           </div>
           <div className="meter-track">
@@ -341,12 +390,15 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
 
         <div className="meter-row">
           <div className="meter-label tabular">
-            <span>GPU 利用率{res?.stale ? ' (缓存)' : ''}</span>
+            <span>
+              {pick('GPU 利用率', 'GPU Util')}
+              {res?.stale ? pick(' (缓存)', ' (Cached)') : ''}
+            </span>
             <strong style={{ color: showLowUtilWarn ? 'var(--st-crit)' : undefined }}>
               {gpuUtil !== null
-                ? `${gpuUtil}%${showLowUtilWarn ? ' (空烧告警)' : ''}`
+                ? `${gpuUtil}%${showLowUtilWarn ? pick(' (空烧告警)', ' (Idle Alert)') : ''}`
                 : showLowUtilWarn
-                  ? '未上报 (空烧告警)'
+                  ? pick('未上报 (空烧告警)', 'Unreported (Idle Alert)')
                   : '--'}
             </strong>
           </div>
@@ -366,7 +418,7 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
             Disk: {hasDisk ? `${res!.diskUsedGb}/${res!.diskTotalGb} GB` : '--'}
           </span>
           <span>
-            Token有效期:{' '}
+            {pick('Token有效期:', 'Token TTL:')}{' '}
             {typeof runtime.tokenExpiresInSeconds === 'number' && runtime.tokenExpiresInSeconds > 0
               ? `${Math.max(1, Math.round(runtime.tokenExpiresInSeconds / 60))}m`
               : '--'}
@@ -388,33 +440,41 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
               <span className="switch-thumb" />
             </span>
             <span>
-              ♥ 60s 保活 <strong>{keepAlive ? 'ON' : 'OFF'}</strong>
+              {pick('♥ 60s 保活 ', '♥ 60s Keepalive ')}
+              <strong>{keepAlive ? 'ON' : 'OFF'}</strong>
             </span>
             {keepAlive && runtime.lastHeartbeatSecAgo != null && (
               <span className="tabular" style={{ color: 'var(--st-idle)' }}>
-                ({runtime.lastHeartbeatSecAgo}s前✓)
+                {isEn ? `(${runtime.lastHeartbeatSecAgo}s ago ✓)` : `(${runtime.lastHeartbeatSecAgo}s前✓)`}
               </span>
             )}
           </button>
         ) : (
           <span
             className="keepalive-readonly-pill"
-            title="当前版本未启用后台保活心跳；Colab 长时间无交互约 90 分钟后可能由平台自动回收"
+            title={pick(
+              '当前版本未启用后台保活心跳；Colab 长时间无交互约 90 分钟后可能由平台自动回收',
+              'Background keepalive disabled; Colab typically reclaims inactive runtimes after ~90 minutes'
+            )}
           >
-            未启用保活 · Colab ~90m 无交互回收
+            {pick('未启用保活 · Colab ~90m 无交互回收', 'Keepalive OFF · Colab ~90m Idle Reclaim')}
           </span>
         )}
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
           {runtime.kernelBusy && (
-            <span className="badge ok">Kernel 活跃</span>
+            <span className="badge ok">{pick('Kernel 活跃', 'Kernel Busy')}</span>
           )}
           {runtime.watchdogHours && (
-            <span className="badge">🛡 看门狗 {runtime.watchdogHours}h</span>
+            <span className="badge">
+              {isEn ? `🛡 Watchdog ${runtime.watchdogHours}h` : `🛡 看门狗 ${runtime.watchdogHours}h`}
+            </span>
           )}
           {runtime.pidAlive !== undefined && (
             <span className={`badge ${runtime.pidAlive ? 'ok' : 'crit'}`}>
-              {runtime.pidAlive ? 'PID 存活' : '无前台进程'}
+              {runtime.pidAlive
+                ? pick('PID 存活', 'PID Alive')
+                : pick('无前台进程', 'No Foreground PID')}
             </span>
           )}
         </div>
@@ -440,7 +500,7 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
               style={{ height: 22, padding: '0 7px', fontSize: 11 }}
               onClick={() => onRefreshLog(runtime.endpoint)}
             >
-              拉取尾部
+              {pick('拉取尾部', 'Tail Logs')}
             </button>
           </div>
           <div className="log-box">
@@ -454,7 +514,7 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
                 );
               })
             ) : (
-              <div style={{ color: '#9ca3af' }}>暂无日志输出。</div>
+              <div style={{ color: '#9ca3af' }}>{pick('暂无日志输出。', 'No log output yet.')}</div>
             )}
           </div>
         </div>
@@ -466,12 +526,12 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
           <div style={{ display: 'flex', gap: 6 }}>
             {onRefreshLog && (
               <button type="button" className="btn" onClick={() => setShowLogs((v) => !v)}>
-                {showLogs ? '收起日志' : '查看日志'}
+                {showLogs ? pick('收起日志', 'Hide Logs') : pick('查看日志', 'View Logs')}
               </button>
             )}
             {onRestartKernel && (
               <button type="button" className="btn" onClick={() => onRestartKernel(runtime)}>
-                重启内核
+                {pick('重启内核', 'Restart Kernel')}
               </button>
             )}
           </div>
@@ -482,7 +542,7 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
           className={`btn ${runtime.isGhost ? 'btn-danger' : 'btn-danger-outline'}`}
           onClick={() => onRequestStop(runtime)}
         >
-          {runtime.isGhost ? '☠ 强杀幽灵卡' : '■ 急停停机'}
+          {runtime.isGhost ? pick('☠ 强杀幽灵卡', '☠ Kill Ghost') : pick('■ 急停停机', '■ Stop Runtime')}
         </button>
       </div>
     </article>

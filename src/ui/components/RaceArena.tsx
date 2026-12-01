@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useI18n } from '../lib/i18n';
 import type {
   AccountView,
   ActiveRaceState,
@@ -77,7 +78,8 @@ interface AccountQualification {
 
 function evaluateAccountForSpecs(
   acct: AccountView,
-  selectedSpecs: GpuCandidateId[]
+  selectedSpecs: GpuCandidateId[],
+  isEn: boolean
 ): AccountQualification {
   const eligibleList =
     acct.eligibleGpus && acct.eligibleGpus.length > 0
@@ -97,7 +99,7 @@ function evaluateAccountForSpecs(
       specEligible: false,
       funded: false,
       qualifies: false,
-      reason: '同步异常',
+      reason: isEn ? 'Sync error' : '同步异常',
     };
   }
 
@@ -112,8 +114,8 @@ function evaluateAccountForSpecs(
 
   const qualifies = specEligible && funded;
   let reason: string | undefined;
-  if (!funded) reason = '余额 0 CU';
-  else if (!specEligible && selectedSpecs.length > 0) reason = '不支持所选卡型';
+  if (!funded) reason = isEn ? '0 CU balance' : '余额 0 CU';
+  else if (!specEligible && selectedSpecs.length > 0) reason = isEn ? 'Spec not entitled' : '不支持所选卡型';
 
   return { hasInfo, specEligible, funded, qualifies, reason };
 }
@@ -128,84 +130,72 @@ export const RaceArena: React.FC<RaceArenaProps> = ({
   onStopRace,
   onDismissRace,
 }) => {
+  const { isEn, pick } = useI18n();
   const [selectedSpecs, setSelectedSpecs] = useState<GpuCandidateId[]>(['A100_80', 'H100', 'G4']);
   const [count, setCount] = useState<number>(1);
   const [accountId, setAccountId] = useState<string>('__auto__');
   const [lastTargetAccountId, setLastTargetAccountId] = useState<string | null>(null);
-  const [nowMs, setNowMs] = useState<number>(Date.now());
-  const dismissedRaceIdRef = useRef<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const prevAccountIdsRef = useRef<Set<string>>(new Set(accounts.map((a) => a.id)));
 
-  const isRunning = Boolean(race && (race.status === 'running' || race.status === 'cleaning'));
-
-  // Reset stale accountId when it no longer exists in accounts
   useEffect(() => {
-    if (accountId !== '__auto__' && !accounts.some((a) => a.id === accountId)) {
+    const prevIds = prevAccountIdsRef.current;
+    const currentIds = new Set(accounts.map((a) => a.id));
+    prevAccountIdsRef.current = currentIds;
+
+    if (accountId !== '__auto__' && !currentIds.has(accountId)) {
       setAccountId('__auto__');
     }
-    if (lastTargetAccountId !== null && !accounts.some((a) => a.id === lastTargetAccountId)) {
+    if (lastTargetAccountId && !currentIds.has(lastTargetAccountId)) {
       setLastTargetAccountId(null);
     }
-  }, [accountId, lastTargetAccountId, accounts]);
 
-  // Dismiss finished race banner when user opens the manual race form
-  useEffect(() => {
-    if (!race || isRunning) {
-      dismissedRaceIdRef.current = null;
-      return;
+    if (prevIds.size === 0 && currentIds.size > 0 && accountId !== '__auto__') {
+      setAccountId('__auto__');
     }
-    if (expanded && dismissedRaceIdRef.current !== race.id) {
-      dismissedRaceIdRef.current = race.id;
-      onDismissRace();
-    }
-  }, [expanded, race, isRunning, onDismissRace]);
-
-  useEffect(() => {
-    if (!isRunning) return;
-    setNowMs(Date.now());
-    const t = window.setInterval(() => setNowMs(Date.now()), 1000);
-    return () => window.clearInterval(t);
-  }, [isRunning, race?.startedAt]);
+  }, [accounts, accountId, lastTargetAccountId]);
 
   const accountEvalMap = useMemo(() => {
     const map = new Map<string, AccountQualification>();
-    for (const acct of accounts) {
-      map.set(acct.id, evaluateAccountForSpecs(acct, selectedSpecs));
+    for (const a of accounts) {
+      map.set(a.id, evaluateAccountForSpecs(a, selectedSpecs, isEn));
     }
     return map;
-  }, [accounts, selectedSpecs]);
+  }, [accounts, selectedSpecs, isEn]);
+
+  const qualifiedAccounts = useMemo(
+    () => accounts.filter((a) => accountEvalMap.get(a.id)?.qualifies !== false),
+    [accounts, accountEvalMap]
+  );
 
   const hasAnyEligibilityInfo = useMemo(
     () => accounts.some((a) => accountEvalMap.get(a.id)?.hasInfo),
     [accounts, accountEvalMap]
   );
 
-  const qualifiedAccounts = useMemo(
-    () => accounts.filter((a) => accountEvalMap.get(a.id)?.qualifies),
-    [accounts, accountEvalMap]
-  );
-
   const autoEligibleCount = hasAnyEligibilityInfo ? qualifiedAccounts.length : accounts.length;
 
-  const showForm = expanded && !isRunning;
+  useEffect(() => {
+    if (!race || (race.status !== 'running' && race.status !== 'cleaning')) return;
+    setNowMs(Date.now());
+    const t = window.setInterval(() => setNowMs(Date.now()), 500);
+    return () => window.clearInterval(t);
+  }, [race?.id, race?.status]);
 
-  if (!showForm && !race) {
-    return null;
-  }
+  const isRunning = Boolean(race && (race.status === 'running' || race.status === 'cleaning'));
+  if (!race && !expanded) return null;
 
-  if (race && !showForm) {
-    const startMs = Date.parse(race.startedAt) || nowMs;
-    const elapsedSec = Math.max(0, Math.floor((nowMs - startMs) / 1000));
-    const elapsedStr = `${String(Math.floor(elapsedSec / 60)).padStart(2, '0')}:${String(elapsedSec % 60).padStart(2, '0')}`;
-
+  if (race) {
+    const elapsedSec = Math.max(0, Math.floor((nowMs - Date.parse(race.startedAt)) / 1000));
+    const elapsedStr = `${Math.floor(elapsedSec / 60)}:${String(elapsedSec % 60).padStart(2, '0')}`;
     const stateIcon =
       race.status === 'completed'
         ? '✓'
-        : race.status === 'stopped'
-          ? '■'
-          : race.status === 'failed'
-            ? '!'
-            : null;
-
+        : race.status === 'failed'
+          ? '!'
+          : race.status === 'stopped'
+            ? '■'
+            : '⚡';
     const badgeCls =
       race.status === 'completed'
         ? 'ok'
@@ -241,17 +231,27 @@ export const RaceArena: React.FC<RaceArenaProps> = ({
               )}
               <strong style={{ fontSize: 13 }}>
                 {isRunning
-                  ? `并发抢卡中 · ${race.tierLabel}`
-                  : `抢卡结束 · ${race.tierLabel}`}
+                  ? isEn
+                    ? `Racing · ${race.tierLabel}`
+                    : `并发抢卡中 · ${race.tierLabel}`
+                  : isEn
+                    ? `Race Finished · ${race.tierLabel}`
+                    : `抢卡结束 · ${race.tierLabel}`}
               </strong>
               <span className={`badge ${badgeCls} tabular`}>
-                已留 {race.wonCount}/{race.targetCount}
+                {isEn
+                  ? `Kept ${race.wonCount}/${race.targetCount}`
+                  : `已留 ${race.wonCount}/${race.targetCount}`}
               </span>
               {race.activeAccountCount > 0 && (
-                <span className="badge tabular">{race.activeAccountCount} 账号并发</span>
+                <span className="badge tabular">
+                  {isEn ? `${race.activeAccountCount} Accounts Parallel` : `${race.activeAccountCount} 账号并发`}
+                </span>
               )}
               {race.totalAttempts > 0 && (
-                <span className="badge tabular">已试 {race.totalAttempts} 次</span>
+                <span className="badge tabular">
+                  {isEn ? `${race.totalAttempts} Attempts` : `已试 ${race.totalAttempts} 次`}
+                </span>
               )}
               {isRunning && <span className="badge tabular">{elapsedStr}</span>}
               <span className="race-live-msg">{race.statusMessage}</span>
@@ -265,7 +265,9 @@ export const RaceArena: React.FC<RaceArenaProps> = ({
                   disabled={race.status === 'cleaning'}
                   onClick={onStopRace}
                 >
-                  {race.status === 'cleaning' ? '清尾中…' : '■ 停抢'}
+                  {race.status === 'cleaning'
+                    ? pick('清尾中…', 'Cleaning…')
+                    : pick('■ 停抢', '■ Stop')}
                 </button>
               ) : (
                 <>
@@ -284,11 +286,11 @@ export const RaceArena: React.FC<RaceArenaProps> = ({
                         });
                       }}
                     >
-                      ↻ 重新抢
+                      {pick('↻ 重新抢', '↻ Retry')}
                     </button>
                   )}
                   <button type="button" className="btn" onClick={onDismissRace}>
-                    关闭
+                    {pick('关闭', 'Close')}
                   </button>
                 </>
               )}
@@ -300,7 +302,7 @@ export const RaceArena: React.FC<RaceArenaProps> = ({
               {race.wonCards.map((card) => (
                 <span key={card.endpoint} className="badge ok tabular" title={card.endpoint}>
                   ✓ {card.accelerator}
-                  {card.vramGb ? ` ${card.vramGb}G` : ''} · {card.accountLabel} · 待用 ({card.sessionName})
+                  {card.vramGb ? ` ${card.vramGb}G` : ''} · {card.accountLabel} · {pick('待用', 'Ready')} ({card.sessionName})
                 </span>
               ))}
             </div>
@@ -309,7 +311,10 @@ export const RaceArena: React.FC<RaceArenaProps> = ({
           {cleanupWarnings.length > 0 && (
             <div className="race-cleanup-warnings" role="alert">
               <div className="race-cleanup-warnings-title">
-                ⚠️ 尾卡清理 / 预检告警（请核查卡池中是否有额外 GPU 仍在计费）
+                {pick(
+                  '⚠️ 尾卡清理 / 预检告警（请核查卡池中是否有额外 GPU 仍在计费）',
+                  '⚠️ Tail Cleanup / Preflight Warning (verify no extra GPUs remain billing)'
+                )}
               </div>
               <ul className="race-cleanup-warnings-list">
                 {cleanupWarnings.map((warn, idx) => (
@@ -350,8 +355,13 @@ export const RaceArena: React.FC<RaceArenaProps> = ({
       <section className="panel quick-race-card">
         <div className="panel-head" style={{ marginBottom: 8 }}>
           <div className="panel-title">
-            <span>⚡ 手动并发抢卡</span>
-            <span className="quick-race-label">可多选，抢齐即按保留张数自动清退多余卡</span>
+            <span>{pick('⚡ 手动并发抢卡', '⚡ Concurrent GPU Racer')}</span>
+            <span className="quick-race-label">
+              {pick(
+                '可多选，抢齐即按保留张数自动清退多余卡',
+                'Multi-spec parallel fan-out; auto-cleans excess grabs once target count is met'
+              )}
+            </span>
           </div>
           <div className="quick-preset-row">
             {QUICK_PRESETS.map((preset) => {
@@ -367,13 +377,13 @@ export const RaceArena: React.FC<RaceArenaProps> = ({
                 </button>
               );
             })}
-            <button type="button" className="btn" onClick={onClose} title="收起">
+            <button type="button" className="btn" onClick={onClose} title={pick('收起', 'Collapse')}>
               ✕
             </button>
           </div>
         </div>
 
-        <div className="vram-tier-grid" role="group" aria-label="多选目标卡型">
+        <div className="vram-tier-grid" role="group" aria-label={pick('多选目标卡型', 'Select target GPU specs')}>
           {GPU_OPTIONS.map((gpu) => {
             const active = selectedSpecs.includes(gpu.id);
             return (
@@ -394,8 +404,8 @@ export const RaceArena: React.FC<RaceArenaProps> = ({
 
         <div className="quick-race-controls">
           <div className="quick-race-group">
-            <span className="quick-race-label">保留</span>
-            <div className="count-group" role="group" aria-label="选择保留张数">
+            <span className="quick-race-label">{pick('保留', 'Keep')}</span>
+            <div className="count-group" role="group" aria-label={pick('选择保留张数', 'Target GPU count')}>
               {COUNT_OPTIONS.map((n) => (
                 <button
                   key={n}
@@ -403,24 +413,30 @@ export const RaceArena: React.FC<RaceArenaProps> = ({
                   className={`count-btn tabular ${count === n ? 'selected' : ''}`}
                   onClick={() => setCount(n)}
                 >
-                  {n} 张
+                  {isEn ? `${n}` : `${n} 张`}
                 </button>
               ))}
             </div>
           </div>
 
           <div className="quick-race-group">
-            <span className="quick-race-label">账号</span>
+            <span className="quick-race-label">{pick('账号', 'Account')}</span>
             <select
               className="select quick-race-account"
               value={accountId}
               onChange={(e) => setAccountId(e.target.value)}
             >
-              <option value="__auto__">全部可用账号并发 ({autoEligibleCount})</option>
+              <option value="__auto__">
+                {isEn
+                  ? `All Eligible Accounts (${autoEligibleCount})`
+                  : `全部可用账号并发 (${autoEligibleCount})`}
+              </option>
               {accounts.map((a) => {
                 const evalInfo = accountEvalMap.get(a.id);
                 const balLabel =
-                  a.ccu !== null ? `${Number(a.ccu.currentBalance ?? 0).toFixed(0)} CU` : '余额待同步';
+                  a.ccu !== null
+                    ? `${Number(a.ccu.currentBalance ?? 0).toFixed(0)} CU`
+                    : pick('余额待同步', 'Balance pending');
                 const suffix = evalInfo?.reason ? ` · ${evalInfo.reason}` : '';
                 return (
                   <option key={a.id} value={a.id}>
@@ -446,19 +462,23 @@ export const RaceArena: React.FC<RaceArenaProps> = ({
               });
             }}
           >
-            {busy ? '启动中…' : '⚡ 并发抢卡'}
+            {busy ? pick('启动中…', 'Starting…') : pick('⚡ 并发抢卡', '⚡ Start Race')}
           </button>
         </div>
 
         {showZeroQualifiedWarn && (
           <div className="race-qualify-warn" role="alert">
-            ⚠️ 当前所选卡型暂无符合权限且有余额的可用账号（0/{accounts.length}），请放宽卡型选择或检查账号余额与可用卡型。
+            {isEn
+              ? `⚠️ 0/${accounts.length} accounts qualify (balance & GPU eligibility). Broaden GPU selection or check account balances.`
+              : `⚠️ 当前所选卡型暂无符合权限且有余额的可用账号（0/${accounts.length}），请放宽卡型选择或检查账号余额与可用卡型。`}
           </div>
         )}
 
         {showSelectedAccountWarn && selectedAccount && (
           <div className="race-qualify-warn" role="alert">
-            ⚠️ 所选账号「{selectedAccount.label}」{selectedAccountEval?.reason || '暂不符合所选卡型要求'}，建议切换账号或调整目标卡型。
+            {isEn
+              ? `⚠️ Account "${selectedAccount.label}": ${selectedAccountEval?.reason || 'not eligible for selected specs'}. Consider switching accounts or specs.`
+              : `⚠️ 所选账号「${selectedAccount.label}」${selectedAccountEval?.reason || '暂不符合所选卡型要求'}，建议切换账号或调整目标卡型。`}
           </div>
         )}
       </section>

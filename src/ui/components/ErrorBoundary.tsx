@@ -1,4 +1,5 @@
 import React from 'react';
+import { getCurrentLocale } from '../lib/i18n';
 
 interface ErrorBoundaryState {
   error: Error | null;
@@ -13,6 +14,7 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
 
   render() {
     if (this.state.error) {
+      const isEn = getCurrentLocale() === 'en';
       return (
         <div
           style={{
@@ -39,13 +41,15 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
             }}
           >
             <div style={{ fontWeight: 700, fontSize: 15, color: '#ef4444' }}>
-              Colab GPU 面板渲染异常
+              {isEn ? 'Colab GPU Panel Render Error' : 'Colab GPU 面板渲染异常'}
             </div>
             <div style={{ fontSize: 12.5, color: 'var(--text-2, #4b5563)', wordBreak: 'break-word' }}>
-              {this.state.error.message || '未知界面错误'}
+              {this.state.error.message || (isEn ? 'Unknown UI error' : '未知界面错误')}
             </div>
             <div style={{ fontSize: 12, color: 'var(--text-3, #6b7280)' }}>
-              提示：若刚刚更新过插件，可能是缓存的服务端旧进程返回的字段格式不一致；点击刷新或重开面板即可。
+              {isEn
+                ? 'Tip: If you just upgraded the plugin, the host may still be running a cached backend process. Reload the panel or toggle agy-colab in Plugins Manager.'
+                : '提示：若刚刚更新过插件，可能是缓存的服务端旧进程返回的字段格式不一致；点击刷新或重开面板即可。'}
             </div>
             <div>
               <button
@@ -53,7 +57,7 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
                 className="btn btn-primary"
                 onClick={() => window.location.reload()}
               >
-                ↻ 刷新重试
+                {isEn ? '↻ Reload' : '↻ 刷新重试'}
               </button>
             </div>
           </div>

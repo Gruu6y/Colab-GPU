@@ -6,6 +6,7 @@ import { RaceArena, type StartRaceInput } from './components/RaceArena';
 import { RuntimeCard } from './components/RuntimeCard';
 import { StatusBeacon } from './components/StatusBeacon';
 import { TaskPipeline } from './components/TaskPipeline';
+import { useI18n } from './lib/i18n';
 import { EXPECTED_PROTOCOL_VERSION, mcpClient } from './lib/mcp-client';
 import {
   createClientSyncTracker,
@@ -64,9 +65,9 @@ function getDiskBuildId(): string | null {
   return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : null;
 }
 
-function formatSpecLabel(specs: GpuCandidateId[]): string {
+function formatSpecLabel(specs: GpuCandidateId[], isEn: boolean): string {
   const unique = SPEC_PRIORITY_ORDER.filter((id) => specs.includes(id));
-  if (unique.length === 0) return '未选卡型';
+  if (unique.length === 0) return isEn ? 'No specs selected' : '未选卡型';
   if (unique.length <= 3) {
     return unique
       .map((id) =>
@@ -80,7 +81,7 @@ function formatSpecLabel(specs: GpuCandidateId[]): string {
       id === 'A100_40' ? 'A100 40G' : id === 'A100_80' ? 'A100 80G' : GPU_CATALOG[id].shortLabel
     )
     .join(' / ');
-  return `${head} 等${unique.length}种`;
+  return isEn ? `${head} +${unique.length - 2} more` : `${head} 等${unique.length}种`;
 }
 
 function minVramForSpecs(specs: GpuCandidateId[]): VramTierGb {
@@ -92,11 +93,11 @@ function minVramForSpecs(specs: GpuCandidateId[]): VramTierGb {
   return 16;
 }
 
-function formatSnoozeDurationLabel(minutes: number): string {
+function formatSnoozeDurationLabel(minutes: number, isEn: boolean): string {
   if (minutes >= 60 && minutes % 60 === 0) {
-    return `${minutes / 60} 小时`;
+    return isEn ? `${minutes / 60}h` : `${minutes / 60} 小时`;
   }
-  return `${minutes} 分钟`;
+  return isEn ? `${minutes}m` : `${minutes} 分钟`;
 }
 
 const PENDING_NOTES_KEY = 'agy-colab:pending-notes';
@@ -132,6 +133,9 @@ function writePendingNotes(map: Record<string, string>): void {
 }
 
 export const App: React.FC = () => {
+  const { isEn, pick, applyHostLocaleHint } = useI18n();
+  const isEnRef = useRef(isEn);
+  isEnRef.current = isEn;
   const isEmbeddedHost = useMemo(() => mcpClient.isEmbedded(), []);
   const [connectingHost, setConnectingHost] = useState<boolean>(isEmbeddedHost);
   const [hostConnectError, setHostConnectError] = useState<string | null>(null);
@@ -261,7 +265,11 @@ export const App: React.FC = () => {
         pollBackoffRef.current = Math.min(3, pollBackoffRef.current + 1);
         setLastPollError(msg);
         if (!silent) {
-          showToast(`刷新受阻，暂保留上次数据: ${msg}`);
+          showToast(
+            isEnRef.current
+              ? `Refresh failed (showing cached data): ${msg}`
+              : `刷新受阻，暂保留上次数据: ${msg}`
+          );
         }
         return false;
       } finally {
@@ -279,6 +287,9 @@ export const App: React.FC = () => {
     void mcpClient.init({
       onThemeChange: (nextTheme) => {
         document.documentElement.setAttribute('data-theme', nextTheme);
+      },
+      onLocaleHint: (rawLocale) => {
+        applyHostLocaleHint(rawLocale);
       },
       onHostConnected: (connected, _canOpenLink, connectError) => {
         setHostConnected(connected);
@@ -308,14 +319,21 @@ export const App: React.FC = () => {
               const msg = err instanceof Error ? err.message : String(err);
               pollBackoffRef.current = Math.min(3, pollBackoffRef.current + 1);
               setLastPollError(msg);
-              setHostConnectError(`已连接宿主，但首次拉取状态失败：${msg}`);
+              setHostConnectError(
+                isEnRef.current
+                  ? `Host connected, but initial sync failed: ${msg}`
+                  : `已连接宿主，但首次拉取状态失败：${msg}`
+              );
               setConnectingHost(false);
-              showToast(`初始化拉取失败: ${msg}`);
+              showToast(isEnRef.current ? `Initial sync failed: ${msg}` : `初始化拉取失败: ${msg}`);
             });
         } else {
           if (mcpClient.isEmbedded()) {
             setHostConnectError(
-              connectError || '连接 Antigravity 宿主超时，请点击「重连宿主」重试'
+              connectError ||
+                (isEnRef.current
+                  ? 'Timed out connecting to Antigravity host. Click "Reconnect Host" to retry.'
+                  : '连接 Antigravity 宿主超时，请点击「重连宿主」重试')
             );
           } else {
             setHostConnectError(null);
@@ -341,7 +359,7 @@ export const App: React.FC = () => {
         if (rawSnap.activeRace !== undefined) setRace(rawSnap.activeRace);
       },
     });
-  }, [applyPendingNotesAndDetectStale, showToast]);
+  }, [applyPendingNotesAndDetectStale, applyHostLocaleHint, showToast]);
 
   // Calm serial polling in live mode with visibility pause + exponential backoff
   useEffect(() => {
@@ -450,18 +468,20 @@ export const App: React.FC = () => {
         const ok = await fetchLive({ silent: false, force: true });
         if (ok) {
           setHostConnectError(null);
-          showToast('已同步最新 Colab 状态');
+          showToast(pick('已同步最新 Colab 状态', 'Synced latest Colab state'));
         }
         return;
       }
 
       const ok = await mcpClient.reconnect();
       if (ok) {
-        showToast('已重新连接到 Antigravity 宿主');
+        showToast(pick('已重新连接到 Antigravity 宿主', 'Reconnected to Antigravity host'));
       } else {
-        const msg = mcpClient.getLastConnectError() || '仍未连接到 Antigravity 宿主';
+        const msg =
+          mcpClient.getLastConnectError() ||
+          pick('仍未连接到 Antigravity 宿主', 'Still unable to reach Antigravity host');
         setHostConnectError(msg);
-        showToast(`重连宿主失败: ${msg}`);
+        showToast(pick(`重连宿主失败: ${msg}`, `Reconnect failed: ${msg}`));
       }
     } finally {
       setReconnecting(false);
@@ -474,7 +494,9 @@ export const App: React.FC = () => {
     snoozeMinutes = 60
   ) => {
     if (!hostConnected) {
-      showToast('尚未连接到 Antigravity 宿主，请先点击「重连宿主」');
+      showToast(
+        pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
+      );
       return;
     }
     const target = dashboard.runtimes.find((r) => r.endpoint === endpoint);
@@ -510,13 +532,20 @@ export const App: React.FC = () => {
       });
       showToast(
         keep
-          ? `已静默保留 ${targetName} ${formatSnoozeDurationLabel(effectiveMinutes)}，到期若仍空置会再次提醒`
-          : `已恢复 ${targetName} 空烧提醒`
+          ? isEn
+            ? `Snoozed ${targetName} for ${formatSnoozeDurationLabel(effectiveMinutes, true)}; will re-alert if still idle`
+            : `已静默保留 ${targetName} ${formatSnoozeDurationLabel(effectiveMinutes, false)}，到期若仍空置会再次提醒`
+          : isEn
+            ? `Resumed idle alerts for ${targetName}`
+            : `已恢复 ${targetName} 空烧提醒`
       );
       void fetchLive({ silent: true });
     } catch (err) {
+      const errStr = err instanceof Error ? err.message : String(err);
       showToast(
-        `${keep ? '保留' : '恢复提醒'}写入失败，正在同步真实状态: ${err instanceof Error ? err.message : String(err)}`
+        isEn
+          ? `Failed to update snooze, syncing state: ${errStr}`
+          : `${keep ? '保留' : '恢复提醒'}写入失败，正在同步真实状态: ${errStr}`
       );
       void fetchLive({ silent: true });
     }
@@ -527,17 +556,24 @@ export const App: React.FC = () => {
       if (isEmbeddedHost) {
         await handleReconnectHost();
       } else {
-        showToast('尚未连接到 Antigravity 宿主，请在 Antigravity 插件侧边栏打开');
+        showToast(
+          pick(
+            '尚未连接到 Antigravity 宿主，请在 Antigravity 插件侧边栏打开',
+            'Not connected to Antigravity host; open this panel inside Antigravity Sidecar'
+          )
+        );
       }
       return;
     }
     const ok = await fetchLive({ silent: false, force: true });
-    if (ok) showToast('已拉取最新 Colab 状态');
+    if (ok) showToast(pick('已拉取最新 Colab 状态', 'Fetched latest Colab state'));
   };
 
   const handleUpdateAccountNote = async (accountId: string, note: string) => {
     if (!hostConnected) {
-      showToast('尚未连接到 Antigravity 宿主，请先点击「重连宿主」');
+      showToast(
+        pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
+      );
       return;
     }
     const cleanNote = note.trim();
@@ -568,25 +604,37 @@ export const App: React.FC = () => {
         delete pendingNotesRef.current[accountId];
         writePendingNotes(pendingNotesRef.current);
         await fetchLive({ force: true });
-        showToast('备注已保存');
+        showToast(pick('备注已保存', 'Note saved'));
       } else {
         pendingNotesRef.current[accountId] = cleanNote;
         writePendingNotes(pendingNotesRef.current);
         setBackendStale(true);
-        showToast('备注已暂存；重载 agy-colab 插件后将自动写入磁盘');
+        showToast(
+          pick(
+            '备注已暂存；重载 agy-colab 插件后将自动写入磁盘',
+            'Note staged; will persist automatically once agy-colab plugin is reloaded'
+          )
+        );
       }
     } catch (err) {
-      showToast(`更新失败: ${err instanceof Error ? err.message : String(err)}`);
+      showToast(
+        pick(
+          `更新失败: ${err instanceof Error ? err.message : String(err)}`,
+          `Update failed: ${err instanceof Error ? err.message : String(err)}`
+        )
+      );
     }
   };
 
   const handleRenameAccount = async (accountId: string, label: string) => {
     const cleanLabel = label.trim();
     if (!cleanLabel) {
-      throw new Error('账号别名不能为空');
+      throw new Error(pick('账号别名不能为空', 'Account label cannot be empty'));
     }
     if (!hostConnected) {
-      const err = new Error('尚未连接到 Antigravity 宿主，请先点击「重连宿主」');
+      const err = new Error(
+        pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
+      );
       showToast(err.message);
       throw err;
     }
@@ -610,18 +658,20 @@ export const App: React.FC = () => {
         label: cleanLabel,
       });
       await fetchLive({ silent: true, force: true });
-      showToast(`账号别名已更新为「${cleanLabel}」`);
+      showToast(pick(`账号别名已更新为「${cleanLabel}」`, `Renamed account to "${cleanLabel}"`));
     } catch (err) {
       void fetchLive({ silent: true });
       const msg = err instanceof Error ? err.message : String(err);
-      showToast(`重命名失败: ${msg}`);
+      showToast(pick(`重命名失败: ${msg}`, `Rename failed: ${msg}`));
       throw err;
     }
   };
 
   const handleRemoveAccount = async (accountId: string) => {
     if (!hostConnected) {
-      const err = new Error('尚未连接到 Antigravity 宿主，请先点击「重连宿主」');
+      const err = new Error(
+        pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
+      );
       showToast(err.message);
       throw err;
     }
@@ -639,10 +689,10 @@ export const App: React.FC = () => {
         setSelectedAccountId(null);
       }
       await fetchLive({ force: true });
-      showToast(`已移除账号 ${targetLabel}`);
+      showToast(pick(`已移除账号 ${targetLabel}`, `Removed account ${targetLabel}`));
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      showToast(`移除账号失败: ${msg}`);
+      showToast(pick(`移除账号失败: ${msg}`, `Failed to remove account: ${msg}`));
       throw err;
     }
   };
@@ -650,11 +700,13 @@ export const App: React.FC = () => {
   const handleStartRace = async (input: StartRaceInput) => {
     const specs = SPEC_PRIORITY_ORDER.filter((id) => input.specs.includes(id));
     if (specs.length === 0) {
-      showToast('请至少选择一种要抢的显卡');
+      showToast(pick('请至少选择一种要抢的显卡', 'Select at least one target GPU spec'));
       return;
     }
     if (!hostConnected) {
-      showToast('尚未连接到 Antigravity 宿主，请先点击「重连宿主」');
+      showToast(
+        pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
+      );
       return;
     }
     const minVramGb = minVramForSpecs(specs);
@@ -672,7 +724,12 @@ export const App: React.FC = () => {
         setRacerExpanded(false);
       }
     } catch (err) {
-      showToast(`启动抢卡失败: ${err instanceof Error ? err.message : String(err)}`);
+      showToast(
+        pick(
+          `启动抢卡失败: ${err instanceof Error ? err.message : String(err)}`,
+          `Failed to start race: ${err instanceof Error ? err.message : String(err)}`
+        )
+      );
     } finally {
       setRaceBusy(false);
     }
@@ -680,7 +737,9 @@ export const App: React.FC = () => {
 
   const handleStopRace = async () => {
     if (!hostConnected) {
-      showToast('尚未连接到 Antigravity 宿主，请先点击「重连宿主」');
+      showToast(
+        pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
+      );
       return;
     }
     try {
@@ -688,7 +747,12 @@ export const App: React.FC = () => {
       setRace(res?.race ?? null);
       void fetchLive({ silent: true });
     } catch (err) {
-      showToast(`停止失败: ${err instanceof Error ? err.message : String(err)}`);
+      showToast(
+        pick(
+          `停止失败: ${err instanceof Error ? err.message : String(err)}`,
+          `Stop failed: ${err instanceof Error ? err.message : String(err)}`
+        )
+      );
     }
   };
 
@@ -701,7 +765,9 @@ export const App: React.FC = () => {
 
   const handleConfirmStop = async (rt: RuntimeView) => {
     if (!hostConnected) {
-      showToast('尚未连接到 Antigravity 宿主，请先点击「重连宿主」');
+      showToast(
+        pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
+      );
       return;
     }
     setStopBusy(true);
@@ -721,11 +787,20 @@ export const App: React.FC = () => {
           };
         }
       }
-      showToast(res.stopped ? `已停机并核验释放 ${rt.sessionName}` : '停机核验未归零，请重试');
+      showToast(
+        res.stopped
+          ? pick(`已停机并核验释放 ${rt.sessionName}`, `Stopped and verified release of ${rt.sessionName}`)
+          : pick('停机核验未归零，请重试', 'Stop verification did not reach zero; please retry')
+      );
       setConfirmRuntime(null);
       await fetchLive({ force: true });
     } catch (err) {
-      showToast(`停机失败: ${err instanceof Error ? err.message : String(err)}`);
+      showToast(
+        pick(
+          `停机失败: ${err instanceof Error ? err.message : String(err)}`,
+          `Stop failed: ${err instanceof Error ? err.message : String(err)}`
+        )
+      );
     } finally {
       setStopBusy(false);
     }
@@ -733,16 +808,23 @@ export const App: React.FC = () => {
 
   const handleUpdateLease = async (endpoint: string, owner: string) => {
     if (!hostConnected) {
-      showToast('尚未连接到 Antigravity 宿主，请先点击「重连宿主」');
+      showToast(
+        pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
+      );
       return;
     }
     fetchSeqRef.current += 1;
     try {
       await mcpClient.callTool('app_update_lease', { endpoint, owner });
       await fetchLive({ force: true });
-      showToast(`已更新归属标签：${owner}`);
+      showToast(pick(`已更新归属标签：${owner}`, `Updated lease owner: ${owner}`));
     } catch (err) {
-      showToast(`更新归属失败: ${err instanceof Error ? err.message : String(err)}`);
+      showToast(
+        pick(
+          `更新归属失败: ${err instanceof Error ? err.message : String(err)}`,
+          `Failed to update lease: ${err instanceof Error ? err.message : String(err)}`
+        )
+      );
     }
   };
 
@@ -768,10 +850,13 @@ export const App: React.FC = () => {
             }}
           >
             <span className="status-dot race" />
-            <span>正在连接 Antigravity 宿主…</span>
+            <span>{pick('正在连接 Antigravity 宿主…', 'Connecting to Antigravity Host…')}</span>
           </div>
           <div style={{ fontSize: 12, color: 'var(--text-3)' }}>
-            正在建立 MCP 通道并同步 Colab 账号池、卡池与代理池状态
+            {pick(
+              '正在建立 MCP 通道并同步 Colab 账号池、卡池与代理池状态',
+              'Establishing MCP channel and syncing Colab accounts, GPUs, and proxy pool'
+            )}
           </div>
         </div>
       </div>
@@ -796,10 +881,12 @@ export const App: React.FC = () => {
   const proxyPool = dashboard.proxyPoolStatus;
   const proxyEnabled = Boolean(dashboard.config?.proxyEnabled);
   const proxySummaryText = !proxyEnabled
-    ? '直连'
+    ? pick('直连', 'Direct')
     : proxyPool && proxyPool.enabledCount > 0
-      ? `代理池 ${proxyPool.healthyCount}/${proxyPool.enabledCount} 健康`
-      : '代理开';
+      ? isEn
+        ? `Proxy ${proxyPool.healthyCount}/${proxyPool.enabledCount} Up`
+        : `代理池 ${proxyPool.healthyCount}/${proxyPool.enabledCount} 健康`
+      : pick('代理开', 'Proxy On');
   const proxyPillCls = !proxyEnabled
     ? ''
     : proxyPool && proxyPool.enabledCount > 0
@@ -812,16 +899,28 @@ export const App: React.FC = () => {
 
   const kpiHealthText =
     dashboard.totals.ghostCount > 0
-      ? `${dashboard.totals.ghostCount} 张幽灵卡!`
+      ? isEn
+        ? `${dashboard.totals.ghostCount} Ghost GPU(s)!`
+        : `${dashboard.totals.ghostCount} 张幽灵卡!`
       : dashboard.totals.idleBurnCount > 0
-        ? `${dashboard.totals.idleBurnCount} 张疑似空烧`
+        ? isEn
+          ? `${dashboard.totals.idleBurnCount} Idle Suspect`
+          : `${dashboard.totals.idleBurnCount} 张疑似空烧`
         : dashboard.totals.activeRuntimeCount === 0
-          ? `暂无在跑实例 · ${proxySummaryText}`
+          ? isEn
+            ? `No Active GPUs · ${proxySummaryText}`
+            : `暂无在跑实例 · ${proxySummaryText}`
           : readyPoolCount > 0 && dashboard.totals.inUseCount === 0
-            ? `${readyPoolCount} 张待用就绪 · ${proxySummaryText}`
+            ? isEn
+              ? `${readyPoolCount} Ready · ${proxySummaryText}`
+              : `${readyPoolCount} 张待用就绪 · ${proxySummaryText}`
             : readyPoolCount > 0
-              ? `运行正常 (含 ${readyPoolCount} 待用)`
-              : `运行正常 · ${proxySummaryText}`;
+              ? isEn
+                ? `Healthy (${readyPoolCount} Ready)`
+                : `运行正常 (含 ${readyPoolCount} 待用)`
+              : isEn
+                ? `Healthy · ${proxySummaryText}`
+                : `运行正常 · ${proxySummaryText}`;
 
   const boundTasksForConfirm = confirmRuntime
     ? tasks.filter(
@@ -879,9 +978,12 @@ export const App: React.FC = () => {
         <div className="alert-banner warning">
           <div className="alert-inner">
             <div className="alert-text">
-              <strong>ℹ 未连接到 Antigravity MCP 宿主</strong>
+              <strong>{pick('ℹ 未连接到 Antigravity MCP 宿主', 'ℹ Not Connected to Antigravity MCP Host')}</strong>
               <span>
-                当前在独立浏览器中打开，无法调用真实后端服务；请在 Antigravity 插件侧边栏内打开以管理 Colab 账号与卡池。
+                {pick(
+                  '当前在独立浏览器中打开，无法调用真实后端服务；请在 Antigravity 插件侧边栏内打开以管理 Colab 账号与卡池。',
+                  'Running in a standalone browser without MCP backend access. Open this panel inside the Antigravity Sidecar to manage Colab accounts and GPUs.'
+                )}
               </span>
             </div>
           </div>
@@ -892,7 +994,7 @@ export const App: React.FC = () => {
         <div className="alert-banner warning">
           <div className="alert-inner">
             <div className="alert-text">
-              <strong>⚠ 宿主连接异常</strong>
+              <strong>{pick('⚠ 宿主连接异常', '⚠ Host Connection Error')}</strong>
               <span>{hostConnectError}</span>
             </div>
             <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
@@ -902,14 +1004,16 @@ export const App: React.FC = () => {
                 disabled={reconnecting}
                 onClick={() => void handleReconnectHost()}
               >
-                {reconnecting ? '重连中…' : '↻ 重连宿主'}
+                {reconnecting
+                  ? pick('重连中…', 'Reconnecting…')
+                  : pick('↻ 重连宿主', '↻ Reconnect Host')}
               </button>
               <button
                 type="button"
                 className="btn"
                 onClick={() => setHostConnectError(null)}
               >
-                忽略
+                {pick('忽略', 'Dismiss')}
               </button>
             </div>
           </div>
@@ -946,13 +1050,13 @@ export const App: React.FC = () => {
           <div className="right-stage">
             <section className="kpi-grid">
               <div className="kpi-card">
-                <div className="kpi-label">总可用算力</div>
+                <div className="kpi-label">{pick('总可用算力', 'Total Balance')}</div>
                 <div className="kpi-val tabular">
                   {Number(dashboard.totals.totalBalance || 0).toFixed(1)} CU
                 </div>
               </div>
               <div className="kpi-card">
-                <div className="kpi-label">当前烧费速率</div>
+                <div className="kpi-label">{pick('当前烧费速率', 'Burn Rate')}</div>
                 <div
                   className="kpi-val tabular"
                   style={{
@@ -964,17 +1068,21 @@ export const App: React.FC = () => {
                 </div>
               </div>
               <div className="kpi-card">
-                <div className="kpi-label">卡池 · 在用 / 待用</div>
+                <div className="kpi-label">{pick('卡池 · 在用 / 待用', 'GPUs · In Use / Ready')}</div>
                 <div className="kpi-val tabular">
                   {dashboard.totals.activeRuntimeCount === 0
-                    ? '0 张'
+                    ? pick('0 张', '0 Active')
                     : readyPoolCount > 0
-                      ? `在用 ${dashboard.totals.inUseCount} · 待用 ${readyPoolCount}`
-                      : `${dashboard.totals.inUseCount} / ${dashboard.totals.activeRuntimeCount} 张`}
+                      ? isEn
+                        ? `${dashboard.totals.inUseCount} In Use · ${readyPoolCount} Ready`
+                        : `在用 ${dashboard.totals.inUseCount} · 待用 ${readyPoolCount}`
+                      : isEn
+                        ? `${dashboard.totals.inUseCount} / ${dashboard.totals.activeRuntimeCount} Active`
+                        : `${dashboard.totals.inUseCount} / ${dashboard.totals.activeRuntimeCount} 张`}
                 </div>
               </div>
               <div className="kpi-card">
-                <div className="kpi-label">空烧 / 幽灵核查</div>
+                <div className="kpi-label">{pick('空烧 / 幽灵核查', 'Watchdog / Ghosts')}</div>
                 <div
                   className="kpi-val tabular"
                   style={{
@@ -995,24 +1103,30 @@ export const App: React.FC = () => {
 
             <div className="pool-section-head">
               <div className="panel-title">
-                <span>🔥 卡池 · 当前计费 GPU</span>
-                <span className="badge ok tabular">在用 {dashboard.totals.inUseCount}</span>
+                <span>{pick('🔥 卡池 · 当前计费 GPU', '🔥 GPU Pool · Active Billing')}</span>
+                <span className="badge ok tabular">
+                  {isEn ? `In Use ${dashboard.totals.inUseCount}` : `在用 ${dashboard.totals.inUseCount}`}
+                </span>
                 {readyPoolCount > 0 && (
-                  <span className="badge race tabular">待用 {readyPoolCount}</span>
+                  <span className="badge race tabular">
+                    {isEn ? `Ready ${readyPoolCount}` : `待用 ${readyPoolCount}`}
+                  </span>
                 )}
                 {dashboard.totals.idleBurnCount > 0 && (
                   <span className="badge run tabular">
-                    疑似空烧 {dashboard.totals.idleBurnCount}
+                    {isEn ? `Idle ${dashboard.totals.idleBurnCount}` : `疑似空烧 ${dashboard.totals.idleBurnCount}`}
                   </span>
                 )}
                 {dashboard.totals.ghostCount > 0 && (
-                  <span className="badge crit tabular">幽灵卡 {dashboard.totals.ghostCount}</span>
+                  <span className="badge crit tabular">
+                    {isEn ? `Ghost ${dashboard.totals.ghostCount}` : `幽灵卡 ${dashboard.totals.ghostCount}`}
+                  </span>
                 )}
                 <button
                   type="button"
                   className={`badge ${proxyPillCls} tabular`}
                   style={{ cursor: 'pointer' }}
-                  title="点击配置多代理池与全池测速"
+                  title={pick('点击配置多代理池与全池测速', 'Configure multi-exit proxy pool & run probes')}
                   onClick={() => setModalState({ open: true, tab: 'proxy' })}
                 >
                   {proxySummaryText}
@@ -1024,7 +1138,7 @@ export const App: React.FC = () => {
                   className="chip active"
                   onClick={() => setSelectedAccountId(null)}
                 >
-                  仅看选定账号 · 点此看全卡池 ✕
+                  {pick('仅看选定账号 · 点此看全卡池 ✕', 'Filtered by account · Show all ✕')}
                 </button>
               )}
             </div>
@@ -1032,12 +1146,18 @@ export const App: React.FC = () => {
             {visibleRuntimes.length === 0 ? (
               <div className="empty-state">
                 <div style={{ fontWeight: 600, fontSize: 13.5, marginBottom: 4 }}>
-                  当前没有正在计费的 GPU 实例
+                  {pick('当前没有正在计费的 GPU 实例', 'No Active Billing GPU Instances')}
                 </div>
                 <div style={{ fontSize: 12, color: 'var(--text-3)', marginBottom: 10 }}>
                   {dashboard.accounts.length === 0
-                    ? '先点击上方「⚙ 设置」一键导入 ~/.colab-accounts 或登录新 Google 账号，即可看到真实余额与卡况。'
-                    : '0 CU/hr 空闲安全状态 · 需要立即用卡时可点击上方「⚡ 抢卡」按显存梯度快速抢卡。'}
+                    ? pick(
+                        '先点击上方「⚙ 设置」一键导入 ~/.colab-accounts 或登录新 Google 账号，即可看到真实余额与卡况。',
+                        'Click "⚙ Settings" above to import ~/.colab-accounts or sign in with Google OAuth to view real balances and GPUs.'
+                      )
+                    : pick(
+                        '0 CU/hr 空闲安全状态 · 需要立即用卡时可点击上方「⚡ 抢卡」按显存梯度快速抢卡。',
+                        '0.00 CU/hr safe idle state · Click "⚡ Race" above to grab target GPUs concurrently.'
+                      )}
                 </div>
                 {dashboard.accounts.length === 0 ? (
                   <button
@@ -1045,7 +1165,7 @@ export const App: React.FC = () => {
                     className="btn btn-primary"
                     onClick={() => setModalState({ open: true, tab: 'import' })}
                   >
-                    导入本机账号 / 登录 Google
+                    {pick('导入本机账号 / 登录 Google', 'Import Local / Google OAuth')}
                   </button>
                 ) : (
                   <div
@@ -1056,14 +1176,14 @@ export const App: React.FC = () => {
                       className="btn btn-primary"
                       onClick={() => setActivePage('tasks')}
                     >
-                      📋 前往任务池
+                      {pick('📋 前往任务池', '📋 Open Task Pool')}
                     </button>
                     <button
                       type="button"
                       className="btn"
                       onClick={() => setRacerExpanded(true)}
                     >
-                      ⚡ 手动抢卡
+                      {pick('⚡ 手动抢卡', '⚡ Quick Race')}
                     </button>
                   </div>
                 )}
@@ -1091,21 +1211,30 @@ export const App: React.FC = () => {
           <div className="pool-context-strip">
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               <span className="badge tabular">
-                账号池 {dashboard.accounts.length} 号 ·{' '}
-                {Number(dashboard.totals.totalBalance || 0).toFixed(1)} CU
+                {isEn
+                  ? `${dashboard.accounts.length} Accounts · ${Number(dashboard.totals.totalBalance || 0).toFixed(1)} CU`
+                  : `账号池 ${dashboard.accounts.length} 号 · ${Number(dashboard.totals.totalBalance || 0).toFixed(1)} CU`}
               </span>
-              <span className="badge tabular">卡池 在用 {dashboard.totals.inUseCount} 张</span>
+              <span className="badge tabular">
+                {isEn
+                  ? `GPUs In Use ${dashboard.totals.inUseCount}`
+                  : `卡池 在用 ${dashboard.totals.inUseCount} 张`}
+              </span>
               {readyPoolCount > 0 && (
-                <span className="badge race tabular">待用 {readyPoolCount} 张</span>
+                <span className="badge race tabular">
+                  {isEn ? `Ready ${readyPoolCount}` : `待用 ${readyPoolCount} 张`}
+                </span>
               )}
               {dashboard.totals.idleBurnCount > 0 && (
                 <span className="badge run tabular">
-                  ⚠ {dashboard.totals.idleBurnCount} 张疑似空烧
+                  {isEn
+                    ? `⚠ ${dashboard.totals.idleBurnCount} Idle Suspect`
+                    : `⚠ ${dashboard.totals.idleBurnCount} 张疑似空烧`}
                 </span>
               )}
             </div>
             <button type="button" className="btn" onClick={() => setActivePage('pools')}>
-              查看账号池 &amp; 卡池 →
+              {pick('查看账号池 & 卡池 →', 'View Accounts & GPUs →')}
             </button>
           </div>
 

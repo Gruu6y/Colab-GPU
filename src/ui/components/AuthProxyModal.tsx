@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { getCurrentLocale, useI18n } from '../lib/i18n';
 import { mcpClient } from '../lib/mcp-client';
 import type {
   AccountView,
@@ -26,32 +27,45 @@ interface AuthProxyModalProps {
   onAccountAdded: (msg: string) => void;
 }
 
-const STRATEGY_OPTIONS: Array<{ value: ProxyPoolStrategy; label: string }> = [
+const STRATEGY_OPTIONS_ZH: Array<{ value: ProxyPoolStrategy; label: string }> = [
   { value: 'per_account', label: '按账号亲和（防关联推荐）' },
   { value: 'fastest', label: '最低延迟优先' },
   { value: 'round_robin', label: '轮询均衡' },
 ];
 
+const STRATEGY_OPTIONS_EN: Array<{ value: ProxyPoolStrategy; label: string }> = [
+  { value: 'per_account', label: 'Per-Account Affinity (Recommended)' },
+  { value: 'fastest', label: 'Fastest Latency First' },
+  { value: 'round_robin', label: 'Round Robin' },
+];
+
 function validateProxyUrlClient(
   raw: string
 ): { ok: true; normalized: string } | { ok: false; error: string } {
+  const isEn = getCurrentLocale() === 'en';
   const trimmed = raw.trim();
   if (!trimmed) {
     return {
       ok: false,
-      error: '代理地址不能为空，请以 http:// 或 https:// 开头（例如 http://127.0.0.1:7897）',
+      error: isEn
+        ? 'Proxy URL cannot be empty; use http:// or https:// (e.g. http://127.0.0.1:7897)'
+        : '代理地址不能为空，请以 http:// 或 https:// 开头（例如 http://127.0.0.1:7897）',
     };
   }
   if (/[\s\u0000-\u001F\u007F]/.test(trimmed)) {
     return {
       ok: false,
-      error: '代理地址包含非法空白或控制字符，请检查输入',
+      error: isEn
+        ? 'Proxy URL contains invalid whitespace or control characters'
+        : '代理地址包含非法空白或控制字符，请检查输入',
     };
   }
   if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
     return {
       ok: false,
-      error: '代理地址缺少协议前缀，仅支持 http:// 或 https://（不能仅写 host:port）',
+      error: isEn
+        ? 'Missing URL scheme; only http:// or https:// is supported (cannot omit scheme)'
+        : '代理地址缺少协议前缀，仅支持 http:// 或 https://（不能仅写 host:port）',
     };
   }
   let parsed: URL;
@@ -60,26 +74,34 @@ function validateProxyUrlClient(
   } catch {
     return {
       ok: false,
-      error: '代理地址格式无效，请检查主机名、端口或认证信息（例如 http://127.0.0.1:7897）',
+      error: isEn
+        ? 'Invalid proxy URL; check hostname, port, or credentials (e.g. http://127.0.0.1:7897)'
+        : '代理地址格式无效，请检查主机名、端口或认证信息（例如 http://127.0.0.1:7897）',
     };
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     const scheme = parsed.protocol.replace(/:$/, '') || 'unknown';
     return {
       ok: false,
-      error: `不支持的代理协议 "${scheme}://"，仅支持 http:// 或 https://`,
+      error: isEn
+        ? `Unsupported proxy protocol "${scheme}://"; only http:// or https:// is supported`
+        : `不支持的代理协议 "${scheme}://"，仅支持 http:// 或 https://`,
     };
   }
   if (!parsed.hostname) {
     return {
       ok: false,
-      error: '代理地址缺少有效主机名（例如 http://127.0.0.1:7897）',
+      error: isEn
+        ? 'Proxy URL is missing a valid hostname (e.g. http://127.0.0.1:7897)'
+        : '代理地址缺少有效主机名（例如 http://127.0.0.1:7897）',
     };
   }
   if (parsed.port === '0') {
     return {
       ok: false,
-      error: '代理端口号无效，端口必须在 1–65535 之间',
+      error: isEn
+        ? 'Invalid proxy port; port must be between 1 and 65535'
+        : '代理端口号无效，端口必须在 1–65535 之间',
     };
   }
   const normalized =
@@ -115,11 +137,12 @@ function maskProxyUrlClient(raw: string): string {
 }
 
 function defaultNodeNameFromUrl(url: string, fallbackIndex: number): string {
+  const isEn = getCurrentLocale() === 'en';
   try {
     const parsed = new URL(url);
-    return parsed.host || `节点 ${fallbackIndex}`;
+    return parsed.host || (isEn ? `Node ${fallbackIndex}` : `节点 ${fallbackIndex}`);
   } catch {
-    return `节点 ${fallbackIndex}`;
+    return isEn ? `Node ${fallbackIndex}` : `节点 ${fallbackIndex}`;
   }
 }
 
@@ -135,13 +158,14 @@ function normalizePollChoice(sec: number | undefined): number {
 
 function resolveNodeHealthBadge(
   node: Pick<ProxyNodeConfig, 'enabled'>,
-  health: ProxyNodeHealth | undefined
+  health: ProxyNodeHealth | undefined,
+  isEn: boolean
 ): { cls: string; text: string; title?: string } {
   if (!node.enabled) {
-    return { cls: 'muted', text: '已停用' };
+    return { cls: 'muted', text: isEn ? 'Disabled' : '已停用' };
   }
   if (!health) {
-    return { cls: 'muted', text: '未测速' };
+    return { cls: 'muted', text: isEn ? 'Untested' : '未测速' };
   }
   const nowMs = Date.now();
   const cooldownMs = health.cooldownUntil ? Date.parse(health.cooldownUntil) : NaN;
@@ -149,28 +173,32 @@ function resolveNodeHealthBadge(
     const remSec = Math.max(1, Math.ceil((cooldownMs - nowMs) / 1000));
     return {
       cls: 'run',
-      text: '熔断冷却中',
-      title: `剩余冷却约 ${remSec}s${health.lastError ? ` · ${health.lastError}` : ''}`,
+      text: isEn ? 'Cooldown' : '熔断冷却中',
+      title: isEn
+        ? `Cooldown remaining ~${remSec}s${health.lastError ? ` · ${health.lastError}` : ''}`
+        : `剩余冷却约 ${remSec}s${health.lastError ? ` · ${health.lastError}` : ''}`,
     };
   }
   if (!health.healthy && (health.lastCheckedAt || health.failureCount > 0 || health.lastError)) {
     return {
       cls: 'crit',
-      text: '失败',
-      title: health.lastError || '探针连接失败',
+      text: isEn ? 'Failed' : '失败',
+      title: health.lastError || (isEn ? 'Probe failed' : '探针连接失败'),
     };
   }
   if (health.healthy && typeof health.latencyMs === 'number' && Number.isFinite(health.latencyMs)) {
     return {
       cls: 'ok',
-      text: `健康 ${Math.round(health.latencyMs)}ms`,
-      title: health.lastCheckedAt ? `最近测速：${new Date(health.lastCheckedAt).toLocaleTimeString()}` : undefined,
+      text: isEn ? `Healthy ${Math.round(health.latencyMs)}ms` : `健康 ${Math.round(health.latencyMs)}ms`,
+      title: health.lastCheckedAt
+        ? `${isEn ? 'Last checked' : '最近测速'}: ${new Date(health.lastCheckedAt).toLocaleTimeString()}`
+        : undefined,
     };
   }
   if (health.healthy && health.lastCheckedAt) {
-    return { cls: 'ok', text: '健康' };
+    return { cls: 'ok', text: isEn ? 'Healthy' : '健康' };
   }
-  return { cls: 'muted', text: '未测速' };
+  return { cls: 'muted', text: isEn ? 'Untested' : '未测速' };
 }
 
 export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
@@ -186,6 +214,7 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
   onRemoveAccount,
   onAccountAdded,
 }) => {
+  const { isEn, pick } = useI18n();
   const [tab, setTab] = useState<SettingsModalTab>(initialTab);
   const [busy, setBusy] = useState(false);
   const [errMsg, setErrMsg] = useState<string | null>(null);
@@ -323,7 +352,12 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
   const handleStartOAuth = async () => {
     setErrMsg(null);
     if (!mcpClient.isHostConnected()) {
-      setErrMsg('尚未连接到 Antigravity 宿主，请在 Antigravity 插件侧边栏打开后重连宿主');
+      setErrMsg(
+        pick(
+          '尚未连接到 Antigravity 宿主，请在 Antigravity 插件侧边栏打开后重连宿主',
+          'Not connected to Antigravity host; open inside Antigravity Sidecar and reconnect'
+        )
+      );
       return;
     }
     setBusy(true);
@@ -342,11 +376,16 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
   const handleCompleteOAuth = async () => {
     setErrMsg(null);
     if (!mcpClient.isHostConnected()) {
-      setErrMsg('尚未连接到 Antigravity 宿主，请在 Antigravity 插件侧边栏打开后重连宿主');
+      setErrMsg(
+        pick(
+          '尚未连接到 Antigravity 宿主，请在 Antigravity 插件侧边栏打开后重连宿主',
+          'Not connected to Antigravity host; open inside Antigravity Sidecar and reconnect'
+        )
+      );
       return;
     }
     if (!authCode.trim()) {
-      setErrMsg('请先粘贴 Google 页面显示的授权码');
+      setErrMsg(pick('请先粘贴 Google 页面显示的授权码', 'Paste the authorization code shown on Google first'));
       return;
     }
     setBusy(true);
@@ -360,7 +399,12 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
           note: acctNote.trim() || undefined,
         }
       );
-      onAccountAdded(`已登录 ${res.account.label} (${res.account.email})`);
+      onAccountAdded(
+        pick(
+          `已登录 ${res.account.label} (${res.account.email})`,
+          `Signed in ${res.account.label} (${res.account.email})`
+        )
+      );
       setAuthCode('');
       setAuthUrl('');
       setAcctNote('');
@@ -376,7 +420,12 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
     setErrMsg(null);
     if (!mcpClient.isHostConnected()) {
       setLegacyList([]);
-      setErrMsg('尚未连接到 Antigravity 宿主，连接后可自动扫描本机 ~/.colab-accounts');
+      setErrMsg(
+        pick(
+          '尚未连接到 Antigravity 宿主，连接后可自动扫描本机 ~/.colab-accounts',
+          'Not connected to Antigravity host; connect first to scan local ~/.colab-accounts'
+        )
+      );
       return;
     }
     setBusy(true);
@@ -393,7 +442,12 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
   const handleImportLegacy = async (item: DiscoveredLegacyAccount) => {
     setErrMsg(null);
     if (!mcpClient.isHostConnected()) {
-      setErrMsg('尚未连接到 Antigravity 宿主，请先重连宿主后再导入账号');
+      setErrMsg(
+        pick(
+          '尚未连接到 Antigravity 宿主，请先重连宿主后再导入账号',
+          'Not connected to Antigravity host; reconnect before importing'
+        )
+      );
       return;
     }
     setBusy(true);
@@ -402,7 +456,12 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
         'app_legacy_import',
         { dirPath: item.dirPath }
       );
-      onAccountAdded(`已导入 ${res.account.label} (${res.account.email})`);
+      onAccountAdded(
+        pick(
+          `已导入 ${res.account.label} (${res.account.email})`,
+          `Imported ${res.account.label} (${res.account.email})`
+        )
+      );
       await scanLegacy();
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : String(err));
@@ -428,7 +487,7 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
   const handleCommitRename = async (accountId: string) => {
     const trimmed = labelDraft.trim();
     if (!trimmed) {
-      setErrMsg('账号别名不能为空');
+      setErrMsg(pick('账号别名不能为空', 'Account label cannot be empty'));
       return;
     }
     setErrMsg(null);
@@ -471,7 +530,13 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
       const existing = validateProxyUrlClient(n.url);
       return existing.ok ? existing.normalized === check.normalized : n.url.trim() === check.normalized;
     })) {
-      setProxyInlineMsg({ kind: 'error', text: `代理池中已存在相同地址：${maskProxyUrlClient(check.normalized)}` });
+      setProxyInlineMsg({
+        kind: 'error',
+        text: pick(
+          `代理池中已存在相同地址：${maskProxyUrlClient(check.normalized)}`,
+          `Proxy pool already contains: ${maskProxyUrlClient(check.normalized)}`
+        ),
+      });
       return;
     }
     const name = newNodeName.trim() || defaultNodeNameFromUrl(check.normalized, proxyNodes.length + 1);
@@ -488,7 +553,13 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
     }
     setNewNodeName('');
     setNewNodeUrl('');
-    setProxyInlineMsg({ kind: 'info', text: `已添加节点「${name}」，记得点击底部「保存配置」生效` });
+    setProxyInlineMsg({
+      kind: 'info',
+      text: pick(
+        `已添加节点「${name}」，记得点击底部「保存配置」生效`,
+        `Added node "${name}". Click "Save Settings" below to apply.`
+      ),
+    });
   };
 
   const handleBulkImport = () => {
@@ -499,7 +570,13 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
       .filter((l) => l.length > 0 && !l.startsWith('#'));
 
     if (lines.length === 0) {
-      setProxyInlineMsg({ kind: 'error', text: '请先输入至少一行代理地址（每行一个 URL 或「名称|URL」）' });
+      setProxyInlineMsg({
+        kind: 'error',
+        text: pick(
+          '请先输入至少一行代理地址（每行一个 URL 或「名称|URL」）',
+          'Enter at least one proxy line (URL or "Name|URL")'
+        ),
+      });
       return;
     }
 
@@ -525,7 +602,7 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
       }
       const check = validateProxyUrlClient(rawUrl);
       if (!check.ok) {
-        errors.push(`第 ${i + 1} 行：${check.error}`);
+        errors.push(isEn ? `Line ${i + 1}: ${check.error}` : `第 ${i + 1} 行：${check.error}`);
         continue;
       }
       if (existingNormalized.has(check.normalized)) {
@@ -544,7 +621,9 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
     if (errors.length > 0) {
       setProxyInlineMsg({
         kind: 'error',
-        text: `批量导入发现格式错误：${errors.slice(0, 2).join('；')}${errors.length > 2 ? `（共 ${errors.length} 行错误）` : ''}`,
+        text: isEn
+          ? `Bulk import errors: ${errors.slice(0, 2).join('; ')}${errors.length > 2 ? ` (${errors.length} lines invalid)` : ''}`
+          : `批量导入发现格式错误：${errors.slice(0, 2).join('；')}${errors.length > 2 ? `（共 ${errors.length} 行错误）` : ''}`,
       });
       return;
     }
@@ -552,7 +631,10 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
     if (added.length === 0) {
       setProxyInlineMsg({
         kind: 'info',
-        text: dupCount > 0 ? `全部 ${dupCount} 个地址已在代理池中，未重复添加` : '未导入任何节点',
+        text:
+          dupCount > 0
+            ? pick(`全部 ${dupCount} 个地址已在代理池中，未重复添加`, `All ${dupCount} URL(s) already in pool`)
+            : pick('未导入任何节点', 'No nodes imported'),
       });
       return;
     }
@@ -567,7 +649,9 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
     setBulkOpen(false);
     setProxyInlineMsg({
       kind: 'info',
-      text: `已批量导入 ${added.length} 个节点${dupCount > 0 ? `（跳过 ${dupCount} 个重复）` : ''}，请点击「保存配置」生效`,
+      text: isEn
+        ? `Imported ${added.length} node(s)${dupCount > 0 ? ` (${dupCount} duplicate(s) skipped)` : ''}. Click "Save Settings" to apply.`
+        : `已批量导入 ${added.length} 个节点${dupCount > 0 ? `（跳过 ${dupCount} 个重复）` : ''}，请点击「保存配置」生效`,
     });
   };
 
@@ -604,7 +688,13 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
       const n = proxyNodes[i];
       const check = validateProxyUrlClient(n.url);
       if (!check.ok) {
-        setProxyInlineMsg({ kind: 'error', text: `节点「${n.name || `#${i + 1}`}」地址无效：${check.error}` });
+        setProxyInlineMsg({
+          kind: 'error',
+          text: pick(
+            `节点「${n.name || `#${i + 1}`}」地址无效：${check.error}`,
+            `Node "${n.name || `#${i + 1}`}" invalid: ${check.error}`
+          ),
+        });
         return;
       }
       validatedNodes.push({ ...n, url: check.normalized });
@@ -614,7 +704,13 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
     let fallbackNormalized = '';
     if (enabledPoolNodes.length === 0) {
       if (validatedNodes.length > 0 && !proxyUrl.trim()) {
-        setProxyInlineMsg({ kind: 'error', text: '代理池中暂无已启用节点，请先启用至少一个节点或填写备用代理地址' });
+        setProxyInlineMsg({
+          kind: 'error',
+          text: pick(
+            '代理池中暂无已启用节点，请先启用至少一个节点或填写备用代理地址',
+            'No proxy nodes enabled; enable at least one node or set a fallback proxy URL'
+          ),
+        });
         return;
       }
       const fallbackCheck = validateProxyUrlClient(proxyUrl);
@@ -630,7 +726,10 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
     if (!mcpClient.isHostConnected()) {
       setProxyInlineMsg({
         kind: 'error',
-        text: '尚未连接到 Antigravity 宿主，无法发起真实代理测速，请先重连宿主',
+        text: pick(
+          '尚未连接到 Antigravity 宿主，无法发起真实代理测速，请先重连宿主',
+          'Not connected to Antigravity host; reconnect before probing proxies'
+        ),
       });
       return;
     }
@@ -648,8 +747,11 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
         kind: result.healthyCount > 0 ? 'info' : 'error',
         text:
           result.enabledCount === 0
-            ? '未检测到可测速的启用节点'
-            : `全池测速完成：${result.healthyCount}/${result.enabledCount} 个启用节点健康`,
+            ? pick('未检测到可测速的启用节点', 'No enabled nodes detected to probe')
+            : pick(
+                `全池测速完成：${result.healthyCount}/${result.enabledCount} 个启用节点健康`,
+                `Pool probe finished: ${result.healthyCount}/${result.enabledCount} enabled node(s) healthy`
+              ),
       });
     } catch (err) {
       setProxyInlineMsg({
@@ -669,7 +771,12 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
     const cleanIdleStr = idleMinsDraft.trim();
     const parsedIdle = Number(cleanIdleStr);
     if (!cleanIdleStr || !Number.isInteger(parsedIdle) || parsedIdle < 1 || parsedIdle > 180) {
-      setErrMsg('低利用率空烧告警阈值请输入 1–180 之间的整数（分钟）');
+      setErrMsg(
+        pick(
+          '低利用率空烧告警阈值请输入 1–180 之间的整数（分钟）',
+          'Idle alert threshold must be an integer between 1 and 180 minutes'
+        )
+      );
       return;
     }
 
@@ -682,7 +789,10 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
       if (!check.ok) {
         setProxyInlineMsg({
           kind: 'error',
-          text: `节点「${node.name || `#${i + 1}`}」配置无效：${check.error}`,
+          text: pick(
+            `节点「${node.name || `#${i + 1}`}」配置无效：${check.error}`,
+            `Node "${node.name || `#${i + 1}`}" invalid: ${check.error}`
+          ),
         });
         return;
       }
@@ -713,7 +823,10 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
       } else if (proxyEnabled) {
         setProxyInlineMsg({
           kind: 'error',
-          text: '已开启代理穿透，请至少启用一个代理池节点或填写有效的 HTTP/HTTPS 备用地址',
+          text: pick(
+            '已开启代理穿透，请至少启用一个代理池节点或填写有效的 HTTP/HTTPS 备用地址',
+            'Proxy is enabled: enable at least one pool node or provide a valid HTTP/HTTPS fallback URL'
+          ),
         });
         return;
       }
@@ -730,7 +843,12 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
     };
 
     if (!mcpClient.isHostConnected()) {
-      setErrMsg('尚未连接到 Antigravity 宿主，无法保存配置；请在 Antigravity 侧边栏重连宿主后再试');
+      setErrMsg(
+        pick(
+          '尚未连接到 Antigravity 宿主，无法保存配置；请在 Antigravity 侧边栏重连宿主后再试',
+          'Not connected to Antigravity host; reconnect before saving settings'
+        )
+      );
       return;
     }
 
@@ -745,7 +863,7 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
         pollIntervalSec: next.pollIntervalSec,
       });
       onConfigUpdated(res.config);
-      onAccountAdded('配置已保存并立即生效');
+      onAccountAdded(pick('配置已保存并立即生效', 'Settings saved and applied'));
       onClose();
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : String(err));
@@ -760,6 +878,7 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
       ? healthIndex.byId.get('legacy-default') ||
         (proxyUrl.trim() ? healthIndex.byMaskedUrl.get(maskProxyUrlClient(proxyUrl)) : undefined)
       : undefined;
+  const strategyOptions = isEn ? STRATEGY_OPTIONS_EN : STRATEGY_OPTIONS_ZH;
 
   return (
     <div
@@ -775,14 +894,16 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="panel-head" style={{ marginBottom: 0 }}>
-          <div className="panel-title" style={{ fontSize: 14 }}>账号登录 · 账号管理 · 代理池与护栏</div>
+          <div className="panel-title" style={{ fontSize: 14 }}>
+            {pick('账号登录 · 账号管理 · 代理池与护栏', 'Google OAuth · Account Manager · Proxy Pool & Guardrails')}
+          </div>
           <button
             type="button"
             className="btn"
             disabled={busy || probingPool}
             onClick={onClose}
           >
-            ✕ 关闭
+            {pick('✕ 关闭', '✕ Close')}
           </button>
         </div>
 
@@ -792,28 +913,28 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
             className={`tab-btn ${tab === 'oauth' ? 'active' : ''}`}
             onClick={() => setTab('oauth')}
           >
-            一键登录
+            {pick('一键登录', 'Google OAuth')}
           </button>
           <button
             type="button"
             className={`tab-btn ${tab === 'import' ? 'active' : ''}`}
             onClick={() => setTab('import')}
           >
-            导入本机
+            {pick('导入本机', 'Import Local')}
           </button>
           <button
             type="button"
             className={`tab-btn ${tab === 'accounts' ? 'active' : ''}`}
             onClick={() => setTab('accounts')}
           >
-            账号管理
+            {pick('账号管理', 'Accounts')}
           </button>
           <button
             type="button"
             className={`tab-btn ${tab === 'proxy' ? 'active' : ''}`}
             onClick={() => setTab('proxy')}
           >
-            代理池与护栏
+            {pick('代理池与护栏', 'Proxy Pool & Guardrails')}
           </button>
         </div>
 
@@ -827,7 +948,7 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
           <div style={{ display: 'flex', flexDirection: 'column', gap: 9 }}>
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
               <button type="button" className="btn btn-primary" disabled={busy} onClick={handleStartOAuth}>
-                1. 生成并打开 Google 授权页
+                {pick('1. 生成并打开 Google 授权页', '1. Generate & Open Google Auth Page')}
               </button>
               {authUrl && (
                 <button
@@ -835,14 +956,14 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
                   className="btn"
                   onClick={() => void mcpClient.openExternalUrl(authUrl)}
                 >
-                  再次打开链接
+                  {pick('再次打开链接', 'Open Link Again')}
                 </button>
               )}
             </div>
 
             {authUrl && (
               <div className="field">
-                <label>授权链接（若浏览器未自动弹出可手动复制）</label>
+                <label>{pick('授权链接（若浏览器未自动弹出可手动复制）', 'Authorization URL (copy manually if browser did not open)')}</label>
                 <input
                   className="input mono"
                   readOnly
@@ -853,7 +974,7 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
             )}
 
             <div className="field">
-              <label>2. 粘贴浏览器页面显示的授权码</label>
+              <label>{pick('2. 粘贴浏览器页面显示的授权码', '2. Paste the authorization code from Google')}</label>
               <input
                 className="input mono"
                 value={authCode}
@@ -864,28 +985,28 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
 
             <div className="form-grid" style={{ marginTop: 0 }}>
               <div className="field">
-                <label>账号别名（选填）</label>
+                <label>{pick('账号别名（选填）', 'Account Label (optional)')}</label>
                 <input
                   className="input"
                   value={acctLabel}
                   onChange={(e) => setAcctLabel(e.target.value)}
-                  placeholder="默认取邮箱前缀"
+                  placeholder={pick('默认取邮箱前缀', 'Defaults to email prefix')}
                 />
               </div>
               <div className="field">
-                <label>备注（选填）</label>
+                <label>{pick('备注（选填）', 'Note (optional)')}</label>
                 <input
                   className="input"
                   value={acctNote}
                   onChange={(e) => setAcctNote(e.target.value)}
-                  placeholder="例如：主力号 / 仅跑大模型"
+                  placeholder={pick('例如：主力号 / 仅跑大模型', 'e.g. Primary pool / High-VRAM only')}
                 />
               </div>
             </div>
 
             <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
               <button type="button" className="btn btn-primary" disabled={busy} onClick={handleCompleteOAuth}>
-                完成登录并验证余额
+                {pick('完成登录并验证余额', 'Complete Sign-In & Verify Balance')}
               </button>
             </div>
           </div>
@@ -895,15 +1016,18 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
           <div style={{ display: 'flex', flexDirection: 'column', gap: 9 }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
               <span style={{ fontSize: 12, color: 'var(--text-2)' }}>
-                扫描 <span className="mono">~/.colab-accounts</span> / <span className="mono">~/.colab-cinema</span>
+                {pick('扫描 ', 'Scanning ')}
+                <span className="mono">~/.colab-accounts</span> / <span className="mono">~/.colab-cinema</span>
               </span>
               <button type="button" className="btn" onClick={() => void scanLegacy()} disabled={busy}>
-                重新扫描
+                {pick('重新扫描', 'Rescan')}
               </button>
             </div>
 
             {legacyList.length === 0 ? (
-              <div className="empty-state" style={{ padding: 14 }}>未扫描到本机 ADC 账号目录</div>
+              <div className="empty-state" style={{ padding: 14 }}>
+                {pick('未扫描到本机 ADC 账号目录', 'No local ADC account directories found')}
+              </div>
             ) : (
               <div className="account-list">
                 {legacyList.map((item) => (
@@ -915,7 +1039,7 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
                     <div className="acct-main">
                       <div className="acct-name-row">
                         <span>{item.idHint}</span>
-                        {item.isReserved && <span className="badge run">备用目录</span>}
+                        {item.isReserved && <span className="badge run">{pick('备用目录', 'Reserved')}</span>}
                         {item.activeSessionNames.length > 0 && (
                           <span className="badge race">sessions: {item.activeSessionNames.join(', ')}</span>
                         )}
@@ -928,7 +1052,7 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
                       disabled={busy}
                       onClick={() => void handleImportLegacy(item)}
                     >
-                      {item.alreadyImported ? '同步重导' : '一键导入'}
+                      {item.alreadyImported ? pick('同步重导', 'Re-sync') : pick('一键导入', 'Import')}
                     </button>
                   </div>
                 ))}
@@ -940,7 +1064,9 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
         {tab === 'accounts' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 9 }}>
             {accounts.length === 0 ? (
-              <div className="empty-state" style={{ padding: 14 }}>暂无已连接账号，请先登录或导入</div>
+              <div className="empty-state" style={{ padding: 14 }}>
+                {pick('暂无已连接账号，请先登录或导入', 'No connected accounts yet — sign in or import first')}
+              </div>
             ) : (
               <div className="account-list">
                 {accounts.map((acct) => {
@@ -962,9 +1088,12 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
                             {acct.lockedByActiveGpu && (
                               <span
                                 className="badge run"
-                                title="该账号有活跃 GPU 运行中，已锁定禁止删除，请先停机"
+                                title={pick(
+                                  '该账号有活跃 GPU 运行中，已锁定禁止删除，请先停机',
+                                  'Account has active running GPUs; stop all runtimes before deleting'
+                                )}
                               >
-                                🔒 活跃卡锁定
+                                {pick('🔒 活跃卡锁定', '🔒 Active GPU Lock')}
                               </span>
                             )}
                           </div>
@@ -990,7 +1119,7 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
                               }
                             }}
                           >
-                            {isRenaming ? '取消改名' : '改名'}
+                            {isRenaming ? pick('取消改名', 'Cancel') : pick('改名', 'Rename')}
                           </button>
                           <button
                             type="button"
@@ -999,15 +1128,15 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
                             disabled={busy || acct.lockedByActiveGpu}
                             title={
                               acct.lockedByActiveGpu
-                                ? '该账号仍有活跃 GPU 运行中，请先停机再删除'
-                                : `删除账号 ${acct.label}`
+                                ? pick('该账号仍有活跃 GPU 运行中，请先停机再删除', 'Stop active GPUs before removing this account')
+                                : pick(`删除账号 ${acct.label}`, `Remove account ${acct.label}`)
                             }
                             onClick={() => {
                               setRenamingId(null);
                               setConfirmDeleteId(isConfirmingDelete ? null : acct.id);
                             }}
                           >
-                            删除
+                            {pick('删除', 'Remove')}
                           </button>
                         </div>
                       </div>
@@ -1019,7 +1148,7 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
                             style={{ height: 28, fontSize: 12, flex: 1 }}
                             value={labelDraft}
                             autoFocus
-                            placeholder="输入新的账号别名"
+                            placeholder={pick('输入新的账号别名', 'Enter new account label')}
                             onChange={(e) => setLabelDraft(e.target.value)}
                             onKeyDown={(e) => {
                               if (e.key === 'Enter') {
@@ -1035,7 +1164,7 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
                             disabled={busy || !labelDraft.trim()}
                             onClick={() => void handleCommitRename(acct.id)}
                           >
-                            保存名称
+                            {pick('保存名称', 'Save Name')}
                           </button>
                           <button
                             type="button"
@@ -1044,7 +1173,7 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
                             disabled={busy}
                             onClick={() => setRenamingId(null)}
                           >
-                            取消
+                            {pick('取消', 'Cancel')}
                           </button>
                         </div>
                       )}
@@ -1052,7 +1181,15 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
                       {isConfirmingDelete && !acct.lockedByActiveGpu && (
                         <div className="acct-delete-confirm" role="alert">
                           <span>
-                            确认移除账号 <strong>{acct.label}</strong>？仅移除本插件凭据，不会影响 Google 云端账户。
+                            {isEn ? (
+                              <>
+                                Remove account <strong>{acct.label}</strong>? Only local plugin credentials are removed; your Google account is unaffected.
+                              </>
+                            ) : (
+                              <>
+                                确认移除账号 <strong>{acct.label}</strong>？仅移除本插件凭据，不会影响 Google 云端账户。
+                              </>
+                            )}
                           </span>
                           <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
                             <button
@@ -1062,7 +1199,7 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
                               disabled={busy}
                               onClick={() => void handleConfirmDeleteAccount(acct.id)}
                             >
-                              确认删除
+                              {pick('确认删除', 'Confirm Remove')}
                             </button>
                             <button
                               type="button"
@@ -1071,7 +1208,7 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
                               disabled={busy}
                               onClick={() => setConfirmDeleteId(null)}
                             >
-                              取消
+                              {pick('取消', 'Cancel')}
                             </button>
                           </div>
                         </div>
@@ -1082,7 +1219,7 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
                           className="input"
                           style={{ height: 28, fontSize: 12, flex: 1 }}
                           value={noteDraft}
-                          placeholder="输入个人备注（留空清除）"
+                          placeholder={pick('输入个人备注（留空清除）', 'Enter account note (blank to clear)')}
                           onChange={(e) =>
                             setNoteDrafts((prev) => ({ ...prev, [acct.id]: e.target.value }))
                           }
@@ -1100,7 +1237,7 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
                           disabled={busy}
                           onClick={() => void handleSaveNote(acct.id)}
                         >
-                          保存备注
+                          {pick('保存备注', 'Save Note')}
                         </button>
                       </div>
                     </div>
@@ -1124,19 +1261,24 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
                 <span className={`switch-track ${proxyEnabled ? 'on' : ''}`}>
                   <span className="switch-thumb" />
                 </span>
-                <span>启用代理穿透与多节点代理池（防 Windows 超时 &amp; 多号防关联）</span>
+                <span>
+                  {pick(
+                    '启用代理穿透与多节点代理池（防 Windows 超时 & 多号防关联）',
+                    'Enable Multi-Exit Proxy Pool Routing (isolate per-account egress IPs)'
+                  )}
+                </span>
               </button>
             </div>
 
             <div className="proxy-toolbar">
               <div className="field" style={{ flex: '1 1 200px' }}>
-                <label>调度策略</label>
+                <label>{pick('调度策略', 'Routing Strategy')}</label>
                 <select
                   className="select"
                   value={proxyStrategy}
                   onChange={(e) => setProxyStrategy(e.target.value as ProxyPoolStrategy)}
                 >
-                  {STRATEGY_OPTIONS.map((opt) => (
+                  {strategyOptions.map((opt) => (
                     <option key={opt.value} value={opt.value}>
                       {opt.label}
                     </option>
@@ -1151,7 +1293,7 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
                   disabled={busy || probingPool}
                   onClick={() => setBulkOpen((v) => !v)}
                 >
-                  {bulkOpen ? '收起批量导入' : '+ 批量导入'}
+                  {bulkOpen ? pick('收起批量导入', 'Hide Bulk Import') : pick('+ 批量导入', '+ Bulk Import')}
                 </button>
                 <button
                   type="button"
@@ -1159,7 +1301,7 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
                   disabled={busy || probingPool}
                   onClick={() => void handleTestProxyPool()}
                 >
-                  {probingPool ? '全池测速中…' : '⚡ 一键全池测速'}
+                  {probingPool ? pick('全池测速中…', 'Probing Pool…') : pick('⚡ 一键全池测速', '⚡ Probe All Nodes')}
                 </button>
               </div>
             </div>
@@ -1178,24 +1320,31 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
             <div className="field">
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                 <label>
-                  代理池节点列表（{enabledPoolNodesCount}/{proxyNodes.length} 已启用）
+                  {isEn
+                    ? `Proxy Pool Nodes (${enabledPoolNodesCount}/${proxyNodes.length} enabled)`
+                    : `代理池节点列表（${enabledPoolNodesCount}/${proxyNodes.length} 已启用）`}
                 </label>
                 {effectivePoolSnapshot && proxyNodes.length > 0 && (
                   <span className="field-hint tabular">
-                    最近状态：{effectivePoolSnapshot.healthyCount}/{effectivePoolSnapshot.enabledCount} 健康
+                    {isEn
+                      ? `Latest: ${effectivePoolSnapshot.healthyCount}/${effectivePoolSnapshot.enabledCount} healthy`
+                      : `最近状态：${effectivePoolSnapshot.healthyCount}/${effectivePoolSnapshot.enabledCount} 健康`}
                   </span>
                 )}
               </div>
 
               {proxyNodes.length === 0 ? (
                 <div className="proxy-empty-hint">
-                  暂未添加多节点代理池；可在下方添加单个/批量节点，或直接使用下方的单代理兼容地址。
+                  {pick(
+                    '暂未添加多节点代理池；可在下方添加单个/批量节点，或直接使用下方的单代理兼容地址。',
+                    'No pool nodes added yet. Add nodes below or configure the fallback single proxy URL.'
+                  )}
                 </div>
               ) : (
                 <div className="proxy-pool-list">
                   {proxyNodes.map((node) => {
                     const health = findHealthForNode(node);
-                    const badge = resolveNodeHealthBadge(node, health);
+                    const badge = resolveNodeHealthBadge(node, health, isEn);
                     const maskedUrl = maskProxyUrlClient(node.url);
                     return (
                       <div key={node.id} className={`proxy-node-row ${node.enabled ? '' : 'disabled'}`}>
@@ -1203,7 +1352,7 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
                           type="button"
                           role="switch"
                           aria-checked={node.enabled}
-                          aria-label={`切换代理节点 ${node.name}`}
+                          aria-label={pick(`切换代理节点 ${node.name}`, `Toggle proxy node ${node.name}`)}
                           className="switch switch-compact"
                           onClick={() => handleToggleNodeEnabled(node.id)}
                         >
@@ -1235,7 +1384,11 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
                           {health && health.rateLimit429Count > 0 && (
                             <span
                               className="badge run tabular"
-                              title={`该节点累计触发 ${health.rateLimit429Count} 次 429 限流`}
+                              title={
+                                isEn
+                                  ? `429 rate-limited ${health.rateLimit429Count} time(s)`
+                                  : `该节点累计触发 ${health.rateLimit429Count} 次 429 限流`
+                              }
                             >
                               429 ×{health.rateLimit429Count}
                             </span>
@@ -1245,7 +1398,7 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
                             className="btn btn-danger-outline"
                             style={{ height: 22, padding: '0 6px', fontSize: 11 }}
                             disabled={busy || probingPool}
-                            title={`删除节点 ${node.name}`}
+                            title={pick(`删除节点 ${node.name}`, `Delete node ${node.name}`)}
                             onClick={() => handleDeleteNode(node.id)}
                           >
                             ✕
@@ -1263,7 +1416,7 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
                   className="input"
                   value={newNodeName}
                   onChange={(e) => setNewNodeName(e.target.value)}
-                  placeholder="节点名称（选填）"
+                  placeholder={pick('节点名称（选填）', 'Node label (optional)')}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') {
                       e.preventDefault();
@@ -1275,7 +1428,10 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
                   className="input mono"
                   value={newNodeUrl}
                   onChange={(e) => setNewNodeUrl(e.target.value)}
-                  placeholder="http://127.0.0.1:7897 或 http://user:pass@host:port"
+                  placeholder={pick(
+                    'http://127.0.0.1:7897 或 http://user:pass@host:port',
+                    'http://127.0.0.1:7897 or http://user:pass@host:port'
+                  )}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') {
                       e.preventDefault();
@@ -1289,7 +1445,7 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
                   disabled={busy || probingPool}
                   onClick={handleAddSingleNode}
                 >
-                  + 添加节点
+                  {pick('+ 添加节点', '+ Add Node')}
                 </button>
               </div>
 
@@ -1297,14 +1453,21 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
               {bulkOpen && (
                 <div className="proxy-bulk-box">
                   <label className="field-hint" style={{ marginBottom: 4, display: 'block' }}>
-                    每行一个代理（支持纯 URL 或「名称|URL」，自动去重并校验 http:// / https://）：
+                    {pick(
+                      '每行一个代理（支持纯 URL 或「名称|URL」，自动去重并校验 http:// / https://）：',
+                      'One proxy per line (URL or "Name|URL"; deduplicated and validated as http:// or https://):'
+                    )}
                   </label>
                   <textarea
                     className="proxy-textarea mono"
                     rows={4}
                     value={bulkText}
                     onChange={(e) => setBulkText(e.target.value)}
-                    placeholder={'美西主节点|http://127.0.0.1:7897\n新加坡备用|http://127.0.0.1:7898\nhttp://user:pass@proxy.example.com:8080'}
+                    placeholder={
+                      isEn
+                        ? 'US-West-01|http://127.0.0.1:7897\nSG-Edge-02|http://127.0.0.1:7898\nhttp://user:pass@proxy.example.net:8080'
+                        : '美西主节点|http://127.0.0.1:7897\n新加坡备用|http://127.0.0.1:7898\nhttp://user:pass@proxy.example.net:8080'
+                    }
                   />
                   <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6, marginTop: 6 }}>
                     <button
@@ -1315,10 +1478,10 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
                         setBulkOpen(false);
                       }}
                     >
-                      取消
+                      {pick('取消', 'Cancel')}
                     </button>
                     <button type="button" className="btn btn-primary" onClick={handleBulkImport}>
-                      校验并导入节点
+                      {pick('校验并导入节点', 'Validate & Import')}
                     </button>
                   </div>
                 </div>
@@ -1329,13 +1492,18 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
             {enabledPoolNodesCount === 0 ? (
               <div className="field">
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                  <label>备用单代理地址（兼容旧配置，仅当代理池无启用节点时使用）</label>
+                  <label>
+                    {pick(
+                      '备用单代理地址（兼容旧配置，仅当代理池无启用节点时使用）',
+                      'Fallback Single Proxy URL (used only when no pool nodes are enabled)'
+                    )}
+                  </label>
                   {fallbackLegacyHealth && (
                     <span
-                      className={`badge ${resolveNodeHealthBadge({ enabled: true }, fallbackLegacyHealth).cls} tabular`}
-                      title={resolveNodeHealthBadge({ enabled: true }, fallbackLegacyHealth).title}
+                      className={`badge ${resolveNodeHealthBadge({ enabled: true }, fallbackLegacyHealth, isEn).cls} tabular`}
+                      title={resolveNodeHealthBadge({ enabled: true }, fallbackLegacyHealth, isEn).title}
                     >
-                      {resolveNodeHealthBadge({ enabled: true }, fallbackLegacyHealth).text}
+                      {resolveNodeHealthBadge({ enabled: true }, fallbackLegacyHealth, isEn).text}
                     </span>
                   )}
                 </div>
@@ -1348,7 +1516,7 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
               </div>
             ) : (
               <div className="field-hint">
-                兼容回退地址已自动同步至首个启用节点：
+                {pick('兼容回退地址已自动同步至首个启用节点：', 'Fallback URL synced to first enabled node: ')}
                 <span className="mono">
                   {maskProxyUrlClient(proxyNodes.find((n) => n.enabled)?.url || '')}
                 </span>
@@ -1357,22 +1525,22 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
 
             <div className="form-grid" style={{ marginTop: 0 }}>
               <div className="field">
-                <label>自动刷新频率</label>
+                <label>{pick('自动刷新频率', 'Auto-Sync Interval')}</label>
                 <select
                   className="select"
                   value={pollSec}
                   onChange={(e) => setPollSec(Number(e.target.value))}
                 >
-                  <option value={0}>仅手动刷新（推荐最省心）</option>
-                  <option value={15}>每 15 秒</option>
-                  <option value={30}>每 30 秒（推荐）</option>
-                  <option value={60}>每 60 秒</option>
-                  <option value={120}>每 120 秒</option>
+                  <option value={0}>{pick('仅手动刷新（推荐最省心）', 'Manual only (lowest noise)')}</option>
+                  <option value={15}>{pick('每 15 秒', 'Every 15s')}</option>
+                  <option value={30}>{pick('每 30 秒（推荐）', 'Every 30s (Recommended)')}</option>
+                  <option value={60}>{pick('每 60 秒', 'Every 60s')}</option>
+                  <option value={120}>{pick('每 120 秒', 'Every 120s')}</option>
                 </select>
               </div>
 
               <div className="field">
-                <label>低利用率空烧告警阈值 (分钟)</label>
+                <label>{pick('低利用率空烧告警阈值 (分钟)', 'Idle-Burn Alert Threshold (minutes)')}</label>
                 <input
                   type="text"
                   inputMode="numeric"
@@ -1382,7 +1550,10 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
                   onChange={(e) => setIdleMinsDraft(e.target.value.replace(/[^\d]/g, ''))}
                 />
                 <span className="field-hint">
-                  有效范围 1–180 分钟（裸机空卡上限 10m；待用/保活下限 20–30m）
+                  {pick(
+                    '有效范围 1–180 分钟（裸机空卡上限 10m；待用/保活下限 20–30m）',
+                    'Valid range: 1–180 min (bare idle capped at 10m; ready/keepalive floor 20–30m)'
+                  )}
                 </span>
               </div>
             </div>
@@ -1394,7 +1565,7 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
                 disabled={busy || probingPool}
                 onClick={onClose}
               >
-                取消
+                {pick('取消', 'Cancel')}
               </button>
               <button
                 type="button"
@@ -1402,7 +1573,7 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
                 disabled={busy || probingPool}
                 onClick={() => void handleSaveConfig()}
               >
-                {busy ? '保存中…' : '保存配置'}
+                {busy ? pick('保存中…', 'Saving…') : pick('保存配置', 'Save Settings')}
               </button>
             </div>
           </div>

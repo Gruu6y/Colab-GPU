@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { useI18n } from '../lib/i18n';
 import { isClientAuthError } from '../lib/scheduler';
 import type { AccountView } from '../types';
 
@@ -37,8 +38,8 @@ function formatDateShort(iso: string): string {
   return `${y}-${m}-${day}`;
 }
 
-function formatTimeHms(iso?: string): string {
-  if (!iso) return '未知';
+function formatTimeHms(iso: string | undefined, fallback: string): string {
+  if (!iso) return fallback;
   const ts = Date.parse(iso);
   if (!Number.isFinite(ts)) return iso;
   const d = new Date(ts);
@@ -56,6 +57,7 @@ export const AccountStrip: React.FC<AccountStripProps> = ({
   onUpdateAccountNote,
   onRefresh,
 }) => {
+  const { isEn, pick } = useI18n();
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftNote, setDraftNote] = useState<string>('');
   const [savingId, setSavingId] = useState<string | null>(null);
@@ -89,29 +91,33 @@ export const AccountStrip: React.FC<AccountStripProps> = ({
     <section className="panel">
       <div className="panel-head">
         <div className="panel-title">
-          <span>账号池</span>
-          <span className="badge tabular">总余额 {Number(totalBalance || 0).toFixed(2)} CU</span>
+          <span>{pick('账号池', 'Account Pool')}</span>
+          <span className="badge tabular">
+            {isEn
+              ? `Total ${Number(totalBalance || 0).toFixed(2)} CU`
+              : `总余额 ${Number(totalBalance || 0).toFixed(2)} CU`}
+          </span>
         </div>
         <div style={{ display: 'flex', gap: 5 }}>
           <button
             type="button"
             className="btn"
             onClick={onOpenAccountManageModal}
-            title="查看或编辑各账号备注"
+            title={pick('查看或编辑各账号备注', 'Manage account labels & notes')}
           >
-            备注
+            {pick('备注', 'Notes')}
           </button>
           <button type="button" className="btn" onClick={onOpenAuthModal}>
-            + 登录
+            {pick('+ 登录', '+ Sign In')}
           </button>
         </div>
       </div>
 
       {accounts.length === 0 ? (
         <div className="empty-state" style={{ padding: '14px 10px' }}>
-          <div style={{ marginBottom: 8 }}>暂无账号</div>
+          <div style={{ marginBottom: 8 }}>{pick('暂无账号', 'No Accounts Yet')}</div>
           <button type="button" className="btn btn-primary" onClick={onOpenAuthModal}>
-            登录 / 导入
+            {pick('登录 / 导入', 'Sign In / Import')}
           </button>
         </div>
       ) : (
@@ -127,6 +133,7 @@ export const AccountStrip: React.FC<AccountStripProps> = ({
             const isExpanded = expandedSpecsId === acct.id;
             const isEditing = editingId === acct.id;
             const exp = acct.expiringBatch;
+            const unknownTxt = pick('未知', 'Unknown');
 
             return (
               <div
@@ -152,17 +159,23 @@ export const AccountStrip: React.FC<AccountStripProps> = ({
                       {acct.syncState === 'stale' ? (
                         <span
                           className="badge muted"
-                          title={`上次同步 ${formatTimeHms(acct.lastSyncedAt)}，连接波动重试中：${acct.lastSyncError || ''}`}
+                          title={
+                            isEn
+                              ? `Last synced ${formatTimeHms(acct.lastSyncedAt, unknownTxt)}; retrying: ${acct.lastSyncError || ''}`
+                              : `上次同步 ${formatTimeHms(acct.lastSyncedAt, unknownTxt)}，连接波动重试中：${acct.lastSyncError || ''}`
+                          }
                         >
-                          缓存
+                          {pick('缓存', 'Cached')}
                         </span>
                       ) : (
                         (acct.syncState === 'error' || acct.status === 'error') && (
                           <span
                             className="badge crit"
-                            title={acct.error || acct.lastSyncError || '同步受阻'}
+                            title={acct.error || acct.lastSyncError || pick('同步受阻', 'Sync blocked')}
                           >
-                            {isClientAuthError(acct.error || acct.lastSyncError) ? '需重登' : '同步受阻'}
+                            {isClientAuthError(acct.error || acct.lastSyncError)
+                              ? pick('需重登', 'Re-auth')
+                              : pick('同步受阻', 'Sync Error')}
                           </span>
                         )
                       )}
@@ -170,10 +183,10 @@ export const AccountStrip: React.FC<AccountStripProps> = ({
                         <button
                           type="button"
                           className="acct-note-btn"
-                          title={acct.note ? '编辑备注' : '添加备注'}
+                          title={acct.note ? pick('编辑备注', 'Edit note') : pick('添加备注', 'Add note')}
                           onClick={(e) => startEdit(acct, e)}
                         >
-                          ✎{acct.note ? '' : ' 备注'}
+                          ✎{acct.note ? '' : pick(' 备注', ' Note')}
                         </button>
                       )}
                     </div>
@@ -188,7 +201,7 @@ export const AccountStrip: React.FC<AccountStripProps> = ({
                           style={{ height: 24, fontSize: 11.5, padding: '0 6px' }}
                           value={draftNote}
                           autoFocus
-                          placeholder="输入备注，留空清除…"
+                          placeholder={pick('输入备注，留空清除…', 'Enter note, blank to clear…')}
                           onChange={(e) => setDraftNote(e.target.value)}
                           onKeyDown={(e) => {
                             e.stopPropagation();
@@ -208,7 +221,7 @@ export const AccountStrip: React.FC<AccountStripProps> = ({
                           disabled={savingId === acct.id}
                           onClick={(e) => void commitEdit(acct.id, e)}
                         >
-                          保存
+                          {pick('保存', 'Save')}
                         </button>
                         <button
                           type="button"
@@ -216,14 +229,14 @@ export const AccountStrip: React.FC<AccountStripProps> = ({
                           style={{ height: 24, padding: '0 7px', fontSize: 11 }}
                           onClick={cancelEdit}
                         >
-                          取消
+                          {pick('取消', 'Cancel')}
                         </button>
                       </div>
                     ) : (
                       acct.note && (
                         <div
                           className="acct-note-row"
-                          title="点击修改备注"
+                          title={pick('点击修改备注', 'Click to edit note')}
                           onClick={(e) => startEdit(acct, e)}
                         >
                           {acct.note}
@@ -233,11 +246,13 @@ export const AccountStrip: React.FC<AccountStripProps> = ({
 
                     <div className="acct-meta-row">
                       {acct.rateLimited412 ? (
-                        <span className="slot-pill full">412 暂满</span>
+                        <span className="slot-pill full">{pick('412 暂满', '412 Quota Full')}</span>
                       ) : activeCount > 0 ? (
-                        <span className="slot-pill busy">在烧 {activeCount} 卡</span>
+                        <span className="slot-pill busy">
+                          {isEn ? `${activeCount} Active` : `在烧 ${activeCount} 卡`}
+                        </span>
                       ) : (
-                        <span className="slot-pill">空闲</span>
+                        <span className="slot-pill">{pick('空闲', 'Idle')}</span>
                       )}
 
                       <button
@@ -249,15 +264,22 @@ export const AccountStrip: React.FC<AccountStripProps> = ({
                           setExpandedSpecsId(isExpanded ? null : acct.id);
                         }}
                       >
-                        可用卡型{totalSpecsCount > 0 ? ` (${totalSpecsCount})` : ''} {isExpanded ? '▴' : '▾'}
+                        {pick('可用卡型', 'Eligible GPUs')}
+                        {totalSpecsCount > 0 ? ` (${totalSpecsCount})` : ''} {isExpanded ? '▴' : '▾'}
                       </button>
 
                       {exp && (
                         <span
                           className={`badge ${exp.daysLeft <= 14 ? 'run' : ''} tabular`}
-                          title={`最早入账 ${formatDateShort(exp.grantedAt)} · 预计 ${formatDateShort(exp.expiresAt)} 到期`}
+                          title={
+                            isEn
+                              ? `Granted ${formatDateShort(exp.grantedAt)} · Est. expires ${formatDateShort(exp.expiresAt)}`
+                              : `最早入账 ${formatDateShort(exp.grantedAt)} · 预计 ${formatDateShort(exp.expiresAt)} 到期`
+                          }
                         >
-                          ⏱ {exp.remainingCu.toFixed(0)} CU · 剩{exp.daysLeft}天
+                          {isEn
+                            ? `⏱ ${exp.remainingCu.toFixed(0)} CU · ${exp.daysLeft}d left`
+                            : `⏱ ${exp.remainingCu.toFixed(0)} CU · 剩${exp.daysLeft}天`}
                         </span>
                       )}
                     </div>
@@ -268,7 +290,7 @@ export const AccountStrip: React.FC<AccountStripProps> = ({
                       className={`acct-cu ${acct.syncState === 'stale' || acct.status === 'error' ? 'stale' : ''}`}
                       title={
                         acct.syncState === 'stale' || acct.status === 'error'
-                          ? `上次同步 ${formatTimeHms(acct.lastSyncedAt)}`
+                          ? `${pick('上次同步', 'Last synced')} ${formatTimeHms(acct.lastSyncedAt, unknownTxt)}`
                           : undefined
                       }
                     >
@@ -284,7 +306,11 @@ export const AccountStrip: React.FC<AccountStripProps> = ({
                   <div className="acct-specs-drawer" onClick={(e) => e.stopPropagation()}>
                     {gpus.length === 0 && tpus.length === 0 ? (
                       <div className="acct-specs-empty">
-                        <span>{backendStale ? '插件后端仍为旧进程，重载 agy-colab 后显示' : '暂未获取到卡型'}</span>
+                        <span>
+                          {backendStale
+                            ? pick('插件后端仍为旧进程，重载 agy-colab 后显示', 'Backend process is older; reload agy-colab to display')
+                            : pick('暂未获取到卡型', 'No eligible specs reported yet')}
+                        </span>
                         {onRefresh && (
                           <button
                             type="button"
@@ -292,7 +318,7 @@ export const AccountStrip: React.FC<AccountStripProps> = ({
                             style={{ height: 22, padding: '0 7px', fontSize: 11 }}
                             onClick={() => onRefresh()}
                           >
-                            ↻ 刷新
+                            {pick('↻ 刷新', '↻ Refresh')}
                           </button>
                         )}
                       </div>

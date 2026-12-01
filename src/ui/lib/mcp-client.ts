@@ -4,6 +4,7 @@ import {
   applyHostStyleVariables,
   type McpUiHostContext,
 } from '@modelcontextprotocol/ext-apps';
+import { getCurrentLocale } from './i18n';
 import type {
   DashboardSnapshot,
   ProxyNodeConfig,
@@ -16,6 +17,7 @@ export const HOST_CONNECT_TIMEOUT_MS = 4000;
 
 export interface HostBridgeEvents {
   onThemeChange: (theme: 'light' | 'dark') => void;
+  onLocaleHint?: (locale: string) => void;
   onHostConnected: (connected: boolean, canOpenLink: boolean, error?: string | null) => void;
   onToolDashboard: (snapshot: DashboardSnapshot) => void;
 }
@@ -110,7 +112,14 @@ class McpBridgeClient {
           app.connect(),
           new Promise<never>((_, reject) => {
             timer = setTimeout(
-              () => reject(new Error(`连接 Antigravity 宿主超时 (${HOST_CONNECT_TIMEOUT_MS}ms)`)),
+              () =>
+                reject(
+                  new Error(
+                    getCurrentLocale() === 'en'
+                      ? `Timed out connecting to Antigravity host (${HOST_CONNECT_TIMEOUT_MS}ms)`
+                      : `连接 Antigravity 宿主超时 (${HOST_CONNECT_TIMEOUT_MS}ms)`
+                  )
+                ),
               HOST_CONNECT_TIMEOUT_MS
             );
           }),
@@ -139,7 +148,10 @@ class McpBridgeClient {
         this.app = null;
         this.connected = false;
         this.canOpenLink = true;
-        const msg = err instanceof Error ? err.message : String(err || '连接宿主失败');
+        const msg =
+          err instanceof Error
+            ? err.message
+            : String(err || (getCurrentLocale() === 'en' ? 'Failed to connect host' : '连接宿主失败'));
         this.lastConnectError = msg;
         events.onHostConnected(false, true, msg);
         return false;
@@ -158,6 +170,10 @@ class McpBridgeClient {
       document.documentElement.setAttribute('data-theme', ctx.theme);
       events.onThemeChange(ctx.theme);
     }
+    const rawLocale = (ctx as { locale?: unknown }).locale;
+    if (typeof rawLocale === 'string' && rawLocale.trim().length > 0) {
+      events.onLocaleHint?.(rawLocale);
+    }
     if (ctx.styles?.variables) {
       applyHostStyleVariables(ctx.styles.variables);
     }
@@ -172,13 +188,17 @@ class McpBridgeClient {
     args: Record<string, unknown> = {}
   ): Promise<T> {
     if (!this.app || !this.connected) {
-      throw new Error('未连接到 Antigravity MCP Host，请在 Antigravity Sidecar 中打开插件面板');
+      throw new Error(
+        getCurrentLocale() === 'en'
+          ? 'Not connected to Antigravity MCP Host. Please open the panel inside Antigravity Sidecar.'
+          : '未连接到 Antigravity MCP Host，请在 Antigravity Sidecar 中打开插件面板'
+      );
     }
     const res = await this.app.callServerTool({ name, arguments: args });
     if (res.isError) {
       const errText =
         res.content?.map((c) => ('text' in c ? c.text : '')).filter(Boolean).join('\n') ||
-        '工具调用失败';
+        (getCurrentLocale() === 'en' ? 'Tool call failed' : '工具调用失败');
       throw new Error(errText);
     }
     return (res.structuredContent || {}) as T;
@@ -242,7 +262,11 @@ class McpBridgeClient {
       };
     } catch (err) {
       if (isUnknownToolError(err)) {
-        throw new Error('后端进程尚未重载（不支持代理池全池测速），请重载 agy-colab 插件后重试');
+        throw new Error(
+          getCurrentLocale() === 'en'
+            ? 'Backend server not yet reloaded (proxy pool probe unavailable). Toggle agy-colab off/on in Plugins Manager.'
+            : '后端进程尚未重载（不支持代理池全池测速），请重载 agy-colab 插件后重试'
+        );
       }
       throw err;
     }

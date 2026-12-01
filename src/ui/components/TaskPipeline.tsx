@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { useI18n } from '../lib/i18n';
 import type { PoolTask, RuntimeView, TaskStatus, TaskStepStatus } from '../types';
 
 interface TaskPipelineProps {
@@ -6,17 +7,36 @@ interface TaskPipelineProps {
   runtimes: RuntimeView[];
 }
 
-function statusMeta(status: TaskStatus): { label: string; badgeCls: string; defaultText: string } {
+function statusMeta(
+  status: TaskStatus,
+  isEn: boolean
+): { label: string; badgeCls: string; defaultText: string } {
   switch (status) {
     case 'running':
-      return { label: '进行中', badgeCls: 'race', defaultText: '任务执行中' };
+      return {
+        label: isEn ? 'Running' : '进行中',
+        badgeCls: 'race',
+        defaultText: isEn ? 'Task running' : '任务执行中',
+      };
     case 'done':
-      return { label: '已完成', badgeCls: 'ok', defaultText: '任务已完成' };
+      return {
+        label: isEn ? 'Done' : '已完成',
+        badgeCls: 'ok',
+        defaultText: isEn ? 'Task completed' : '任务已完成',
+      };
     case 'failed':
-      return { label: '执行异常', badgeCls: 'crit', defaultText: '执行出现异常' };
+      return {
+        label: isEn ? 'Failed' : '执行异常',
+        badgeCls: 'crit',
+        defaultText: isEn ? 'Task failed' : '执行出现异常',
+      };
     case 'queued':
     default:
-      return { label: '排队中', badgeCls: 'muted', defaultText: '等待执行' };
+      return {
+        label: isEn ? 'Queued' : '排队中',
+        badgeCls: 'muted',
+        defaultText: isEn ? 'Waiting to start' : '等待执行',
+      };
   }
 }
 
@@ -50,15 +70,20 @@ function formatDurationShort(totalMinutes: number): string {
   return m > 0 ? `${h}h ${m}m` : `${h}h`;
 }
 
-function formatDurationMinutes(startIso?: string, endIso?: string, nowMs = Date.now()): string | null {
+function formatDurationMinutes(
+  startIso?: string,
+  endIso?: string,
+  nowMs = Date.now(),
+  isEn = false
+): string | null {
   if (!startIso) return null;
   const startMs = Date.parse(startIso);
   if (!Number.isFinite(startMs)) return null;
   const endMs = endIso ? Date.parse(endIso) : nowMs;
   if (!Number.isFinite(endMs) || endMs < startMs) return null;
   const totalMin = Math.floor((endMs - startMs) / 60_000);
-  if (totalMin < 1) return '<1 分钟';
-  if (totalMin < 60) return `${totalMin} 分钟`;
+  if (totalMin < 1) return isEn ? '<1m' : '<1 分钟';
+  if (totalMin < 60) return isEn ? `${totalMin}m` : `${totalMin} 分钟`;
   const h = Math.floor(totalMin / 60);
   const m = totalMin % 60;
   return m > 0 ? `${h}h ${m}m` : `${h}h`;
@@ -66,7 +91,8 @@ function formatDurationMinutes(startIso?: string, endIso?: string, nowMs = Date.
 
 function formatEtaBadge(
   task: PoolTask,
-  nowMs: number
+  nowMs: number,
+  isEn: boolean
 ): { label: string; tone: 'normal' | 'overdue' | 'missing' } | null {
   const estMin =
     typeof task.estimatedMinutes === 'number' && Number.isFinite(task.estimatedMinutes) && task.estimatedMinutes > 0
@@ -80,21 +106,34 @@ function formatEtaBadge(
         const diffMin = Math.round((targetMs - nowMs) / 60_000);
         const hm = formatClockHm(task.estimatedFinishAt);
         if (diffMin > 0) {
-          return { label: `预计 ${hm} 完成（剩 ${formatDurationShort(diffMin)}）`, tone: 'normal' };
+          return {
+            label: isEn
+              ? `ETA ${hm} (${formatDurationShort(diffMin)} left)`
+              : `预计 ${hm} 完成（剩 ${formatDurationShort(diffMin)}）`,
+            tone: 'normal',
+          };
         }
         if (diffMin === 0) {
-          return { label: `预计 ${hm} 完成（即将完成）`, tone: 'normal' };
+          return {
+            label: isEn ? `ETA ${hm} (finishing)` : `预计 ${hm} 完成（即将完成）`,
+            tone: 'normal',
+          };
         }
         return {
-          label: `已超预估 ${formatDurationShort(Math.abs(diffMin))}（原预计 ${hm}）`,
+          label: isEn
+            ? `Overdue ${formatDurationShort(Math.abs(diffMin))} (was ${hm})`
+            : `已超预估 ${formatDurationShort(Math.abs(diffMin))}（原预计 ${hm}）`,
           tone: 'overdue',
         };
       }
     }
     if (estMin !== undefined) {
-      return { label: `预计耗时 ${formatDurationShort(estMin)}`, tone: 'normal' };
+      return {
+        label: isEn ? `Est. ${formatDurationShort(estMin)}` : `预计耗时 ${formatDurationShort(estMin)}`,
+        tone: 'normal',
+      };
     }
-    return { label: '待 Agent 补报 ETA', tone: 'missing' };
+    return { label: isEn ? 'Awaiting Agent ETA' : '待 Agent 补报 ETA', tone: 'missing' };
   }
 
   if (task.status === 'queued') {
@@ -102,23 +141,34 @@ function formatEtaBadge(
       const targetMs = Date.parse(task.estimatedFinishAt);
       if (Number.isFinite(targetMs)) {
         const hm = formatClockHm(task.estimatedFinishAt);
-        const dur = estMin !== undefined ? ` · 约 ${formatDurationShort(estMin)}` : '';
-        return { label: `预计 ${hm} 完成${dur}`, tone: 'normal' };
+        const dur =
+          estMin !== undefined ? (isEn ? ` · ~${formatDurationShort(estMin)}` : ` · 约 ${formatDurationShort(estMin)}`) : '';
+        return {
+          label: isEn ? `ETA ${hm}${dur}` : `预计 ${hm} 完成${dur}`,
+          tone: 'normal',
+        };
       }
     }
     if (estMin !== undefined) {
-      return { label: `预计耗时 ${formatDurationShort(estMin)}`, tone: 'normal' };
+      return {
+        label: isEn ? `Est. ${formatDurationShort(estMin)}` : `预计耗时 ${formatDurationShort(estMin)}`,
+        tone: 'normal',
+      };
     }
-    return { label: '待 Agent 补报 ETA', tone: 'missing' };
+    return { label: isEn ? 'Awaiting Agent ETA' : '待 Agent 补报 ETA', tone: 'missing' };
   }
 
   if (estMin !== undefined) {
-    return { label: `原预估 ${formatDurationShort(estMin)}`, tone: 'normal' };
+    return {
+      label: isEn ? `Orig. Est. ${formatDurationShort(estMin)}` : `原预估 ${formatDurationShort(estMin)}`,
+      tone: 'normal',
+    };
   }
   return null;
 }
 
 export const TaskPipeline: React.FC<TaskPipelineProps> = ({ tasks, runtimes }) => {
+  const { isEn, pick } = useI18n();
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const hasActiveTasks = tasks.some((t) => t.status === 'running' || t.status === 'queued');
 
@@ -140,35 +190,56 @@ export const TaskPipeline: React.FC<TaskPipelineProps> = ({ tasks, runtimes }) =
   const doneCount = tasks.filter((t) => t.status === 'done').length;
 
   return (
-    <section className="task-board" aria-label="任务池进展列表">
+    <section className="task-board" aria-label={pick('任务池进展列表', 'Task Pool Progress List')}>
       <div className="task-board-head">
         <div className="panel-title">
-          <span>📋 任务池</span>
+          <span>{pick('📋 任务池', '📋 Task Pool')}</span>
           {tasks.length === 0 ? (
-            <span className="badge muted tabular">0 条</span>
+            <span className="badge muted tabular">{isEn ? '0 items' : '0 条'}</span>
           ) : (
             <>
-              {runningCount > 0 && <span className="badge race tabular">进行中 {runningCount}</span>}
-              {queuedCount > 0 && <span className="badge tabular">排队 {queuedCount}</span>}
-              {failedCount > 0 && <span className="badge crit tabular">异常 {failedCount}</span>}
-              {doneCount > 0 && <span className="badge ok tabular">已完成 {doneCount}</span>}
+              {runningCount > 0 && (
+                <span className="badge race tabular">
+                  {isEn ? `Running ${runningCount}` : `进行中 ${runningCount}`}
+                </span>
+              )}
+              {queuedCount > 0 && (
+                <span className="badge tabular">
+                  {isEn ? `Queued ${queuedCount}` : `排队 ${queuedCount}`}
+                </span>
+              )}
+              {failedCount > 0 && (
+                <span className="badge crit tabular">
+                  {isEn ? `Failed ${failedCount}` : `异常 ${failedCount}`}
+                </span>
+              )}
+              {doneCount > 0 && (
+                <span className="badge ok tabular">
+                  {isEn ? `Done ${doneCount}` : `已完成 ${doneCount}`}
+                </span>
+              )}
             </>
           )}
         </div>
-        <span className="task-board-hint">只读进展视图</span>
+        <span className="task-board-hint">{pick('只读进展视图', 'Read-Only Progress View')}</span>
       </div>
 
       {tasks.length === 0 ? (
         <div className="empty-state">
-          <div style={{ fontWeight: 600, fontSize: 13.5, marginBottom: 4 }}>暂无任务</div>
+          <div style={{ fontWeight: 600, fontSize: 13.5, marginBottom: 4 }}>
+            {pick('暂无任务', 'No Active Tasks')}
+          </div>
           <div style={{ fontSize: 12, color: 'var(--text-3)' }}>
-            在对话中与 Agent 协商好任务后，进展会自动展示在这里
+            {pick(
+              '在对话中与 Agent 协商好任务后，进展会自动展示在这里',
+              'Tasks registered by agents via colab_task_create will appear here with live ETAs.'
+            )}
           </div>
         </div>
       ) : (
         <div className="task-list">
           {tasks.map((task) => {
-            const meta = statusMeta(task.status);
+            const meta = statusMeta(task.status, isEn);
             const pct = Math.max(0, Math.min(100, Math.round(task.progress)));
             const liveRt = task.assignedEndpoint ? runtimeByEndpoint.get(task.assignedEndpoint) : undefined;
             const gpuOffline =
@@ -187,15 +258,19 @@ export const TaskPipeline: React.FC<TaskPipelineProps> = ({ tasks, runtimes }) =
             const runStartIso = task.startedAt || task.createdAt;
             const elapsed =
               task.status === 'running'
-                ? formatDurationMinutes(runStartIso, undefined, nowMs)
+                ? formatDurationMinutes(runStartIso, undefined, nowMs, isEn)
                 : task.status === 'done'
-                  ? formatDurationMinutes(runStartIso, task.finishedAt || task.updatedAt, nowMs)
+                  ? formatDurationMinutes(runStartIso, task.finishedAt || task.updatedAt, nowMs, isEn)
                   : null;
             const clockHm = formatClockHm(task.updatedAt);
             const timeText = elapsed
-              ? `${task.status === 'done' ? '耗时' : '已跑'} ${elapsed} · ${clockHm}`
-              : `更新 ${clockHm}`;
-            const etaBadge = formatEtaBadge(task, nowMs);
+              ? isEn
+                ? `${task.status === 'done' ? 'Took' : 'Elapsed'} ${elapsed} · ${clockHm}`
+                : `${task.status === 'done' ? '耗时' : '已跑'} ${elapsed} · ${clockHm}`
+              : isEn
+                ? `Updated ${clockHm}`
+                : `更新 ${clockHm}`;
+            const etaBadge = formatEtaBadge(task, nowMs, isEn);
             const progressMsg = task.statusText || meta.defaultText;
 
             const doneSteps = task.steps.filter((s) => s.status === 'done').length;
@@ -214,9 +289,13 @@ export const TaskPipeline: React.FC<TaskPipelineProps> = ({ tasks, runtimes }) =
                     {gpuOffline && (
                       <span
                         className="badge crit"
-                        title={`未在当前活跃卡池中检测到关联端点 ${task.assignedEndpoint}`}
+                        title={
+                          isEn
+                            ? `Assigned endpoint ${task.assignedEndpoint} not detected in active GPU pool`
+                            : `未在当前活跃卡池中检测到关联端点 ${task.assignedEndpoint}`
+                        }
                       >
-                        ⚠️ 关联 GPU 已离线
+                        {pick('⚠️ 关联 GPU 已离线', '⚠️ Bound GPU Offline')}
                       </span>
                     )}
                     {gpuParts.length > 0 && (
@@ -246,7 +325,11 @@ export const TaskPipeline: React.FC<TaskPipelineProps> = ({ tasks, runtimes }) =
                       {progressMsg}
                     </span>
                     <span className="task-progress-pct tabular">
-                      {task.steps.length > 0 ? `${doneSteps}/${task.steps.length} 步 · ` : ''}
+                      {task.steps.length > 0
+                        ? isEn
+                          ? `${doneSteps}/${task.steps.length} steps · `
+                          : `${doneSteps}/${task.steps.length} 步 · `
+                        : ''}
                       {pct}%
                     </span>
                   </div>
