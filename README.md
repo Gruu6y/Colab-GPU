@@ -98,8 +98,8 @@ Sub-Second API GPU Racing · Direct Colab API + OAuth2 PKCE · Multi-Exit Proxy 
   <img src="docs/images/architecture.png" width="100%" alt="Colab GPU dual-visibility MCP server architecture" />
 </p>
 
-**Strict Tool Privilege Isolation (`10` Model-Visible Agent Tools vs. `21` App-Only UI Tools)**:
-- **Model-Visible Agent Tools (`colab_*`)**: `colab_open_panel`, `colab_status`, `colab_discover_ready_cards`, `colab_claim_card`, `colab_refresh_card_token`, `colab_release_card`, `colab_task_create`, `colab_task_update`, `colab_task_list`, `colab_task_remove`.
+**Strict Tool Privilege Isolation (`13` Model-Visible Agent Tools vs. `21` App-Only UI Tools)**:
+- **Model-Visible Agent Tools (`colab_*`)**: `colab_open_panel`, `colab_status`, `colab_discover_ready_cards`, `colab_claim_card`, `colab_refresh_card_token`, `colab_release_card`, `colab_race_start`, `colab_race_status`, `colab_race_stop`, `colab_task_create`, `colab_task_update`, `colab_task_list`, `colab_task_remove`. (`colab_race_start` is pure async and enforces `userConfirmed: true`, explicit GPU specs, max `4` cards/race, and `30–900s` timeout.)
 - **App-Only Sidecar UI Tools (`app_*`, `visibility: ['app']`)**: Hidden from LLM context (`app_get_dashboard`, `app_refresh_dashboard`, `app_set_config`, `app_test_proxy_pool`, `app_test_proxy`, `app_oauth_start`, `app_oauth_complete`, `app_legacy_scan`, `app_legacy_import`, `app_account_update`, `app_account_remove`, `app_add_balance_batch`, `app_stop_runtime`, `app_update_lease`, `app_snooze_idle`, `app_race_start`, `app_race_status`, `app_race_stop`, `app_race_dismiss`, `app_check_update`, `app_apply_update`).
 
 <details>
@@ -169,11 +169,12 @@ If you want **Colab GPU** running on another coding harness or MCP client, pleas
 The bundled skill [`skills/colab-agent-workflow/SKILL.md`](./skills/colab-agent-workflow/SKILL.md) teaches Antigravity agents to coordinate safely on shared GPUs:
 
 1. **Inspect & Discover**: `colab_status` -> `colab_discover_ready_cards` (`minVramGb`). Never steal another agent's `in_use` GPU.
-2. **Atomic Claim**: `colab_claim_card` (`owner`, `note`, `endpoint` or auto-smallest match).
-3. **Register Task with Mandatory ETA**: `colab_task_create` (`estimatedMinutes > 0`, `assignedEndpoint`, step breakdown) drops a read-only progress card onto the user's panel.
-4. **Heartbeat Every 5–8 Minutes**: `colab_task_update` keeps ETA accurate and stops CPU preprocessing / data-loading steps from tripping `IDLE_BURN`.
-5. **Renew Long-Job Tokens (>50m)**: `colab_refresh_card_token` refreshes the ~60m `proxyToken` live without killing running kernels.
-6. **Clean Closeout**: Finalize task (`done` / `failed`), then call `colab_release_card` (`action: "stop"` to end billing, or `"ready"` only for immediate warm handoff).
+2. **Confirmation-Guarded Async Racing (When Needed)**: If no suitable `READY` card exists, confirm target GPU specs, count (`<= 4`), and CU billing with the user, then run `colab_race_start` (`userConfirmed: true`, pure async) -> poll `colab_race_status` (or abort via `colab_race_stop`).
+3. **Atomic Claim**: `colab_claim_card` (`owner`, `note`, `endpoint` or auto-smallest match).
+4. **Register Task with Mandatory ETA**: `colab_task_create` (`estimatedMinutes > 0`, `assignedEndpoint`, step breakdown) drops a read-only progress card onto the user's panel.
+5. **Heartbeat Every 5–8 Minutes**: `colab_task_update` keeps ETA accurate and stops CPU preprocessing / data-loading steps from tripping `IDLE_BURN`.
+6. **Renew Long-Job Tokens (>50m)**: `colab_refresh_card_token` refreshes the ~60m `proxyToken` live without killing running kernels.
+7. **Clean Closeout**: Finalize task (`done` / `failed`), then call `colab_release_card` (`action: "stop"` to end billing, or `"ready"` only for immediate warm handoff).
 
 ---
 
@@ -223,7 +224,7 @@ Colab-GPU/
 │   │   ├── net/                          # http.ts (failover/scrubbing), proxy-pool.ts (affinity/fastest/breaker)
 │   │   ├── state/                        # store.ts (domain locks), balance-ledger.ts (FIFO), dashboard-cache.ts, legacy-sync.ts
 │   │   ├── updater/                      # updater.ts (GitHub Release check, SHA-256 verify, Zip-Slip guard & rollback)
-│   │   └── tools/                        # agent-tools.ts (10 colab_* tools), app-tools.ts (21 app_* UI tools), dashboard.ts
+│   │   └── tools/                        # agent-tools.ts (13 colab_* tools), app-tools.ts (21 app_* UI tools), dashboard.ts
 │   └── ui/                               # React 19 single-file MCP App console (App.tsx, components/, lib/, theme.css)
 └── tests/                                # 8 domain suites + architectural/security gates (node:test)
 ```

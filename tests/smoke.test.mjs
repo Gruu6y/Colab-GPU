@@ -121,6 +121,19 @@ test('MCP stdio server initializes, serves ui:// resource, and enforces visibili
     assert.ok(byName.colab_refresh_card_token, 'colab_refresh_card_token must exist');
     assert.equal(byName.colab_refresh_card_token._meta?.ui?.visibility, undefined, 'colab_refresh_card_token must be model-visible');
 
+    for (const raceAgentTool of ['colab_race_start', 'colab_race_status', 'colab_race_stop']) {
+      assert.ok(byName[raceAgentTool], `${raceAgentTool} must exist`);
+      assert.equal(
+        byName[raceAgentTool]._meta?.ui?.visibility,
+        undefined,
+        `${raceAgentTool} must be model-visible`
+      );
+    }
+    for (const raceAppTool of ['app_race_start', 'app_race_status', 'app_race_stop', 'app_race_dismiss']) {
+      assert.ok(byName[raceAppTool], `${raceAppTool} must exist`);
+      assert.deepEqual(byName[raceAppTool]._meta?.ui?.visibility, ['app']);
+    }
+
     const resRead = await client.request('resources/read', { uri: 'ui://agy-colab/panel.html' });
     assert.equal(resRead.contents[0].mimeType, 'text/html;profile=mcp-app');
     const html = resRead.contents[0].text;
