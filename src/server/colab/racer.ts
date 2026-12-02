@@ -5,7 +5,7 @@ import { fetchRuntimeResources } from './runtime.js';
 import type { DashboardCache } from '../state/dashboard-cache.js';
 import { scrubProxyCredentialsFromText } from '../net/proxy-pool.js';
 import { isPidAlive } from '../state/file-lock.js';
-import { readLegacySessionMap, upsertLegacySession } from '../state/legacy-sync.js';
+import { readLegacySessionMap, upsertLegacySessionAsync } from '../state/legacy-sync.js';
 import type { AccountMeta, PluginConfig, PluginStore } from '../state/store.js';
 
 export type VramTierGb = 16 | 24 | 40 | 80 | 96;
@@ -1467,7 +1467,10 @@ export class RaceManager {
     let claimedCount = 0;
     let timedOut = false;
     let networkErrorCount = 0;
+    let upstreamTimeoutCount = 0;
+    let rateLimited429Count = 0;
     let cleanupListFailedCount = 0;
+    const allAccountsHaveActiveGpu = accounts.every((a) => a.activeCount > 0);
     let persistChain: Promise<void> = Promise.resolve();
 
     const wallTimer = setTimeout(() => {
@@ -1588,7 +1591,10 @@ export class RaceManager {
         }
 
         if (!result.ok) {
-          if (result.code === 'NETWORK_ERROR' && result.ambiguousPost !== false) {
+          if (
+            (result.code === 'NETWORK_ERROR' || result.code === 'UPSTREAM_TIMEOUT') &&
+            result.ambiguousPost !== false
+          ) {
             ambiguousPostAccounts.add(accountId);
           }
 
@@ -1636,6 +1642,7 @@ export class RaceManager {
           }
 
           if (result.code === 'RATE_LIMITED') {
+            rateLimited429Count += 1;
             const ts = this.nowFn();
             if (attemptEpoch === pacer.epoch) {
               const nextLimit = Math.max(1, Math.floor(sem.getLimit() / 2));
@@ -1672,6 +1679,23 @@ export class RaceManager {
             if (!signal.aborted) {
               job.snapshot.statusMessage = '部分通道触发限流，已自动调速并保持高强度重抢…';
             }
+            continue;
+          }
+
+          if (result.code === 'UPSTREAM_TIMEOUT') {
+            upstreamTimeoutCount += 1;
+            const [netMin, netMax] = this.networkErrorDelayRangeMs;
+            const retryDelay = this.jittered(
+              Math.min(8000, Math.round(netMin * Math.max(1, pacer.paceMultiplier))),
+              Math.min(12000, Math.round(netMax * Math.max(1, pacer.paceMultiplier)))
+            );
+            if (!signal.aborted) {
+              job.snapshot.statusMessage =
+                acct.activeCount > 0
+                  ? `${acct.meta.label} 代理已连通，但分配请求上游超时（该账号当前已有在用卡，可能触发并发/配额限制）`
+                  : '代理已连通，但 Google 分配请求响应超时，已自动重试…';
+            }
+            await this.sleepFn(retryDelay, signal);
             continue;
           }
 
@@ -1790,30 +1814,47 @@ export class RaceManager {
           : undefined;
 
         const persistTask = persistChain.then(async () => {
-          try {
-            await this.store.registerReadyCard({
-              endpoint: result.endpoint,
-              sessionName,
-              accountId,
-              accelerator: result.accelerator,
-              machineShape: result.machineShape,
-              vramGb: resolvedVram,
-              note: cardNote,
-              ...(reservedFor && reservedUntil ? { reservedFor, reservedUntil } : {}),
-            });
+          let leasePersisted = false;
+          let lastLeaseErr: unknown = null;
+          const retryDelaysMs = [100, 300];
+          for (let attempt = 0; attempt <= retryDelaysMs.length; attempt += 1) {
+            try {
+              await this.store.registerReadyCard({
+                endpoint: result.endpoint,
+                sessionName,
+                accountId,
+                accelerator: result.accelerator,
+                machineShape: result.machineShape,
+                vramGb: resolvedVram,
+                note: cardNote,
+                ...(reservedFor && reservedUntil ? { reservedFor, reservedUntil } : {}),
+              });
+              leasePersisted = true;
+              break;
+            } catch (err) {
+              lastLeaseErr = err;
+              if (attempt < retryDelaysMs.length) {
+                await new Promise((r) => setTimeout(r, retryDelaysMs[attempt]));
+              }
+            }
+          }
+
+          if (leasePersisted) {
             void this.keepAlive?.onLeaseUpdated({
               endpoint: result.endpoint,
               accountId,
               isGhost: false,
             });
-          } catch (err) {
-            const errMsg = err instanceof Error ? err.message : String(err || '未知错误');
-            addWarning(`登记待用卡租约失败 (${result.endpoint}): ${errMsg}`);
+          } else {
+            const errMsg = lastLeaseErr instanceof Error ? lastLeaseErr.message : String(lastLeaseErr || '未知错误');
+            addWarning(
+              `登记待用卡租约失败 (${result.endpoint}): ${errMsg}；请调用 colab_release_card(endpoint="${result.endpoint}", action="ready") 或在面板点击「转待用」修复`
+            );
           }
 
           if (acct.meta.legacySessionsPath) {
             try {
-              upsertLegacySession(acct.meta.legacySessionsPath, {
+              await upsertLegacySessionAsync(acct.meta.legacySessionsPath, {
                 name: sessionName,
                 token: result.runtimeProxyInfo.token,
                 url: result.runtimeProxyInfo.url,
@@ -1971,12 +2012,30 @@ export class RaceManager {
         wonCount > 0 ? `已停止抢卡（已保留 ${wonCount} 张待用卡）` : '已停止抢卡';
     } else if (timedOut) {
       job.snapshot.status = wonCount > 0 ? 'completed' : 'failed';
-      job.snapshot.statusMessage =
-        wonCount > 0
-          ? `已达最长等待时间，已保留 ${wonCount} 张待用卡`
-          : networkErrorCount > 0 && networkErrorCount >= Math.max(1, job.snapshot.totalAttempts * 0.5)
-            ? '等待超时（期间持续出现网络异常，请检查代理连接）'
-            : '等待超时暂未有卡，请稍后再试';
+      if (wonCount > 0) {
+        job.snapshot.statusMessage = `已达最长等待时间，已保留 ${wonCount} 张待用卡`;
+      } else if (
+        upstreamTimeoutCount > 0 &&
+        upstreamTimeoutCount >= Math.max(1, job.snapshot.totalAttempts * 0.5)
+      ) {
+        job.snapshot.statusMessage = allAccountsHaveActiveGpu
+          ? '等待超时（代理可连通，但选中账号均已有在用卡且分配请求上游持续超时，可能受单账号并发/配额限制，请增加账号或先停用闲置卡）'
+          : '等待超时（代理已连通，但 Google Colab 分配接口上游持续响应超时，请稍后重试）';
+      } else if (
+        rateLimited429Count > 0 &&
+        rateLimited429Count >= Math.max(1, job.snapshot.totalAttempts * 0.5)
+      ) {
+        job.snapshot.statusMessage = allAccountsHaveActiveGpu
+          ? '等待超时（选中账号均已有在用卡且持续触发 429 限流，可能受并发/配额限制）'
+          : '等待超时（Google 分配接口持续触发 429 限流，请稍后再试）';
+      } else if (
+        networkErrorCount > 0 &&
+        networkErrorCount >= Math.max(1, job.snapshot.totalAttempts * 0.5)
+      ) {
+        job.snapshot.statusMessage = '等待超时（期间持续出现网络异常，请检查代理连接）';
+      } else {
+        job.snapshot.statusMessage = '等待超时暂未有卡，请稍后再试';
+      }
     } else {
       job.snapshot.status = wonCount > 0 ? 'completed' : 'failed';
       const reason = buildExhaustedReason();

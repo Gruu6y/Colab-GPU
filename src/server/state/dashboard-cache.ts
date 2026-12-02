@@ -105,35 +105,44 @@ export class DashboardCache {
   private readonly nowFn: () => number;
   private readonly accounts = new Map<string, AccountCacheEntry<unknown>>();
   private readonly runtimeTelemetry = new Map<string, RuntimeTelemetryEntry>();
-  private inFlightPromise: Promise<unknown> | null = null;
-  private lastCompleted: { value: unknown; completedAtMs: number } | null = null;
+  private inFlight: { promise: Promise<unknown>; epoch: number } | null = null;
+  private lastCompleted: { value: unknown; completedAtMs: number; epoch: number } | null = null;
+  private mutationEpoch = 0;
 
   constructor(nowFn: () => number = () => Date.now()) {
     this.nowFn = nowFn;
   }
 
   async runCoalesced<T>(force: boolean, fn: () => Promise<T>): Promise<T> {
+    const startEpoch = this.mutationEpoch;
     const now = this.nowFn();
-    if (!force && this.lastCompleted && now - this.lastCompleted.completedAtMs < MIN_COOLDOWN_MS) {
+    if (
+      !force &&
+      this.lastCompleted &&
+      this.lastCompleted.epoch === startEpoch &&
+      now - this.lastCompleted.completedAtMs < MIN_COOLDOWN_MS
+    ) {
       return this.lastCompleted.value as T;
     }
 
-    if (this.inFlightPromise) {
-      return this.inFlightPromise as Promise<T>;
+    if (this.inFlight && this.inFlight.epoch === startEpoch) {
+      return this.inFlight.promise as Promise<T>;
     }
 
     const promise = fn()
       .then((res) => {
-        this.lastCompleted = { value: res, completedAtMs: this.nowFn() };
+        if (this.mutationEpoch === startEpoch) {
+          this.lastCompleted = { value: res, completedAtMs: this.nowFn(), epoch: startEpoch };
+        }
         return res;
       })
       .finally(() => {
-        if (this.inFlightPromise === promise) {
-          this.inFlightPromise = null;
+        if (this.inFlight?.promise === promise) {
+          this.inFlight = null;
         }
       });
 
-    this.inFlightPromise = promise;
+    this.inFlight = { promise, epoch: startEpoch };
     return promise;
   }
 
@@ -383,15 +392,18 @@ export class DashboardCache {
 
   invalidateAccount(accountId: string): void {
     this.accounts.delete(accountId);
+    this.mutationEpoch += 1;
     this.lastCompleted = null;
   }
 
   invalidateEndpoint(endpoint: string): void {
     this.runtimeTelemetry.delete(endpoint);
+    this.mutationEpoch += 1;
     this.lastCompleted = null;
   }
 
   invalidateAll(): void {
+    this.mutationEpoch += 1;
     this.lastCompleted = null;
   }
 }

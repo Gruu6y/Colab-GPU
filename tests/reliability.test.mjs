@@ -1563,3 +1563,164 @@ test('Credential freeze & delete lifecycle: AuthManager guard, buildLiveDashboar
     fs.rmSync(tmpData, { recursive: true, force: true });
   }
 });
+
+test('Bug regressions: mid-poll registerReadyCard survival, DashboardCache mutationEpoch, colab_release_card adopt-ready, and app_update_lease state=ready', async () => {
+  const { cacheMod, storeMod, dashboardMod, appToolsMod, agentToolsMod } = await loadModules();
+  const { DashboardCache } = cacheMod;
+  const { PluginStore } = storeMod;
+  const { buildLiveDashboard } = dashboardMod;
+  const { registerAppOnlyTools } = appToolsMod;
+  const { registerAgentTools } = agentToolsMod;
+
+  // 1. DashboardCache mutationEpoch prevents stale pre-invalidation inFlight from serving or poisoning post-mutation calls
+  const cache = new DashboardCache();
+  let resolveSlow;
+  const slowPromise = new Promise((r) => {
+    resolveSlow = r;
+  });
+  const pStale = cache.runCoalesced(false, () => slowPromise);
+  await new Promise((r) => setTimeout(r, 5));
+  cache.invalidateAll();
+  let freshCalls = 0;
+  const pFresh = cache.runCoalesced(false, async () => {
+    freshCalls += 1;
+    return { tag: 'fresh', seq: freshCalls };
+  });
+  const freshRes = await pFresh;
+  assert.deepEqual(freshRes, { tag: 'fresh', seq: 1 });
+  resolveSlow({ tag: 'stale', seq: 0 });
+  const staleRes = await pStale;
+  assert.deepEqual(staleRes, { tag: 'stale', seq: 0 });
+  const cachedAfterBoth = await cache.runCoalesced(false, async () => {
+    freshCalls += 1;
+    return { tag: 'should-not-run', seq: freshCalls };
+  });
+  assert.deepEqual(cachedAfterBoth, { tag: 'fresh', seq: 1 }, 'stale inFlight resolution must NOT overwrite post-mutation cache');
+
+  // 2. Mid-poll registerReadyCard during listAssignments must NOT be pruned by buildLiveDashboard
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-reg-fix-'));
+  try {
+    const store = new PluginStore(tmpData);
+    await store.ensureInitialized();
+    await store.saveAccount(
+      {
+        id: 'acct-poll',
+        label: 'PollAcct',
+        email: 'poll@example.com',
+        note: '',
+        source: 'oauth',
+        createdAt: new Date().toISOString(),
+      },
+      { refreshToken: 'rt-poll', clientId: 'cid', clientSecret: 'csec' }
+    );
+
+    let simulateMidPollWin = true;
+    const activeEndpoints = [];
+    const mockAuth = { invalidateToken() {} };
+    const mockApi = {
+      async getCcuInfo() {
+        return { currentBalance: 200, consumptionRateHourly: 0, assignmentsCount: activeEndpoints.length, eligibleGpus: ['A100'] };
+      },
+      async listAssignments(accountId) {
+        if (simulateMidPollWin && accountId === 'acct-poll') {
+          simulateMidPollWin = false;
+          await new Promise((r) => setTimeout(r, 10));
+          await store.registerReadyCard({
+            endpoint: 'ep-mid-poll-win',
+            accountId: 'acct-poll',
+            sessionName: 'ready-a100-midpoll',
+            accelerator: 'A100',
+            machineShape: 'High-RAM',
+            vramGb: 80,
+          });
+          // Return stale empty list captured before registerReadyCard ran
+          return [];
+        }
+        return activeEndpoints.map((ep) => ({
+          endpoint: ep,
+          accelerator: ep === 'ep-adopt-live' ? 'A100' : 'L4',
+          shape: ep === 'ep-adopt-live' ? 1 : 0,
+          runtimeProxyInfo: { url: `https://${ep}.colab.example.com`, token: `tok-${ep}`, tokenExpiresInSeconds: 3600 },
+        }));
+      },
+      async refreshRuntimeProxyToken(accountId, endpoint) {
+        return {
+          endpoint,
+          accountId,
+          proxyUrl: `https://${endpoint}.colab.example.com`,
+          proxyToken: `fresh-${endpoint}`,
+          tokenExpiresInSeconds: 3600,
+          refreshedAt: new Date().toISOString(),
+        };
+      },
+    };
+
+    const pollCache = new DashboardCache();
+    await buildLiveDashboard(store, mockAuth, mockApi, pollCache, undefined, { force: true });
+    const leasesAfterMidPoll = await store.getLeases();
+    assert.ok(
+      leasesAfterMidPoll['ep-mid-poll-win'],
+      'READY lease registered while listAssignments was in flight must survive pruneMissingLeases'
+    );
+    assert.equal(leasesAfterMidPoll['ep-mid-poll-win'].state, 'ready');
+
+    // 3. colab_release_card(..., action='ready') adopts live unleased runtime & makes it discoverable/claimable
+    activeEndpoints.push('ep-adopt-live');
+    const tools = new Map();
+    const mockServer = {
+      registerTool(name, cfg, handler) {
+        tools.set(name, { cfg, handler });
+      },
+    };
+    const toolCache = new DashboardCache();
+    registerAgentTools(mockServer, 'ui://agy-colab/panel.html', store, mockAuth, mockApi, toolCache, undefined, 'build-fix-test');
+    registerAppOnlyTools(mockServer, 'ui://agy-colab/panel.html', store, mockAuth, mockApi, toolCache, undefined, 'build-fix-test');
+
+    const releaseRes = await tools.get('colab_release_card').handler({
+      endpoint: 'ep-adopt-live',
+      action: 'ready',
+    });
+    assert.equal(releaseRes.structuredContent.endpoint, 'ep-adopt-live');
+    assert.equal(releaseRes.structuredContent.lease.state, 'ready');
+
+    const discoverRes = await tools.get('colab_discover_ready_cards').handler({});
+    assert.ok(
+      discoverRes.structuredContent.readyCards.some((c) => c.endpoint === 'ep-adopt-live'),
+      'Adopted card must be discoverable via colab_discover_ready_cards'
+    );
+
+    const claimRes = await tools.get('colab_claim_card').handler({
+      endpoint: 'ep-adopt-live',
+      owner: 'task-claim-1',
+    });
+    assert.equal(claimRes.structuredContent.card.endpoint, 'ep-adopt-live');
+    assert.equal(claimRes.structuredContent.card.owner, 'task-claim-1');
+
+    // 4. app_update_lease(..., state='ready') transitions claimed card or adopts unleased card back to READY
+    const appReadyRes = await tools.get('app_update_lease').handler({
+      endpoint: 'ep-adopt-live',
+      state: 'ready',
+      owner: '',
+    });
+    assert.equal(appReadyRes.structuredContent.lease.state, 'ready');
+    const discoverAfterApp = await tools.get('colab_discover_ready_cards').handler({});
+    assert.ok(
+      discoverAfterApp.structuredContent.readyCards.some((c) => c.endpoint === 'ep-adopt-live'),
+      'app_update_lease(state=ready) must make card discoverable for agent claim'
+    );
+
+    const appAdoptExt = await tools.get('app_update_lease').handler({
+      endpoint: 'ep-ext-manual',
+      owner: '',
+      state: 'ready',
+      accountId: 'acct-poll',
+      sessionName: 'ext-ready-session',
+      accelerator: 'L4',
+      machineShape: 'Standard',
+    });
+    assert.equal(appAdoptExt.structuredContent.lease.state, 'ready');
+    assert.equal(appAdoptExt.structuredContent.lease.sessionName, 'ext-ready-session');
+  } finally {
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});

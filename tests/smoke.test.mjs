@@ -317,6 +317,19 @@ test('MCP stdio server initializes, serves ui:// resource, and enforces visibili
     assert.equal(leasesDisk['m-s-smoke-test']?.accountId, 'acct-smoke');
     assert.equal(leasesDisk['m-s-smoke-test']?.owner, '');
     assert.equal(leasesDisk['m-s-smoke-test']?.state, undefined);
+
+    // Parallel MCP tool burst over live stdio transport (Bug #4 regression check)
+    const burst = await Promise.all([
+      client.request('tools/call', { name: 'colab_open_panel', arguments: {} }),
+      client.request('tools/call', { name: 'app_get_dashboard', arguments: {} }),
+      client.request('tools/call', { name: 'app_refresh_dashboard', arguments: {} }),
+      client.request('tools/call', { name: 'colab_discover_ready_cards', arguments: {} }),
+      client.request('tools/call', { name: 'colab_status', arguments: {} }),
+      client.request('tools/call', { name: 'colab_race_status', arguments: {} }),
+    ]);
+    for (const [idx, res] of burst.entries()) {
+      assert.ok(!res.isError, `Concurrent burst call #${idx} returned isError=true`);
+    }
   } finally {
     proc.kill();
     fs.rmSync(tempDataDir, { recursive: true, force: true });

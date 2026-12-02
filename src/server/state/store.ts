@@ -350,13 +350,63 @@ export function probeTcpPort(host: string, port: number, timeoutMs = 300): Promi
   });
 }
 
+const RETRYABLE_WIN_READ_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
 function readJsonSafe<T>(filePath: string): T | null {
-  try {
-    if (!fs.existsSync(filePath)) return null;
-    return JSON.parse(fs.readFileSync(filePath, 'utf8')) as T;
-  } catch {
-    return null;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      if (!fs.existsSync(filePath)) return null;
+      const text = fs.readFileSync(filePath, 'utf8');
+      if (!text.trim()) {
+        if (attempt < 4) {
+          sleepSyncMs(10 * (attempt + 1));
+          continue;
+        }
+        return null;
+      }
+      return JSON.parse(text) as T;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      const isRetryable =
+        (code && RETRYABLE_WIN_READ_CODES.has(code)) || err instanceof SyntaxError;
+      if (isRetryable && attempt < 4) {
+        sleepSyncMs(10 * (attempt + 1));
+        continue;
+      }
+      return null;
+    }
   }
+  return null;
+}
+
+function readJsonStrictForMutation<T>(filePath: string): T | null {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    try {
+      if (!fs.existsSync(filePath)) return null;
+      const text = fs.readFileSync(filePath, 'utf8');
+      if (!text.trim()) {
+        if (attempt < 5) {
+          sleepSyncMs(15 * (attempt + 1));
+          continue;
+        }
+        throw new Error(`状态文件暂时为空或正在写入，请重试: ${path.basename(filePath)}`);
+      }
+      return JSON.parse(text) as T;
+    } catch (err) {
+      lastErr = err;
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'ENOENT') return null;
+      const isRetryable =
+        (code && RETRYABLE_WIN_READ_CODES.has(code)) || err instanceof SyntaxError;
+      if (isRetryable && attempt < 5) {
+        sleepSyncMs(15 * (attempt + 1));
+        continue;
+      }
+      throw lastErr;
+    }
+  }
+  throw lastErr ?? new Error(`读取状态文件失败: ${path.basename(filePath)}`);
 }
 
 let atomicTmpSeq = 0;
@@ -383,7 +433,7 @@ export function writeJsonAtomic(filePath: string, data: unknown, options?: { mod
     ...(options?.mode !== undefined ? { mode: options.mode } : {}),
   });
 
-  const maxRetries = 5;
+  const maxRetries = 8;
   let lastErr: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
     try {
@@ -439,6 +489,18 @@ export function writeJsonAtomic(filePath: string, data: unknown, options?: { mod
     // best-effort tmp cleanup
   }
   throw lastErr;
+}
+
+function writeJsonIfAbsent(filePath: string, data: unknown): void {
+  try {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const payload = JSON.stringify(data, null, 2) + '\n';
+    fs.writeFileSync(filePath, payload, { encoding: 'utf8', flag: 'wx' });
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'EEXIST') return;
+    throw err;
+  }
 }
 
 function fnv1a32(input: string): number {
@@ -683,7 +745,7 @@ export class PluginStore {
 
   async ensureInitialized(): Promise<void> {
     if (this.initPromise) return this.initPromise;
-    this.initPromise = (async () => {
+    const pending = (async () => {
       fs.mkdirSync(this.accountsDir, { recursive: true });
       fs.mkdirSync(this.locksDir, { recursive: true });
       if (!fs.existsSync(this.configPath)) {
@@ -713,24 +775,28 @@ export class PluginStore {
           defaultStrategy: 'worry_free',
           defaultUrgency: 'normal',
         };
-        writeJsonAtomic(this.configPath, initialConfig);
+        writeJsonIfAbsent(this.configPath, initialConfig);
       }
       if (!fs.existsSync(this.leasesPath)) {
-        writeJsonAtomic(this.leasesPath, {});
+        writeJsonIfAbsent(this.leasesPath, {});
       }
       if (!fs.existsSync(this.ledgerPath)) {
-        writeJsonAtomic(this.ledgerPath, {});
+        writeJsonIfAbsent(this.ledgerPath, {});
       }
       if (!fs.existsSync(this.tasksPath)) {
-        writeJsonAtomic(this.tasksPath, []);
+        writeJsonIfAbsent(this.tasksPath, []);
       }
-    })();
-    return this.initPromise;
+    })().catch((err) => {
+      if (this.initPromise === pending) {
+        this.initPromise = null;
+      }
+      throw err;
+    });
+    this.initPromise = pending;
+    return pending;
   }
 
-  async getConfig(): Promise<PluginConfig> {
-    await this.ensureInitialized();
-    const raw = readJsonSafe<Partial<PluginConfig>>(this.configPath) || {};
+  private normalizeConfigRaw(raw: Partial<PluginConfig>): PluginConfig {
     return {
       proxyUrl: typeof raw.proxyUrl === 'string' ? raw.proxyUrl : 'http://127.0.0.1:7897',
       proxyEnabled: typeof raw.proxyEnabled === 'boolean' ? raw.proxyEnabled : false,
@@ -749,9 +815,17 @@ export class PluginStore {
     };
   }
 
+  async getConfig(): Promise<PluginConfig> {
+    await this.ensureInitialized();
+    const raw = readJsonSafe<Partial<PluginConfig>>(this.configPath) || {};
+    return this.normalizeConfigRaw(raw);
+  }
+
   async updateConfig(patch: Partial<PluginConfig>): Promise<PluginConfig> {
     return this.withDomainLock('config', async () => {
-      const current = await this.getConfig();
+      await this.ensureInitialized();
+      const raw = readJsonStrictForMutation<Partial<PluginConfig>>(this.configPath) || {};
+      const current = this.normalizeConfigRaw(raw);
 
       let nextProxyUrl = current.proxyUrl;
       if (typeof patch.proxyUrl === 'string') {
@@ -897,7 +971,7 @@ export class PluginStore {
     });
     if (!removedDir) return false;
     await this.withDomainLock('ledger', async () => {
-      const ledger = readJsonSafe<Record<string, AccountLedgerRecord>>(this.ledgerPath);
+      const ledger = readJsonStrictForMutation<Record<string, AccountLedgerRecord>>(this.ledgerPath);
       if (ledger && safeId in ledger) {
         delete ledger[safeId];
         writeJsonAtomic(this.ledgerPath, ledger);
@@ -916,7 +990,7 @@ export class PluginStore {
     await this.ensureInitialized();
     const safeId = sanitizeId(accountId);
     return this.withDomainLock('ledger', async () => {
-      const ledger = readJsonSafe<Record<string, AccountLedgerRecord>>(this.ledgerPath) || {};
+      const ledger = readJsonStrictForMutation<Record<string, AccountLedgerRecord>>(this.ledgerPath) || {};
       const { next, changed } = applyBalanceObservation(ledger[safeId], currentBalance, nowMs, options);
       if (changed) {
         ledger[safeId] = next;
@@ -935,7 +1009,7 @@ export class PluginStore {
     await this.ensureInitialized();
     const safeId = sanitizeId(accountId);
     return this.withDomainLock('ledger', async () => {
-      const ledger = readJsonSafe<Record<string, AccountLedgerRecord>>(this.ledgerPath) || {};
+      const ledger = readJsonStrictForMutation<Record<string, AccountLedgerRecord>>(this.ledgerPath) || {};
       const { next, batch } = addManualCreditBatch(ledger[safeId], amountCu, grantedAtIso, nowMs);
       ledger[safeId] = next;
       writeJsonAtomic(this.ledgerPath, ledger);
@@ -961,14 +1035,24 @@ export class PluginStore {
     writeJsonAtomic(this.raceStatePath, state);
   }
 
+  private async getLeasesForMutation(): Promise<Record<string, LeaseEntry>> {
+    await this.ensureInitialized();
+    return readJsonStrictForMutation<Record<string, LeaseEntry>>(this.leasesPath) || {};
+  }
+
   async getLeases(): Promise<Record<string, LeaseEntry>> {
     await this.ensureInitialized();
     return readJsonSafe<Record<string, LeaseEntry>>(this.leasesPath) || {};
   }
 
-  async updateLease(endpoint: string, owner: string, note = ''): Promise<Record<string, LeaseEntry>> {
+  async updateLease(
+    endpoint: string,
+    owner: string,
+    note = '',
+    fallbackMeta?: Partial<Pick<LeaseEntry, 'sessionName' | 'accountId' | 'accelerator' | 'machineShape' | 'vramGb'>>
+  ): Promise<Record<string, LeaseEntry>> {
     return this.withDomainLock('leases', async () => {
-      const leases = await this.getLeases();
+      const leases = await this.getLeasesForMutation();
       const cleanOwner = owner.trim();
       const cleanNote = note.trim();
       const existing = leases[endpoint];
@@ -976,8 +1060,22 @@ export class PluginStore {
         delete leases[endpoint];
       } else {
         const now = new Date().toISOString();
+        const sanitizedFallback: Partial<LeaseEntry> = {};
+        if (fallbackMeta?.sessionName?.trim()) sanitizedFallback.sessionName = fallbackMeta.sessionName.trim();
+        if (fallbackMeta?.accountId?.trim()) sanitizedFallback.accountId = fallbackMeta.accountId.trim();
+        if (fallbackMeta?.accelerator?.trim()) sanitizedFallback.accelerator = fallbackMeta.accelerator.trim();
+        if (fallbackMeta?.machineShape) sanitizedFallback.machineShape = fallbackMeta.machineShape;
+        if (typeof fallbackMeta?.vramGb === 'number' && Number.isFinite(fallbackMeta.vramGb)) {
+          sanitizedFallback.vramGb = fallbackMeta.vramGb;
+        }
         const entry: LeaseEntry = {
+          ...sanitizedFallback,
           ...(existing || {}),
+          ...(existing?.accountId ? {} : sanitizedFallback.accountId ? { accountId: sanitizedFallback.accountId } : {}),
+          ...(existing?.sessionName ? {} : sanitizedFallback.sessionName ? { sessionName: sanitizedFallback.sessionName } : {}),
+          ...(existing?.accelerator ? {} : sanitizedFallback.accelerator ? { accelerator: sanitizedFallback.accelerator } : {}),
+          ...(existing?.machineShape ? {} : sanitizedFallback.machineShape ? { machineShape: sanitizedFallback.machineShape } : {}),
+          ...(existing?.vramGb !== undefined && existing.vramGb !== null ? {} : sanitizedFallback.vramGb !== undefined ? { vramGb: sanitizedFallback.vramGb } : {}),
           owner: cleanOwner || 'unassigned',
           note: cleanNote,
           state: 'in_use',
@@ -1009,7 +1107,7 @@ export class PluginStore {
     reservedUntil?: string;
   }): Promise<LeaseEntry> {
     return this.withDomainLock('leases', async () => {
-      const leases = await this.getLeases();
+      const leases = await this.getLeasesForMutation();
       const existing = leases[params.endpoint];
       const now = new Date().toISOString();
       const cleanReservedFor = params.reservedFor?.trim();
@@ -1046,7 +1144,7 @@ export class PluginStore {
     fallbackMeta?: Partial<Pick<LeaseEntry, 'sessionName' | 'accountId' | 'accelerator' | 'machineShape' | 'vramGb'>>
   ): Promise<LeaseEntry> {
     return this.withDomainLock('leases', async () => {
-      const leases = await this.getLeases();
+      const leases = await this.getLeasesForMutation();
       const existing = leases[endpoint];
       const now = new Date().toISOString();
       const cleanOwner = owner.trim() || 'agent';
@@ -1077,7 +1175,7 @@ export class PluginStore {
     nowMs = Date.now()
   ): Promise<LeaseEntry> {
     return this.withDomainLock('leases', async () => {
-      const leases = await this.getLeases();
+      const leases = await this.getLeasesForMutation();
       const existing = leases[endpoint];
       if (existing?.state === 'in_use') {
         throw new Error(`卡 ${endpoint} 已被 ${existing.owner} 认领`);
@@ -1112,14 +1210,34 @@ export class PluginStore {
     });
   }
 
-  async releaseCardToReady(endpoint: string): Promise<LeaseEntry | null> {
+  async releaseCardToReady(
+    endpoint: string,
+    fallbackMeta?: Partial<Pick<LeaseEntry, 'sessionName' | 'accountId' | 'accelerator' | 'machineShape' | 'vramGb'>>
+  ): Promise<LeaseEntry | null> {
     return this.withDomainLock('leases', async () => {
-      const leases = await this.getLeases();
+      const leases = await this.getLeasesForMutation();
       const existing = leases[endpoint];
       if (!existing) return null;
       const now = new Date().toISOString();
       const entry: LeaseEntry = {
         ...existing,
+        ...(!existing.sessionName && fallbackMeta?.sessionName?.trim()
+          ? { sessionName: fallbackMeta.sessionName.trim() }
+          : {}),
+        ...(!existing.accountId && fallbackMeta?.accountId?.trim()
+          ? { accountId: fallbackMeta.accountId.trim() }
+          : {}),
+        ...(!existing.accelerator && fallbackMeta?.accelerator?.trim()
+          ? { accelerator: fallbackMeta.accelerator.trim() }
+          : {}),
+        ...(!existing.machineShape && fallbackMeta?.machineShape
+          ? { machineShape: fallbackMeta.machineShape }
+          : {}),
+        ...((existing.vramGb === undefined || existing.vramGb === null) &&
+        typeof fallbackMeta?.vramGb === 'number' &&
+        Number.isFinite(fallbackMeta.vramGb)
+          ? { vramGb: fallbackMeta.vramGb }
+          : {}),
         owner: '待用 · 等待 Agent 认领',
         state: 'ready',
         readySince: now,
@@ -1140,7 +1258,7 @@ export class PluginStore {
     fallbackMeta?: Partial<Pick<LeaseEntry, 'owner' | 'sessionName' | 'accountId'>>
   ): Promise<{ snoozeUntil: string | null; lease: LeaseEntry | null }> {
     return this.withDomainLock('leases', async () => {
-      const leases = await this.getLeases();
+      const leases = await this.getLeasesForMutation();
       const existing = leases[endpoint];
       const nowIso = new Date().toISOString();
       const preservedReadySince =
@@ -1198,7 +1316,7 @@ export class PluginStore {
       throw new Error('endpoint 不能为空');
     }
     return this.withDomainLock('leases', async () => {
-      const leases = await this.getLeases();
+      const leases = await this.getLeasesForMutation();
       const existing = leases[cleanEndpoint];
       const nowIso = new Date().toISOString();
       const cleanAccount = fallbackMeta?.accountId?.trim() || undefined;
@@ -1227,7 +1345,7 @@ export class PluginStore {
 
   async removeLease(endpoint: string): Promise<void> {
     await this.withDomainLock('leases', async () => {
-      const leases = await this.getLeases();
+      const leases = await this.getLeasesForMutation();
       if (endpoint in leases) {
         delete leases[endpoint];
         writeJsonAtomic(this.leasesPath, leases);
@@ -1235,18 +1353,42 @@ export class PluginStore {
     });
   }
 
-  async pruneMissingLeases(accountId: string, activeEndpoints: Set<string>): Promise<number> {
+  async pruneMissingLeases(
+    accountId: string,
+    activeEndpoints: Set<string>,
+    options?: { eligibleUpdatedAt?: Record<string, string> }
+  ): Promise<number> {
+    const eligibleMap = options?.eligibleUpdatedAt;
+    if (eligibleMap) {
+      const hasCandidate = Object.keys(eligibleMap).some((ep) => !activeEndpoints.has(ep));
+      if (!hasCandidate) {
+        return 0;
+      }
+    }
+
     return this.withDomainLock('leases', async () => {
-      const leases = await this.getLeases();
+      const leases = await this.getLeasesForMutation();
       const safeId = sanitizeId(accountId);
       let removed = 0;
       for (const [endpoint, entry] of Object.entries(leases)) {
         if (!entry || !entry.accountId) continue;
         const matchesAccount = entry.accountId === accountId || sanitizeId(entry.accountId) === safeId;
-        if (matchesAccount && !activeEndpoints.has(endpoint)) {
-          delete leases[endpoint];
-          removed += 1;
+        if (!matchesAccount || activeEndpoints.has(endpoint)) {
+          continue;
         }
+        if (eligibleMap) {
+          if (!(endpoint in eligibleMap)) {
+            // Lease was created AFTER the caller's listAssignments snapshot began -> preserve it
+            continue;
+          }
+          const currentStamp = entry.updatedAt || entry.createdAt || '';
+          if (currentStamp !== eligibleMap[endpoint]) {
+            // Lease was updated/re-registered after snapshot -> preserve it
+            continue;
+          }
+        }
+        delete leases[endpoint];
+        removed += 1;
       }
       if (removed > 0) {
         writeJsonAtomic(this.leasesPath, leases);
@@ -1255,9 +1397,11 @@ export class PluginStore {
     });
   }
 
-  private async readAllTasksRaw(): Promise<PoolTask[]> {
+  private async readAllTasksRaw(strict = false): Promise<PoolTask[]> {
     await this.ensureInitialized();
-    const raw = readJsonSafe<unknown>(this.tasksPath);
+    const raw = strict
+      ? readJsonStrictForMutation<unknown>(this.tasksPath)
+      : readJsonSafe<unknown>(this.tasksPath);
     if (!Array.isArray(raw)) return [];
     return raw.filter((item): item is PoolTask => Boolean(item && typeof item === 'object' && typeof (item as PoolTask).id === 'string'));
   }
@@ -1281,7 +1425,7 @@ export class PluginStore {
       if (!cleanTitle) {
         throw new Error('任务标题不能为空');
       }
-      const existingList = await this.readAllTasksRaw();
+      const existingList = await this.readAllTasksRaw(true);
       const id =
         normalizeOptionalString(input.id) ||
         `task-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
@@ -1361,7 +1505,7 @@ export class PluginStore {
     return this.withDomainLock('tasks', async () => {
       const cleanId = id.trim();
       if (!cleanId) return null;
-      const existingList = await this.readAllTasksRaw();
+      const existingList = await this.readAllTasksRaw(true);
       const existing = existingList.find((t) => t.id === cleanId);
       if (!existing) return null;
 
@@ -1493,7 +1637,7 @@ export class PluginStore {
     return this.withDomainLock('tasks', async () => {
       const cleanId = id.trim();
       if (!cleanId) return false;
-      const existingList = await this.readAllTasksRaw();
+      const existingList = await this.readAllTasksRaw(true);
       const nextList = existingList.filter((t) => t.id !== cleanId);
       if (nextList.length === existingList.length) return false;
       writeJsonAtomic(this.tasksPath, sortAndPruneTasks(nextList));

@@ -22,6 +22,7 @@ export type AssignErrorCode =
   | 'TOO_MANY_ASSIGNMENTS'
   | 'NOT_ENTITLED'
   | 'AUTH_ERROR'
+  | 'UPSTREAM_TIMEOUT'
   | 'NETWORK_ERROR'
   | 'ERROR';
 
@@ -55,13 +56,45 @@ function classifyAssignHttpError(
   status: number,
   text: string
 ): { code: AssignErrorCode; message: string } {
+  const lower = text.toLowerCase();
   if (status === 412) {
     return { code: 'TOO_MANY_ASSIGNMENTS', message: '账号达到并发或配额上限 (412)' };
   }
   if (status === 429) {
     return { code: 'RATE_LIMITED', message: '请求触发限流 (429)' };
   }
+  if (status === 403) {
+    if (
+      lower.includes('too_many') ||
+      lower.includes('too many') ||
+      lower.includes('quota') ||
+      lower.includes('limit') ||
+      lower.includes('concurrent') ||
+      lower.includes('denylist') ||
+      lower.includes('usage_time') ||
+      lower.includes('exceeded')
+    ) {
+      return { code: 'TOO_MANY_ASSIGNMENTS', message: '账号达到并发或配额上限 (403)' };
+    }
+    if (
+      lower.includes('entitl') ||
+      lower.includes('variant') ||
+      lower.includes('not_allowed') ||
+      lower.includes('unsupported')
+    ) {
+      return { code: 'NOT_ENTITLED', message: '该账号无此卡型权限 (403)' };
+    }
+    return { code: 'TOO_MANY_ASSIGNMENTS', message: '账号配额或并发受限 (403)' };
+  }
   if (status === 400) {
+    if (
+      lower.includes('too_many') ||
+      lower.includes('quota') ||
+      lower.includes('limit') ||
+      lower.includes('concurrent')
+    ) {
+      return { code: 'TOO_MANY_ASSIGNMENTS', message: '账号达到并发或配额上限 (400)' };
+    }
     return { code: 'NOT_ENTITLED', message: '该账号无此卡型权限 (400)' };
   }
   if (status === 401) {
@@ -74,6 +107,84 @@ function classifyAssignHttpError(
     code: 'ERROR',
     message: text.slice(0, 180) || `HTTP ${status}`,
   };
+}
+
+function classifyAssignOutcome(
+  rawOutcome: unknown
+): { code: AssignErrorCode; message: string } | null {
+  if (rawOutcome === undefined || rawOutcome === null || rawOutcome === '') {
+    return null;
+  }
+  const normalized = String(rawOutcome).trim().toUpperCase();
+  if (!normalized || normalized === '0' || normalized === 'SUCCESS' || normalized === 'OUTCOME_SUCCESS') {
+    return null;
+  }
+  if (
+    normalized === '1' ||
+    normalized === '2' ||
+    normalized === '5' ||
+    normalized.includes('TOO_MANY') ||
+    normalized.includes('LIMIT') ||
+    normalized.includes('QUOTA') ||
+    normalized.includes('DENIED') ||
+    normalized.includes('DENYLIST') ||
+    normalized.includes('EXCEEDED') ||
+    normalized.includes('CONCURRENT') ||
+    normalized.includes('PROHIBITED') ||
+    normalized.includes('USAGE_TIME')
+  ) {
+    return {
+      code: 'TOO_MANY_ASSIGNMENTS',
+      message: `账号达到并发或配额上限 (${normalized})`,
+    };
+  }
+  if (normalized === '4' || normalized.includes('NO_CAPACITY') || normalized.includes('UNAVAILABLE')) {
+    return {
+      code: 'NO_CAPACITY',
+      message: '当前暂无可用显卡库存',
+    };
+  }
+  return null;
+}
+
+function parseAssignResponseJson(
+  rawText: string,
+  status: number
+):
+  | { ok: true; data: Record<string, unknown> }
+  | { ok: false; code: AssignErrorCode; status: number; message: string } {
+  const cleaned = stripXssi(rawText).trim();
+  if (!cleaned) {
+    return { ok: true, data: {} };
+  }
+  try {
+    const parsed = JSON.parse(cleaned) as Record<string, unknown>;
+    return { ok: true, data: parsed && typeof parsed === 'object' ? parsed : {} };
+  } catch {
+    const lower = cleaned.toLowerCase();
+    if (lower.includes('captcha') || lower.includes('sorry') || lower.includes('unusual traffic')) {
+      return {
+        ok: false,
+        code: 'RATE_LIMITED',
+        status,
+        message: 'Google 触发人机/频控验证，请稍后重试',
+      };
+    }
+    if (lower.includes('accounts.google.com') || lower.includes('signin') || lower.includes('sign in')) {
+      return {
+        ok: false,
+        code: 'AUTH_ERROR',
+        status: status || 401,
+        message: '账号登录态失效，需要重新授权',
+      };
+    }
+    return {
+      ok: false,
+      code: 'ERROR',
+      status,
+      message: `分配接口返回非 JSON 响应 (${status || 'unknown'}): ${cleaned.slice(0, 120)}`,
+    };
+  }
 }
 
 export interface CcuInfo {
@@ -259,6 +370,7 @@ export class ColabApiClient {
     const machineShape: 'High-RAM' | 'Standard' = useHm ? 'High-RAM' : 'Standard';
     const assignPath = `${TUN_ENDPOINT}/assign?nbh=${encodeURIComponent(nbh)}&variant=GPU&accelerator=${encodeURIComponent(opts.accelerator)}${useHm ? '&shape=hm' : ''}`;
     let postStarted = false;
+    let getSucceeded = false;
 
     try {
       const getRes = await this.requestAssignRaw(accountId, assignPath, {
@@ -275,8 +387,18 @@ export class ColabApiClient {
         };
       }
 
-      const cleanedGet = stripXssi(getRes.text).trim();
-      const parsedGet = cleanedGet ? (JSON.parse(cleanedGet) as Record<string, unknown>) : {};
+      getSucceeded = true;
+      const parsedGetRes = parseAssignResponseJson(getRes.text, getRes.status);
+      if (!parsedGetRes.ok) {
+        return {
+          ok: false,
+          code: parsedGetRes.code,
+          status: parsedGetRes.status,
+          retryAfterMs: getRes.retryAfterMs,
+          message: parsedGetRes.message,
+        };
+      }
+      const parsedGet = parsedGetRes.data;
       const existingProxy = parsedGet.runtimeProxyInfo as RuntimeProxyInfo | undefined;
       if (typeof parsedGet.endpoint === 'string' && parsedGet.endpoint && existingProxy?.url) {
         return {
@@ -299,6 +421,18 @@ export class ColabApiClient {
 
       const xsrfToken = typeof parsedGet.token === 'string' ? parsedGet.token : '';
       if (!xsrfToken) {
+        const getOutcome = classifyAssignOutcome(
+          parsedGet.outcome ?? parsedGet.error ?? parsedGet.reason
+        );
+        if (getOutcome) {
+          return {
+            ok: false,
+            code: getOutcome.code,
+            status: getRes.status,
+            retryAfterMs: getRes.retryAfterMs,
+            message: getOutcome.message,
+          };
+        }
         return {
           ok: false,
           code: 'NO_CAPACITY',
@@ -324,17 +458,26 @@ export class ColabApiClient {
         };
       }
 
-      const cleanedPost = stripXssi(postRes.text).trim();
-      const data = cleanedPost ? (JSON.parse(cleanedPost) as Record<string, unknown>) : {};
+      const parsedPostRes = parseAssignResponseJson(postRes.text, postRes.status);
+      if (!parsedPostRes.ok) {
+        return {
+          ok: false,
+          code: parsedPostRes.code,
+          status: parsedPostRes.status,
+          retryAfterMs: postRes.retryAfterMs,
+          message: parsedPostRes.message,
+        };
+      }
+      const data = parsedPostRes.data;
       const proxyInfo = data.runtimeProxyInfo as RuntimeProxyInfo | undefined;
       if (typeof data.endpoint !== 'string' || !data.endpoint || !proxyInfo?.url) {
-        const outcome = String(data.outcome ?? '').toUpperCase();
-        if (outcome.includes('TOO_MANY') || outcome.includes('LIMIT')) {
+        const postOutcome = classifyAssignOutcome(data.outcome ?? data.error ?? data.reason);
+        if (postOutcome) {
           return {
             ok: false,
-            code: 'TOO_MANY_ASSIGNMENTS',
+            code: postOutcome.code,
             status: postRes.status,
-            message: '账号达到并发或配额上限',
+            message: postOutcome.message,
           };
         }
         return {
@@ -378,6 +521,24 @@ export class ColabApiClient {
           code: 'AUTH_ERROR',
           status: 401,
           message: msg,
+        };
+      }
+      if (
+        postStarted &&
+        getSucceeded &&
+        (lower.includes('timeouterror') ||
+          lower.includes('aborterror') ||
+          lower.includes('请求超时') ||
+          lower.includes('und_err_headers_timeout') ||
+          lower.includes('und_err_body_timeout') ||
+          lower.includes('timeout'))
+      ) {
+        return {
+          ok: false,
+          code: 'UPSTREAM_TIMEOUT',
+          status: 0,
+          message: msg,
+          ambiguousPost: true,
         };
       }
       return {

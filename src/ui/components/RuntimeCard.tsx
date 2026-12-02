@@ -7,7 +7,8 @@ interface RuntimeCardProps {
   runtime: RuntimeView;
   idleAlertMinutes?: number;
   onRequestStop: (runtime: RuntimeView) => void;
-  onUpdateLease: (endpoint: string, owner: string) => void;
+  onUpdateLease: (endpoint: string, owner: string) => Promise<void> | void;
+  onSetLeaseReady?: (runtime: RuntimeView) => Promise<void> | void;
   onToggleKeepConfirmed: (endpoint: string, keep: boolean, snoozeMinutes?: number) => void;
   onToggleKeepAlive?: (endpoint: string, nextValue: boolean) => void;
   onRefreshLog?: (endpoint: string) => void;
@@ -111,6 +112,7 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
   idleAlertMinutes = 15,
   onRequestStop,
   onUpdateLease,
+  onSetLeaseReady,
   onToggleKeepConfirmed,
   onToggleKeepAlive,
   onRefreshLog,
@@ -122,6 +124,7 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
   );
   const [editingOwner, setEditingOwner] = useState<boolean>(false);
   const [ownerDraft, setOwnerDraft] = useState<string>(runtime.owner);
+  const [leaseBusy, setLeaseBusy] = useState<boolean>(false);
   const [snoozeMinutes, setSnoozeMinutes] = useState<number>(60);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
@@ -191,9 +194,26 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
   const selectedSnoozeLabel =
     SNOOZE_CHOICES.find((c) => c.minutes === snoozeMinutes)?.label || `${snoozeMinutes}m`;
 
-  const saveOwner = () => {
-    onUpdateLease(runtime.endpoint, ownerDraft);
+  const saveOwner = async () => {
+    if (leaseBusy) return;
     setEditingOwner(false);
+    setLeaseBusy(true);
+    try {
+      await onUpdateLease(runtime.endpoint, ownerDraft);
+    } finally {
+      setLeaseBusy(false);
+    }
+  };
+
+  const handleSetReady = async () => {
+    if (leaseBusy || !onSetLeaseReady) return;
+    setEditingOwner(false);
+    setLeaseBusy(true);
+    try {
+      await onSetLeaseReady(runtime);
+    } finally {
+      setLeaseBusy(false);
+    }
   };
 
   const hasSecondaryActions = Boolean(onRefreshLog || onRestartKernel);
@@ -356,11 +376,12 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
               style={{ height: 26, flex: 1 }}
               value={ownerDraft}
               autoFocus
+              disabled={leaseBusy}
               onChange={(e) => setOwnerDraft(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter') {
                   e.preventDefault();
-                  saveOwner();
+                  void saveOwner();
                 } else if (e.key === 'Escape') {
                   e.preventDefault();
                   setEditingOwner(false);
@@ -368,10 +389,37 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
               }}
               placeholder={pick('输入任务归属标签，如 agent-trainer', 'Enter owner label, e.g. agent-trainer')}
             />
-            <button type="button" className="btn btn-primary" style={{ height: 26 }} onClick={saveOwner}>
+            <button
+              type="button"
+              className="btn btn-primary"
+              style={{ height: 26 }}
+              disabled={leaseBusy}
+              onClick={() => void saveOwner()}
+            >
               {pick('保存', 'Save')}
             </button>
-            <button type="button" className="btn" style={{ height: 26 }} onClick={() => setEditingOwner(false)}>
+            {runtime.leaseState !== 'ready' && onSetLeaseReady && (
+              <button
+                type="button"
+                className="btn"
+                style={{ height: 26 }}
+                disabled={leaseBusy}
+                title={pick(
+                  '放入待用 (READY) 池，供 Agent 通过 discover/claim 直接接管',
+                  'Move into READY pool for Agent discover/claim'
+                )}
+                onClick={() => void handleSetReady()}
+              >
+                {pick('转待用', 'Set Ready')}
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn"
+              style={{ height: 26 }}
+              disabled={leaseBusy}
+              onClick={() => setEditingOwner(false)}
+            >
               {pick('取消', 'Cancel')}
             </button>
           </div>
@@ -384,6 +432,7 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
               type="button"
               className="btn"
               style={{ height: 22, padding: '0 7px', fontSize: 11 }}
+              disabled={leaseBusy}
               onClick={() => {
                 setOwnerDraft(runtime.owner);
                 setEditingOwner(true);
@@ -391,6 +440,21 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
             >
               {pick('改归属', 'Edit')}
             </button>
+            {runtime.leaseState !== 'ready' && onSetLeaseReady && (
+              <button
+                type="button"
+                className="btn"
+                style={{ height: 22, padding: '0 7px', fontSize: 11 }}
+                disabled={leaseBusy}
+                title={pick(
+                  '放入待用 (READY) 池，供 Agent 通过 discover/claim 直接接管',
+                  'Move into READY pool for Agent discover/claim'
+                )}
+                onClick={() => void handleSetReady()}
+              >
+                {pick('转待用', 'Set Ready')}
+              </button>
+            )}
             {runtime.ownerNote && <span style={{ color: 'var(--text-3)' }}>{runtime.ownerNote}</span>}
           </>
         )}
