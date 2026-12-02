@@ -85,7 +85,7 @@ async function main(): Promise<void> {
   const racer = new RaceManager(store, api, cache, { keepAlive });
   const updater = new PluginUpdater({
     pluginRoot: PLUGIN_ROOT,
-    currentVersion: resolveBootVersion('1.2.2'),
+    currentVersion: resolveBootVersion('1.3.0'),
     store,
     racer,
   });
@@ -125,7 +125,7 @@ async function main(): Promise<void> {
   const server = new McpServer(
     {
       name: 'agy-colab',
-      version: '1.2.2',
+      version: '1.3.0',
     },
     {
       capabilities: {
