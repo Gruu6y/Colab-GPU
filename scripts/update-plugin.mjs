@@ -295,7 +295,7 @@ function inspectZipEntriesSafe(archivePath, extractDir) {
   }
 }
 
-function extractArchiveSafely(archivePath, archiveFormat, extractDir, platform = process.platform) {
+export function extractArchiveSafely(archivePath, archiveFormat, extractDir, platform = process.platform) {
   fs.mkdirSync(extractDir, { recursive: true });
 
   if (archiveFormat === 'tar.gz') {
@@ -346,7 +346,8 @@ function extractArchiveSafely(archivePath, archiveFormat, extractDir, platform =
       '    if ($name -match "^[A-Za-z]:" -or $name.StartsWith("/") -or $name.StartsWith("\\")) { throw "Archive contains absolute path entry: $name" }',
       '    $segs = $name -split "[/\\\\]"',
       '    if ($segs -contains "..") { throw "Archive contains path traversal entry: $name" }',
-      '    $unixMode = ([uint32]$entry.ExternalAttributes -shr 16) -band 0xF000',
+      '    $extAttr = [System.BitConverter]::ToUInt32([System.BitConverter]::GetBytes([int32]$entry.ExternalAttributes), 0)',
+      '    $unixMode = ($extAttr -shr 16) -band 0xF000',
       '    if ($unixMode -eq 0xA000) { throw "Archive contains forbidden symbolic link: $name" }',
       '    $targetPath = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($dst, $name))',
       '    if (-not $targetPath.StartsWith($dst, [System.StringComparison]::OrdinalIgnoreCase)) { throw "Archive entry escapes staging directory: $name" }',

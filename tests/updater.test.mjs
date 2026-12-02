@@ -143,7 +143,7 @@ function createRawZipBuffer(entries) {
   const centralParts = [];
   let offset = 0;
 
-  for (const { name, content } of entries) {
+  for (const { name, content, externalAttributes = 0, versionMadeBy = 20 } of entries) {
     const nameBuf = Buffer.from(name, 'utf8');
     const dataBuf = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8');
     const crc = zlib.crc32(dataBuf) >>> 0;
@@ -166,7 +166,7 @@ function createRawZipBuffer(entries) {
 
     const central = Buffer.alloc(46 + nameBuf.length);
     central.writeUInt32LE(0x02014b50, 0);
-    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(versionMadeBy, 4);
     central.writeUInt16LE(20, 6);
     central.writeUInt16LE(0, 8);
     central.writeUInt16LE(0, 10);
@@ -180,7 +180,7 @@ function createRawZipBuffer(entries) {
     central.writeUInt16LE(0, 32);
     central.writeUInt16LE(0, 34);
     central.writeUInt16LE(0, 36);
-    central.writeUInt32LE(0, 38);
+    central.writeUInt32LE(externalAttributes >>> 0, 38);
     central.writeUInt32LE(offset, 42);
     nameBuf.copy(central, 46);
     centralParts.push(central);
@@ -478,6 +478,61 @@ test('PluginUpdater end-to-end: check caching, junction-safe apply, fail-closed 
       /traversal|escapes/i
     );
     assert.equal(fs.existsSync(path.join(workDir, 'escaped-pwn.txt')), false);
+
+    // 9b. Linux-packaged ZIP entries with high-bit Unix ExternalAttributes (e.g. 0x81a40000 = signed Int32 -2119958528)
+    const cliMod = await import(pathToFileURL(path.join(repoRoot, 'scripts', 'update-plugin.mjs')).href);
+    const unixRegularZipPath = path.join(workDir, 'unix-regular.zip');
+    fs.writeFileSync(
+      unixRegularZipPath,
+      createRawZipBuffer([
+        {
+          name: 'agy-colab/',
+          content: '',
+          versionMadeBy: (3 << 8) | 20,
+          externalAttributes: 0x41ed0000,
+        },
+        {
+          name: 'agy-colab/plugin.json',
+          content: '{"name":"agy-colab","version":"1.2.1"}',
+          versionMadeBy: (3 << 8) | 20,
+          externalAttributes: 0x81a40000,
+        },
+      ])
+    );
+    const backendUnixDir = path.join(workDir, 'unix-extract-backend');
+    extractArchiveSafely(unixRegularZipPath, 'zip', backendUnixDir, process.platform);
+    assert.equal(
+      JSON.parse(fs.readFileSync(path.join(backendUnixDir, 'agy-colab', 'plugin.json'), 'utf8')).version,
+      '1.2.1'
+    );
+
+    const cliUnixDir = path.join(workDir, 'unix-extract-cli');
+    cliMod.extractArchiveSafely(unixRegularZipPath, 'zip', cliUnixDir, process.platform);
+    assert.equal(
+      JSON.parse(fs.readFileSync(path.join(cliUnixDir, 'agy-colab', 'plugin.json'), 'utf8')).version,
+      '1.2.1'
+    );
+
+    const unixSymlinkZipPath = path.join(workDir, 'unix-symlink.zip');
+    fs.writeFileSync(
+      unixSymlinkZipPath,
+      createRawZipBuffer([
+        {
+          name: 'agy-colab/evil-link',
+          content: '/etc/passwd',
+          versionMadeBy: (3 << 8) | 20,
+          externalAttributes: 0xa1ff0000,
+        },
+      ])
+    );
+    assert.throws(
+      () => extractArchiveSafely(unixSymlinkZipPath, 'zip', path.join(workDir, 'unix-sym-backend'), process.platform),
+      /symbolic link/i
+    );
+    assert.throws(
+      () => cliMod.extractArchiveSafely(unixSymlinkZipPath, 'zip', path.join(workDir, 'unix-sym-cli'), process.platform),
+      /symbolic link/i
+    );
 
     // 10. Standalone CLI scripts/update-plugin.mjs check + apply against mock server
     const cliTargetDir = path.join(workDir, 'cli-installed-agy-colab');
