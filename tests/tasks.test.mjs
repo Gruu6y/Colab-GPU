@@ -406,3 +406,107 @@ test('MCP stdio exposes colab_task_* tools and reflects live updates in app_get_
     fs.rmSync(tmpData, { recursive: true, force: true });
   }
 });
+
+test('Multi-card Task Pool: store canonicalizes assignedEndpoints + step endpoints and MCP stdio round-trips sharded tasks', async () => {
+  const { PluginStore, getActiveTaskBoundEndpoints } = storeMod;
+
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-task-multicard-'));
+  try {
+    const store = new PluginStore(tmpData);
+    await store.ensureInitialized();
+
+    const created = await store.upsertTask({
+      id: 'shard-job-1',
+      title: 'Two-Card Sharded Training',
+      status: 'running',
+      assignedEndpoints: ['ep-shard-1', 'ep-shard-2', 'ep-shard-1'],
+      estimatedMinutes: 40,
+      steps: [
+        { id: 's1', name: 'Shard 1', status: 'running', assignedEndpoint: 'ep-shard-1' },
+        { id: 's2', name: 'Shard 2', status: 'running', assignedEndpoint: 'ep-shard-2' },
+        { id: 's3', name: 'Eval', status: 'pending', assignedEndpoint: 'ep-eval-pending' },
+      ],
+    });
+    assert.deepEqual(created.assignedEndpoints, ['ep-shard-1', 'ep-shard-2']);
+    assert.equal(created.assignedEndpoint, 'ep-shard-1');
+    assert.deepEqual(getActiveTaskBoundEndpoints(created), ['ep-shard-1', 'ep-shard-2']);
+
+    // Release ep-shard-1 early while keeping ep-shard-2 protected
+    const partial = await store.updateTask('shard-job-1', {
+      assignedEndpoints: ['ep-shard-2'],
+      stepUpdates: [{ id: 's1', status: 'done', note: 'shard 1 released' }],
+    });
+    assert.deepEqual(partial.assignedEndpoints, ['ep-shard-2']);
+    assert.equal(partial.assignedEndpoint, 'ep-shard-2');
+    assert.deepEqual(getActiveTaskBoundEndpoints(partial), ['ep-shard-2']);
+
+    // Clearing all bindings via empty array clears both assignedEndpoint and assignedEndpoints
+    const cleared = await store.updateTask('shard-job-1', {
+      status: 'done',
+      assignedEndpoints: [],
+      stepUpdates: [{ id: 's2', status: 'done' }],
+    });
+    assert.equal(cleared.assignedEndpoints, undefined);
+    assert.equal(cleared.assignedEndpoint, undefined);
+    assert.deepEqual(getActiveTaskBoundEndpoints(cleared), []);
+  } finally {
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+
+  // Real MCP stdio round-trip with multi-card assignedEndpoints & step assignedEndpoint
+  if (!fs.existsSync(serverEntry)) {
+    return;
+  }
+  const tmpMcpData = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-mcp-multicard-'));
+  const proc = spawn(process.execPath, [serverEntry], {
+    env: { ...process.env, AGY_COLAB_DATA_DIR: tmpMcpData },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const client = new StdioMcpClient(proc);
+  try {
+    await client.request('initialize', {
+      protocolVersion: '2025-03-26',
+      capabilities: {},
+      clientInfo: { name: 'tasks-multicard-test', version: '1.0.0' },
+    });
+    client.notify('notifications/initialized', {});
+
+    const createRes = await client.request('tools/call', {
+      name: 'colab_task_create',
+      arguments: {
+        id: 'mcp-shard-01',
+        title: 'Dual GPU Render',
+        status: 'running',
+        assignedEndpoints: ['ep-a100-1', 'ep-a100-2'],
+        estimatedMinutes: 30,
+        steps: [
+          { id: 's1', name: 'Left Camera', status: 'running', assignedEndpoint: 'ep-a100-1' },
+          { id: 's2', name: 'Right Camera', status: 'running', assignedEndpoint: 'ep-a100-2' },
+        ],
+      },
+    });
+    assert.deepEqual(createRes.structuredContent.task.assignedEndpoints, ['ep-a100-1', 'ep-a100-2']);
+    assert.equal(createRes.structuredContent.task.assignedEndpoint, 'ep-a100-1');
+    assert.equal(createRes.structuredContent.task.steps[1].assignedEndpoint, 'ep-a100-2');
+
+    const listRes = await client.request('tools/call', { name: 'colab_task_list', arguments: {} });
+    const listText = String(listRes.content?.[0]?.text || '');
+    assert.ok(listText.includes('ep-a100-1') && listText.includes('ep-a100-2'), `colab_task_list must list all bound endpoints: ${listText}`);
+    assert.ok(listText.includes('2 cards:'), `colab_task_list must highlight multi-card count: ${listText}`);
+
+    const clearRes = await client.request('tools/call', {
+      name: 'colab_task_update',
+      arguments: {
+        id: 'mcp-shard-01',
+        status: 'done',
+        assignedEndpoint: null,
+        assignedEndpoints: [],
+      },
+    });
+    assert.equal(clearRes.structuredContent.task.assignedEndpoint, undefined);
+    assert.equal(clearRes.structuredContent.task.assignedEndpoints, undefined);
+  } finally {
+    proc.kill();
+    fs.rmSync(tmpMcpData, { recursive: true, force: true });
+  }
+});

@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import path from 'node:path';
 import type { ColabApiClient, GpuAccelerator } from './api.js';
 import type { KeepAliveManager } from './keepalive.js';
 import { fetchRuntimeResources } from './runtime.js';
@@ -37,6 +38,7 @@ export interface WonCardSummary {
   vramGb: number | null;
   reservedFor?: string;
   reservedUntil?: string;
+  legacyConfigDir?: string;
 }
 
 export interface RaceJobSnapshot {
@@ -84,6 +86,7 @@ export interface RaceStartInput {
   minVramGb?: number;
   count?: number;
   accountId?: string;
+  maxAccounts?: number;
   maxDurationMs?: number;
   owner?: string;
   reserveForOwner?: boolean;
@@ -907,6 +910,13 @@ export class RaceManager {
       minVramGb: input.minVramGb,
     });
     const targetCount = Math.min(8, Math.max(1, Math.round(input.count ?? 1)));
+    let maxAccounts: number | undefined;
+    if (input.maxAccounts !== undefined) {
+      if (!Number.isInteger(input.maxAccounts) || input.maxAccounts < 1) {
+        throw new Error(`maxAccounts 必须为正整数（收到: ${String(input.maxAccounts)}）`);
+      }
+      maxAccounts = input.maxAccounts;
+    }
     const effectiveMaxDurationMs =
       typeof input.maxDurationMs === 'number' &&
       Number.isFinite(input.maxDurationMs) &&
@@ -938,6 +948,18 @@ export class RaceManager {
     const candidateAccounts = matchedAccounts.filter((a) => !a.frozen);
     if (candidateAccounts.length === 0) {
       throw new Error('账号池中的所有凭据均已冻结，请先解冻至少一个账号后再抢卡');
+    }
+
+    const activeLeaseCountByAccount = new Map<string, number>();
+    if (!input.accountId && maxAccounts !== undefined) {
+      const leasesSnapshot = await this.store.getLeases().catch(() => ({}));
+      for (const entry of Object.values(leasesSnapshot)) {
+        if (!entry?.accountId) continue;
+        activeLeaseCountByAccount.set(
+          entry.accountId,
+          (activeLeaseCountByAccount.get(entry.accountId) ?? 0) + 1
+        );
+      }
     }
 
     const startNowMs = this.nowFn();
@@ -1038,10 +1060,30 @@ export class RaceManager {
             : '';
           const idHint = firstBlocker ? ` [${firstBlocker.snapshot.id}]` : '';
           throw new Error(
-            `已有抢卡任务运行中${idHint}${ownerHint}，当前可用账号均被占用，请先停抢或等待完成`
+            `已有抢卡任务运行中${idHint}${ownerHint}，当前可用账号均被占用，请等待对方完成或由发起方停抢（多会话并行抢卡时可传 accountId 或 maxAccounts: 1 避免占满全部账号）`
           );
         }
-        reservedCandidates = free;
+        if (maxAccounts !== undefined && free.length > maxAccounts) {
+          const ranked = free
+            .map((acct, origIndex) => {
+              const rateLimitUntil = state.rateLimited412Until?.[acct.id] ?? 0;
+              const isRateLimited412 = rateLimitUntil > nowMs ? 1 : 0;
+              const activeLeases = activeLeaseCountByAccount.get(acct.id) ?? 0;
+              return { acct, isRateLimited412, activeLeases, origIndex };
+            })
+            .sort((a, b) => {
+              if (a.isRateLimited412 !== b.isRateLimited412) {
+                return a.isRateLimited412 - b.isRateLimited412;
+              }
+              if (a.activeLeases !== b.activeLeases) {
+                return a.activeLeases - b.activeLeases;
+              }
+              return a.origIndex - b.origIndex;
+            });
+          reservedCandidates = ranked.slice(0, maxAccounts).map((item) => item.acct);
+        } else {
+          reservedCandidates = free;
+        }
       }
 
       const lockedIds = reservedCandidates.map((a) => a.id);
@@ -1267,24 +1309,47 @@ export class RaceManager {
     }
   }
 
+  private async renewJobWonReservations(job: LocalRaceJob): Promise<void> {
+    if (!job.reserveForOwner || !job.owner || job.snapshot.wonCards.length === 0) {
+      return;
+    }
+    const nextReservedUntil = new Date(this.nowFn() + this.reservationTtlMs).toISOString();
+    const endpoints = job.snapshot.wonCards.map((c) => c.endpoint);
+    const renewed = await this.store
+      .renewReadyReservations(endpoints, job.owner, nextReservedUntil, this.nowFn())
+      .catch(() => []);
+    if (renewed.length === 0) return;
+    const renewedSet = new Set(renewed);
+    for (const card of job.snapshot.wonCards) {
+      if (renewedSet.has(card.endpoint)) {
+        card.reservedUntil = nextReservedUntil;
+      }
+    }
+  }
+
   private startJobTimers(job: LocalRaceJob): void {
     let heartbeatInFlight = false;
     job.heartbeatTimer = setInterval(() => {
       if (heartbeatInFlight || !this.localJobs.has(job.id)) return;
       heartbeatInFlight = true;
-      void this.mutateRaceState((state, nowMs) => {
-        const rec = state.activeJobs[job.id];
-        if (!rec) return;
-        const nowIso = new Date(nowMs).toISOString();
-        job.snapshot.updatedAt = nowIso;
-        rec.snapshot = cloneSnapshot(job.snapshot);
-        rec.heartbeatAt = nowIso;
-        rec.leaseExpiresAt = new Date(nowMs + this.leaseTtlMs).toISOString();
-        if (rec.stopRequestedAt && !job.userStopped) {
-          job.userStopped = true;
-          job.abortController?.abort();
+      void (async () => {
+        if (job.snapshot.wonCards.length > 0 && job.reserveForOwner && job.owner) {
+          await this.renewJobWonReservations(job);
         }
-      })
+        await this.mutateRaceState((state, nowMs) => {
+          const rec = state.activeJobs[job.id];
+          if (!rec) return;
+          const nowIso = new Date(nowMs).toISOString();
+          job.snapshot.updatedAt = nowIso;
+          rec.snapshot = cloneSnapshot(job.snapshot);
+          rec.heartbeatAt = nowIso;
+          rec.leaseExpiresAt = new Date(nowMs + this.leaseTtlMs).toISOString();
+          if (rec.stopRequestedAt && !job.userStopped) {
+            job.userStopped = true;
+            job.abortController?.abort();
+          }
+        });
+      })()
         .catch(() => {})
         .finally(() => {
           heartbeatInFlight = false;
@@ -1872,6 +1937,9 @@ export class RaceManager {
         persistChain = persistTask;
         await persistTask;
 
+        const legacyConfigDir = acct.meta.legacySessionsPath
+          ? path.dirname(acct.meta.legacySessionsPath)
+          : undefined;
         const card: WonCardSummary = {
           endpoint: result.endpoint,
           sessionName,
@@ -1881,10 +1949,14 @@ export class RaceManager {
           machineShape: result.machineShape,
           vramGb: resolvedVram,
           ...(reservedFor && reservedUntil ? { reservedFor, reservedUntil } : {}),
+          ...(legacyConfigDir ? { legacyConfigDir } : {}),
         };
 
         job.snapshot.wonCards.push(card);
         job.snapshot.wonCount = job.snapshot.wonCards.length;
+        if (job.snapshot.wonCards.length > 1) {
+          await this.renewJobWonReservations(job);
+        }
         job.snapshot.statusMessage =
           job.snapshot.wonCount < targetCount
             ? `已到位 ${job.snapshot.wonCount}/${targetCount} 张，继续全速抢剩余卡…`
@@ -2001,6 +2073,10 @@ export class RaceManager {
       }
       return '可用账号均暂不可用';
     };
+
+    if (job.snapshot.wonCards.length > 0) {
+      await this.renewJobWonReservations(job);
+    }
 
     const wonCount = job.snapshot.wonCards.length;
     if (wonCount >= targetCount) {

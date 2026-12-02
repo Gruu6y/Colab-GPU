@@ -17,7 +17,27 @@ import { globalProxyPool, type ProxyPoolSnapshot } from '../net/proxy-pool.js';
 import type { ExpiringBatchSummary } from '../state/balance-ledger.js';
 import { DashboardCache, type AccountSyncState, type IdleReason } from '../state/dashboard-cache.js';
 import { readLegacySessionMap } from '../state/legacy-sync.js';
-import type { AccountMeta, PluginConfig, PluginStore, PoolTask } from '../state/store.js';
+import {
+  getActiveTaskBoundEndpoints,
+  type AccountMeta,
+  type LeaseEntry,
+  type PluginConfig,
+  type PluginStore,
+  type PoolTask,
+} from '../state/store.js';
+
+function resolveActiveLeaseReservation(
+  lease: LeaseEntry | undefined,
+  nowMs = Date.now()
+): { reservedFor: string | null; reservedUntil: string | null } {
+  if (lease?.state === 'ready' && lease.reservedFor && lease.reservedUntil) {
+    const resMs = Date.parse(lease.reservedUntil);
+    if (Number.isFinite(resMs) && resMs > nowMs) {
+      return { reservedFor: lease.reservedFor, reservedUntil: lease.reservedUntil };
+    }
+  }
+  return { reservedFor: null, reservedUntil: null };
+}
 
 export const PROTOCOL_VERSION = 3;
 
@@ -69,6 +89,8 @@ export interface RuntimeDashboardView {
   proxyUrl: string;
   tokenExpiresInSeconds: number;
   leaseState?: 'ready' | 'in_use';
+  reservedFor?: string | null;
+  reservedUntil?: string | null;
   owner: string;
   ownerNote: string;
   lastExecutionAt: string | null;
@@ -196,10 +218,11 @@ export async function buildLiveDashboard(
 
     const activeTaskUpdatedByEndpoint = new Map<string, string>();
     for (const t of runningTasks) {
-      if (!t.assignedEndpoint) continue;
-      const prevAt = activeTaskUpdatedByEndpoint.get(t.assignedEndpoint);
-      if (!prevAt || Date.parse(t.updatedAt) > Date.parse(prevAt)) {
-        activeTaskUpdatedByEndpoint.set(t.assignedEndpoint, t.updatedAt);
+      for (const ep of getActiveTaskBoundEndpoints(t)) {
+        const prevAt = activeTaskUpdatedByEndpoint.get(ep);
+        if (!prevAt || Date.parse(t.updatedAt) > Date.parse(prevAt)) {
+          activeTaskUpdatedByEndpoint.set(ep, t.updatedAt);
+        }
       }
     }
 
@@ -295,6 +318,7 @@ export async function buildLiveDashboard(
               leaseKeepAlive: lease?.keepAliveEnabled,
               defaultKeepAlive: config.defaultKeepAlive,
             });
+            const reservation = resolveActiveLeaseReservation(lease);
 
             return {
               endpoint: a.endpoint,
@@ -309,6 +333,8 @@ export async function buildLiveDashboard(
               proxyUrl,
               tokenExpiresInSeconds: Number(a.runtimeProxyInfo?.tokenExpiresInSeconds ?? 0),
               leaseState,
+              reservedFor: reservation.reservedFor,
+              reservedUntil: reservation.reservedUntil,
               owner: lease?.owner || (legacy?.name ? `session:${legacy.name}` : '未登记归属'),
               ownerNote: lease?.note || '',
               lastExecutionAt: legacy?.last_execution?.[2] || null,
@@ -361,10 +387,13 @@ export async function buildLiveDashboard(
             const snoozeUntil =
               Number.isFinite(snoozeTs) && snoozeTs > Date.now() ? lease!.snoozeUntil! : null;
             const isGhost = hasLocalLease ? false : rt.isGhost;
+            const reservation = resolveActiveLeaseReservation(lease);
             return {
               ...rt,
               isGhost,
               leaseState,
+              reservedFor: reservation.reservedFor,
+              reservedUntil: reservation.reservedUntil,
               owner: lease?.owner || rt.owner,
               ownerNote: lease?.note ?? rt.ownerNote,
               snoozeUntil,

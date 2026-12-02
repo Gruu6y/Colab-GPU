@@ -2,14 +2,24 @@ import path from 'node:path';
 import { registerAppTool } from '@modelcontextprotocol/ext-apps/server';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import type { ColabApiClient, RefreshedProxyToken } from '../colab/api.js';
+import type { ColabApiClient, ListedAssignment, RefreshedProxyToken } from '../colab/api.js';
 import type { AuthManager } from '../colab/auth.js';
 import type { KeepAliveManager } from '../colab/keepalive.js';
 import type { RaceJobSnapshot, RaceManager } from '../colab/racer.js';
+import { extractRegionFromProxyUrl, formatShapeLabel } from '../colab/runtime.js';
 import { scrubProxyCredentialsFromText } from '../net/proxy-pool.js';
 import type { DashboardCache } from '../state/dashboard-cache.js';
-import { readLegacySessionMap, removeLegacySessionByEndpointAsync } from '../state/legacy-sync.js';
-import type { PluginStore } from '../state/store.js';
+import {
+  readLegacySessionMap,
+  removeLegacySessionByEndpointAsync,
+  upsertLegacySessionAsync,
+} from '../state/legacy-sync.js';
+import {
+  getActiveTaskBoundEndpoints,
+  normalizeEndpointList,
+  type LeaseEntry,
+  type PluginStore,
+} from '../state/store.js';
 import type { PluginUpdater } from '../updater/updater.js';
 import { buildLiveDashboard } from './dashboard.js';
 
@@ -79,13 +89,22 @@ function formatRaceSummary(race: RaceJobSnapshot | null): string {
       const resUntilMs = c.reservedUntil ? Date.parse(c.reservedUntil) : NaN;
       const resPart =
         c.reservedFor && Number.isFinite(resUntilMs) && resUntilMs > nowMs
-          ? ` [预留给 ${c.reservedFor}]`
+          ? ` [预留给 ${c.reservedFor}, 剩 ${Math.max(1, Math.ceil((resUntilMs - nowMs) / 1000))}s]`
           : '';
+      const dirPart = c.legacyConfigDir ? ` | COLAB_CLI_CONFIG_DIR=${c.legacyConfigDir}` : '';
       lines.push(
-        `  * [${c.sessionName}] ${c.accelerator}${vramPart} (${c.machineShape}) | account=${c.accountLabel} | endpoint=${c.endpoint}${resPart}`
+        `  * [${c.sessionName}] ${c.accelerator}${vramPart} (${c.machineShape}) | account=${c.accountLabel} | endpoint=${c.endpoint}${resPart}${dirPart}`
       );
     }
-    lines.push('请调用 colab_claim_card 原子认领上述待用卡后再运行任务。');
+    if (isRaceActive(race)) {
+      lines.push(
+        '上述已到位卡已登记 READY（并受预留保护），无需等待清尾即可立即调用 colab_claim_card 原子认领（多卡可一次传 endpoints 或 count 批量认领）。'
+      );
+    } else {
+      lines.push(
+        '请调用 colab_claim_card 原子认领上述待用卡后再运行任务（多卡可一次传 endpoints 或 count 批量认领）。'
+      );
+    }
   }
   if (race.cleanupWarnings && race.cleanupWarnings.length > 0) {
     lines.push('⚠️ 告警:');
@@ -94,12 +113,15 @@ function formatRaceSummary(race: RaceJobSnapshot | null): string {
     }
   }
   if (isRaceActive(race)) {
-    const stopArgs = race.owner
-      ? `raceId: "${race.id}", owner: "${race.owner}"`
-      : `raceId: "${race.id}"`;
-    lines.push(
-      `抢卡正在后台异步运行，请稍后调用 colab_race_status({ raceId: "${race.id}" }) 查询进展，或调用 colab_race_stop({ ${stopArgs} }) 立即中止并清尾。`
-    );
+    if (race.owner) {
+      lines.push(
+        `抢卡正在后台异步运行，请稍后调用 colab_race_status({ raceId: "${race.id}" }) 查询进展；如需中止仅可由发起方调用 colab_race_stop({ raceId: "${race.id}", owner: "${race.owner}" })（切勿擅自中止其他会话的抢卡）。`
+      );
+    } else {
+      lines.push(
+        `抢卡正在后台异步运行，请稍后调用 colab_race_status({ raceId: "${race.id}" }) 查询进展；若需中止请确认归属后调用 colab_race_stop({ raceId: "${race.id}", force: true })。`
+      );
+    }
   }
   return lines.join('\n');
 }
@@ -256,9 +278,16 @@ export function registerAgentTools(
             r.resources?.vramUsedGb != null && r.resources?.vramTotalGb != null
               ? `VRAM ${r.resources.vramUsedGb}/${r.resources.vramTotalGb} GB, GPU ${r.resources.gpuUtilPct ?? '?'}%`
               : 'VRAM probing unavailable';
-          const readyTag = r.leaseState === 'ready' ? ' [READY/待用]' : '';
+          const statusTag =
+            r.leaseState === 'ready'
+              ? r.reservedFor
+                ? ` [READY/待用] [预留给 ${r.reservedFor}]`
+                : ' [READY/待用]'
+              : r.owner && r.owner !== '未登记归属'
+                ? ` [owner=${r.owner}]`
+                : '';
           lines.push(
-            `  * ${r.sessionName} (${r.accelerator} ${r.machineShape}, ${r.region}) [${r.accountLabel}] -> ${vram}${readyTag}${r.isGhost ? ' [GHOST]' : ''}`
+            `  * ${r.sessionName} (${r.accelerator} ${r.machineShape}, ${r.region}) [${r.accountLabel}] | endpoint=${r.endpoint} -> ${vram}${statusTag}${r.isGhost ? ' [GHOST]' : ''}`
           );
         }
         const readyCount = filteredRuntimes.filter((r) => r.leaseState === 'ready').length;
@@ -392,154 +421,432 @@ export function registerAgentTools(
     {
       title: 'Claim Ready Colab GPU',
       description:
-        'Atomically claim a READY (待用) Colab GPU card for an Agent task, marking it in_use and returning its connection details (sessionName, endpoint, proxyUrl, proxyToken, legacyConfigDir).',
+        'Atomically claim 1 to 4 READY (待用) Colab GPU cards for an Agent task in one call, marking them in_use and returning full connection details (endpoint, sessionName, COLAB_CLI_CONFIG_DIR / legacyConfigDir, region, accountId, tokenExpiresInSeconds; structuredContent also includes proxyUrl & proxyToken). Fast-path skips full dashboard probing when explicit endpoint(s)/sessionName(s) already exist in local leases.',
       inputSchema: {
         endpoint: z.string().optional(),
+        endpoints: z.array(z.string().min(1)).min(1).max(AGENT_RACE_MAX_COUNT).optional(),
         sessionName: z.string().optional(),
+        sessionNames: z.array(z.string().min(1)).min(1).max(AGENT_RACE_MAX_COUNT).optional(),
         minVramGb: z.number().optional(),
-        owner: z.string(),
+        count: z.number().int().min(1).max(AGENT_RACE_MAX_COUNT).optional(),
+        accountId: z.string().min(1).optional(),
+        owner: z.string().min(1),
         note: z.string().optional(),
       },
     },
     async (args) => {
-      const data = await buildLiveDashboard(store, auth, api, cache, racer, {
-        force: true,
-        serverBuildId,
-        keepAlive,
-      });
-      const leases = await store.getLeases();
-      const readyRuntimes = data.runtimes.filter((r) => r.leaseState === 'ready');
+      const cleanOwner = args.owner.trim() || 'agent';
+      const requestedEndpoints = normalizeEndpointList([args.endpoint, ...(args.endpoints ?? [])]);
+      const requestedSessionNames = normalizeEndpointList([args.sessionName, ...(args.sessionNames ?? [])]);
+      const isExplicitTarget = requestedEndpoints.length > 0 || requestedSessionNames.length > 0;
+      const explicitCount = requestedEndpoints.length + requestedSessionNames.length;
+      if (explicitCount > AGENT_RACE_MAX_COUNT) {
+        throw new Error(`单次最多批量认领 ${AGENT_RACE_MAX_COUNT} 张待用卡（收到 ${explicitCount} 个目标）。`);
+      }
+      const requestedCount = isExplicitTarget ? explicitCount : (args.count ?? 1);
 
-      const isExplicitTarget = Boolean(args.endpoint || args.sessionName);
-      let candidates = args.endpoint
-        ? readyRuntimes.filter((r) => r.endpoint === args.endpoint)
-        : args.sessionName
-          ? readyRuntimes.filter((r) => r.sessionName === args.sessionName)
-          : [];
+      const [metas, initialLeases] = await Promise.all([store.listAccounts(), store.getLeases()]);
+      const metaById = new Map(metas.map((m) => [m.id, m]));
 
-      if (!isExplicitTarget) {
-        const minVram = typeof args.minVramGb === 'number' ? args.minVramGb : 0;
-        const cleanOwner = args.owner.trim() || 'agent';
-        const nowMs = Date.now();
-        const vramMatched = readyRuntimes
-          .map((r) => {
-            const lease = leases[r.endpoint];
-            const resUntilMs = lease?.reservedUntil ? Date.parse(lease.reservedUntil) : NaN;
-            const activeReservedFor =
-              lease?.reservedFor && Number.isFinite(resUntilMs) && resUntilMs > nowMs
-                ? lease.reservedFor
-                : null;
-            return {
-              runtime: r,
-              vram:
-                r.resources?.vramTotalGb ??
-                lease?.vramGb ??
-                inferVramGb(r.accelerator, r.machineShape),
-              activeReservedFor,
-            };
-          })
-          .filter((x) => x.vram >= minVram);
+      interface ClaimCandidate {
+        targetLabel: string;
+        endpoint: string;
+        sessionName: string;
+        accountId: string;
+        accountLabel: string;
+        accelerator: string;
+        machineShape: 'High-RAM' | 'Standard';
+        vramTotalGb: number;
+        region?: string;
+        proxyUrl?: string;
+        tokenExpiresInSeconds?: number;
+      }
 
-        const available = vramMatched.filter(
-          (x) => !x.activeReservedFor || x.activeReservedFor === cleanOwner
-        );
-        if (available.length === 0 && vramMatched.length > 0) {
-          const owners = Array.from(
-            new Set(vramMatched.map((x) => x.activeReservedFor).filter(Boolean))
-          ).join('、');
-          throw new Error(
-            `符合显存要求的待用 (READY) 卡正为「${owners}」预留中，暂不可自动认领，请等待预留过期或新抢卡。`
-          );
+      const candidates: ClaimCandidate[] = [];
+      const failed: Array<{ target: string; reason: string }> = [];
+      let leases = initialLeases;
+
+      const findLeaseEntryBySessionName = (name: string): [string, LeaseEntry] | null => {
+        const matches = Object.entries(leases).filter(([, entry]) => entry?.sessionName === name);
+        if (matches.length === 0) return null;
+        matches.sort((a, b) => {
+          const aReady = a[1]?.state === 'ready' ? 0 : 1;
+          const bReady = b[1]?.state === 'ready' ? 0 : 1;
+          if (aReady !== bReady) return aReady - bReady;
+          return Date.parse(b[1]?.updatedAt || '') - Date.parse(a[1]?.updatedAt || '');
+        });
+        return matches[0];
+      };
+
+      let unresolvedExplicit = false;
+      if (isExplicitTarget) {
+        const seenEp = new Set<string>();
+        const tryLeaseCandidate = (targetLabel: string, endpoint: string, entry?: LeaseEntry): boolean => {
+          if (!entry?.accountId) return false;
+          const meta = metaById.get(entry.accountId);
+          if (!meta) return false;
+          if (meta.frozen) {
+            failed.push({
+              target: targetLabel,
+              reason: `账号「${meta.label}」凭据已冻结，无法认领其显卡 ${endpoint}。`,
+            });
+            return true;
+          }
+          if (seenEp.has(endpoint)) return true;
+          seenEp.add(endpoint);
+          const machineShape: 'High-RAM' | 'Standard' =
+            entry.machineShape === 'Standard' ? 'Standard' : 'High-RAM';
+          const accelerator = entry.accelerator || 'GPU';
+          candidates.push({
+            targetLabel,
+            endpoint,
+            sessionName: entry.sessionName || endpoint,
+            accountId: meta.id,
+            accountLabel: meta.label,
+            accelerator,
+            machineShape,
+            vramTotalGb: entry.vramGb ?? inferVramGb(accelerator, machineShape),
+          });
+          return true;
+        };
+
+        for (const ep of requestedEndpoints) {
+          if (!tryLeaseCandidate(ep, ep, leases[ep])) {
+            unresolvedExplicit = true;
+          }
         }
+        for (const sName of requestedSessionNames) {
+          const hit = findLeaseEntryBySessionName(sName);
+          if (!hit || !tryLeaseCandidate(sName, hit[0], hit[1])) {
+            unresolvedExplicit = true;
+          }
+        }
+      }
 
-        candidates = available
-          .sort((a, b) => {
-            const aMine = a.activeReservedFor === cleanOwner ? 0 : 1;
-            const bMine = b.activeReservedFor === cleanOwner ? 0 : 1;
-            if (aMine !== bMine) return aMine - bMine;
-            return a.vram - b.vram;
-          })
-          .map((x) => x.runtime);
+      if (!isExplicitTarget || unresolvedExplicit) {
+        const data = await buildLiveDashboard(store, auth, api, cache, racer, {
+          force: true,
+          serverBuildId,
+          keepAlive,
+        });
+        leases = await store.getLeases();
+        const readyRuntimes = data.runtimes.filter(
+          (r) => r.leaseState === 'ready' && !metaById.get(r.accountId)?.frozen
+        );
+
+        if (isExplicitTarget) {
+          const alreadyResolvedTargets = new Set([
+            ...candidates.map((c) => c.targetLabel),
+            ...failed.map((f) => f.target),
+          ]);
+          const seenEp = new Set(candidates.map((c) => c.endpoint));
+
+          const pushRuntimeCandidate = (targetLabel: string, r: (typeof readyRuntimes)[number]): void => {
+            if (seenEp.has(r.endpoint)) return;
+            seenEp.add(r.endpoint);
+            candidates.push({
+              targetLabel,
+              endpoint: r.endpoint,
+              sessionName: r.sessionName,
+              accountId: r.accountId,
+              accountLabel: r.accountLabel,
+              accelerator: r.accelerator,
+              machineShape: r.machineShape,
+              vramTotalGb:
+                r.resources?.vramTotalGb ??
+                leases[r.endpoint]?.vramGb ??
+                inferVramGb(r.accelerator, r.machineShape),
+              region: r.region,
+              proxyUrl: r.proxyUrl,
+              tokenExpiresInSeconds: r.tokenExpiresInSeconds,
+            });
+          };
+
+          for (const ep of requestedEndpoints) {
+            if (alreadyResolvedTargets.has(ep)) continue;
+            const hit = readyRuntimes.find((r) => r.endpoint === ep);
+            if (hit) {
+              pushRuntimeCandidate(ep, hit);
+            } else {
+              failed.push({
+                target: ep,
+                reason: `没有找到匹配的待用 (READY) Colab GPU (${ep})，请先调用 colab_discover_ready_cards 查看可用卡。`,
+              });
+            }
+          }
+          for (const sName of requestedSessionNames) {
+            if (alreadyResolvedTargets.has(sName)) continue;
+            const hit = readyRuntimes.find((r) => r.sessionName === sName);
+            if (hit) {
+              pushRuntimeCandidate(sName, hit);
+            } else {
+              failed.push({
+                target: sName,
+                reason: `没有找到匹配的待用 (READY) Colab GPU (${sName})，请先调用 colab_discover_ready_cards 查看可用卡。`,
+              });
+            }
+          }
+        } else {
+          const minVram = typeof args.minVramGb === 'number' ? args.minVramGb : 0;
+          const nowMs = Date.now();
+          const scopedReady = args.accountId
+            ? readyRuntimes.filter((r) => r.accountId === args.accountId)
+            : readyRuntimes;
+          const vramMatched = scopedReady
+            .map((r) => {
+              const lease = leases[r.endpoint];
+              const resUntilMs = lease?.reservedUntil ? Date.parse(lease.reservedUntil) : NaN;
+              const activeReservedFor =
+                lease?.reservedFor && Number.isFinite(resUntilMs) && resUntilMs > nowMs
+                  ? lease.reservedFor
+                  : null;
+              return {
+                runtime: r,
+                vram:
+                  r.resources?.vramTotalGb ??
+                  lease?.vramGb ??
+                  inferVramGb(r.accelerator, r.machineShape),
+                activeReservedFor,
+              };
+            })
+            .filter((x) => x.vram >= minVram);
+
+          const available = vramMatched.filter(
+            (x) => !x.activeReservedFor || x.activeReservedFor === cleanOwner
+          );
+          if (available.length === 0 && vramMatched.length > 0) {
+            const owners = Array.from(
+              new Set(vramMatched.map((x) => x.activeReservedFor).filter(Boolean))
+            ).join('、');
+            throw new Error(
+              `符合显存要求的待用 (READY) 卡正为「${owners}」预留中，暂不可自动认领，请等待预留过期或新抢卡。`
+            );
+          }
+
+          available
+            .sort((a, b) => {
+              const aMine = a.activeReservedFor === cleanOwner ? 0 : 1;
+              const bMine = b.activeReservedFor === cleanOwner ? 0 : 1;
+              if (aMine !== bMine) return aMine - bMine;
+              return a.vram - b.vram;
+            })
+            .forEach((x) => {
+              const r = x.runtime;
+              candidates.push({
+                targetLabel: r.endpoint,
+                endpoint: r.endpoint,
+                sessionName: r.sessionName,
+                accountId: r.accountId,
+                accountLabel: r.accountLabel,
+                accelerator: r.accelerator,
+                machineShape: r.machineShape,
+                vramTotalGb: x.vram,
+                region: r.region,
+                proxyUrl: r.proxyUrl,
+                tokenExpiresInSeconds: r.tokenExpiresInSeconds,
+              });
+            });
+        }
       }
 
       if (candidates.length === 0) {
+        if (failed.length === 1) {
+          throw new Error(failed[0].reason);
+        }
+        if (failed.length > 1) {
+          throw new Error(failed.map((f) => `${f.target}: ${f.reason}`).join('；'));
+        }
         throw new Error('没有找到匹配的待用 (READY) Colab GPU，请先调用 colab_discover_ready_cards 查看可用卡。');
       }
 
+      interface ClaimedCardResult {
+        endpoint: string;
+        sessionName: string;
+        accountId: string;
+        accountLabel: string;
+        accelerator: string;
+        machineShape: 'High-RAM' | 'Standard';
+        vramTotalGb: number;
+        region: string;
+        proxyUrl: string;
+        proxyToken: string;
+        tokenExpiresInSeconds: number;
+        legacyConfigDir: string | null;
+        owner: string;
+      }
+
+      const assignmentsCache = new Map<string, Promise<ListedAssignment[]>>();
+      const getLiveAssignments = (accountId: string): Promise<ListedAssignment[]> => {
+        let pending = assignmentsCache.get(accountId);
+        if (!pending) {
+          pending = api.listAssignments(accountId);
+          assignmentsCache.set(accountId, pending);
+        }
+        return pending;
+      };
+
+      const claimedCards: ClaimedCardResult[] = [];
+      let cacheNeedsInvalidate = false;
       let lastErr: unknown = null;
+
       for (const target of candidates) {
-        const assignments = await api.listAssignments(target.accountId);
+        if (!isExplicitTarget && claimedCards.length >= requestedCount) {
+          break;
+        }
+        let assignments: ListedAssignment[];
+        try {
+          assignments = await getLiveAssignments(target.accountId);
+        } catch (err) {
+          lastErr = err;
+          const msg = err instanceof Error ? err.message : String(err || '查询远端显卡失败');
+          if (isExplicitTarget) {
+            failed.push({ target: target.targetLabel, reason: msg });
+            if (explicitCount === 1) throw err;
+          }
+          continue;
+        }
+
         const liveAssignment = assignments.find((a) => a.endpoint === target.endpoint);
         if (!liveAssignment) {
           keepAlive?.untrackEndpoint(target.endpoint);
           await store.removeLease(target.endpoint);
-          cache?.invalidateAll();
-          lastErr = new Error(`目标显卡已不在远端存活 (${target.endpoint})，请重新发现其他待用卡。`);
-          if (isExplicitTarget) throw lastErr;
+          cacheNeedsInvalidate = true;
+          const err = new Error(`目标显卡已不在远端存活 (${target.endpoint})，请重新发现其他待用卡。`);
+          lastErr = err;
+          if (isExplicitTarget) {
+            failed.push({ target: target.targetLabel, reason: err.message });
+            if (explicitCount === 1) throw err;
+          }
           continue;
         }
 
+        const liveAccelerator = String(liveAssignment.accelerator || target.accelerator || 'GPU');
+        const liveShape = liveAssignment.machineShape
+          ? formatShapeLabel(liveAssignment.machineShape)
+          : target.machineShape;
         const vramTotalGb =
-          target.resources?.vramTotalGb ??
-          leases[target.endpoint]?.vramGb ??
-          inferVramGb(target.accelerator, target.machineShape);
+          target.vramTotalGb || leases[target.endpoint]?.vramGb || inferVramGb(liveAccelerator, liveShape);
 
         try {
-          await store.claimReadyCard(target.endpoint, args.owner, args.note, {
+          await store.claimReadyCard(target.endpoint, cleanOwner, args.note, {
             sessionName: target.sessionName,
             accountId: target.accountId,
-            accelerator: target.accelerator,
-            machineShape: target.machineShape,
+            accelerator: liveAccelerator,
+            machineShape: liveShape,
             vramGb: vramTotalGb,
           });
         } catch (err) {
           lastErr = err;
-          if (isExplicitTarget) throw err;
+          const msg = err instanceof Error ? err.message : String(err || '认领失败');
+          if (isExplicitTarget) {
+            failed.push({ target: target.targetLabel, reason: msg });
+            if (explicitCount === 1) throw err;
+          }
           continue;
         }
 
+        cacheNeedsInvalidate = true;
         void keepAlive?.onLeaseUpdated({
           endpoint: target.endpoint,
           accountId: target.accountId,
           isGhost: false,
           leaseKeepAlive: leases[target.endpoint]?.keepAliveEnabled,
         });
-        cache?.invalidateAll();
 
-        const meta = await store.getAccountMeta(target.accountId);
+        const proxyUrl = liveAssignment.runtimeProxyInfo?.url || target.proxyUrl || '';
+        const proxyToken = liveAssignment.runtimeProxyInfo?.token || '';
+        const tokenExpiresInSeconds = Number(
+          liveAssignment.runtimeProxyInfo?.tokenExpiresInSeconds ?? target.tokenExpiresInSeconds ?? 0
+        );
+        const meta = metaById.get(target.accountId) ?? (await store.getAccountMeta(target.accountId));
+        if (meta?.legacySessionsPath && proxyUrl && proxyToken) {
+          try {
+            await upsertLegacySessionAsync(meta.legacySessionsPath, {
+              name: target.sessionName,
+              token: proxyToken,
+              url: proxyUrl,
+              endpoint: target.endpoint,
+              tokenExpiresInSeconds,
+              accelerator: liveAccelerator,
+              machineShape: liveShape,
+            });
+          } catch {
+            // Non-fatal: lease is already committed in PluginStore.
+          }
+        }
+
         const legacyConfigDir = meta?.legacySessionsPath ? path.dirname(meta.legacySessionsPath) : null;
-        const card = {
+        claimedCards.push({
           endpoint: target.endpoint,
           sessionName: target.sessionName,
           accountId: target.accountId,
           accountLabel: target.accountLabel,
-          accelerator: target.accelerator,
-          machineShape: target.machineShape,
+          accelerator: liveAccelerator,
+          machineShape: liveShape,
           vramTotalGb,
-          region: target.region,
-          proxyUrl: liveAssignment.runtimeProxyInfo?.url || target.proxyUrl,
-          proxyToken: liveAssignment.runtimeProxyInfo?.token || '',
-          tokenExpiresInSeconds: Number(
-            liveAssignment.runtimeProxyInfo?.tokenExpiresInSeconds ?? target.tokenExpiresInSeconds ?? 0
-          ),
+          region: target.region || extractRegionFromProxyUrl(proxyUrl),
+          proxyUrl,
+          proxyToken,
+          tokenExpiresInSeconds,
           legacyConfigDir,
-          owner: args.owner.trim(),
-        };
-
-        return {
-          content: [
-            {
-              type: 'text',
-              text: `已认领待用卡 [${card.sessionName}] (${card.accelerator} ${card.vramTotalGb}GB · ${card.accountLabel}) -> 归属「${card.owner}」`,
-            },
-          ],
-          structuredContent: { card } as unknown as Record<string, unknown>,
-        };
+          owner: cleanOwner,
+        });
       }
 
-      throw lastErr instanceof Error
-        ? lastErr
-        : new Error('没有找到可用的待用 (READY) Colab GPU，请重试。');
+      if (cacheNeedsInvalidate) {
+        cache?.invalidateAll();
+      }
+
+      if (claimedCards.length === 0) {
+        if (failed.length === 1) {
+          throw new Error(failed[0].reason);
+        }
+        if (failed.length > 1) {
+          throw new Error(failed.map((f) => `${f.target}: ${f.reason}`).join('；'));
+        }
+        throw lastErr instanceof Error
+          ? lastErr
+          : new Error('没有找到可用的待用 (READY) Colab GPU，请重试。');
+      }
+
+      const formatClaimLine = (card: ClaimedCardResult): string => {
+        const ttlPart = card.tokenExpiresInSeconds > 0 ? ` | tokenTTL=${card.tokenExpiresInSeconds}s` : '';
+        const dirPart = card.legacyConfigDir ? ` | COLAB_CLI_CONFIG_DIR=${card.legacyConfigDir}` : '';
+        return `[${card.sessionName}] (${card.accelerator} ${card.vramTotalGb}GB · ${card.accountLabel}) | endpoint=${card.endpoint} | region=${card.region} | accountId=${card.accountId}${ttlPart}${dirPart}`;
+      };
+
+      const textLines: string[] = [];
+      if (requestedCount === 1 && claimedCards.length === 1 && failed.length === 0) {
+        const card = claimedCards[0];
+        textLines.push(
+          `已认领待用卡 [${card.sessionName}] (${card.accelerator} ${card.vramTotalGb}GB · ${card.accountLabel}) -> 归属「${card.owner}」`
+        );
+        textLines.push(`  * ${formatClaimLine(card)}`);
+      } else {
+        textLines.push(
+          `已批量认领 ${claimedCards.length}/${requestedCount} 张待用卡 -> 归属「${cleanOwner}」:`
+        );
+        for (const card of claimedCards) {
+          textLines.push(`  * ${formatClaimLine(card)}`);
+        }
+        if (failed.length > 0) {
+          textLines.push('未认领成功:');
+          for (const item of failed) {
+            textLines.push(`  - ${item.target}: ${item.reason}`);
+          }
+        }
+      }
+
+      return {
+        content: [{ type: 'text', text: textLines.join('\n') }],
+        structuredContent: {
+          card: claimedCards[0],
+          cards: claimedCards,
+          claimedCount: claimedCards.length,
+          requestedCount,
+          ...(failed.length > 0 ? { failed } : {}),
+        } as unknown as Record<string, unknown>,
+      };
     }
   );
 
@@ -729,7 +1036,7 @@ export function registerAgentTools(
     {
       title: 'Start Async Colab GPU Race',
       description:
-        `Start an asynchronous, risk-controlled concurrent GPU race across eligible funded Colab accounts. Won GPUs enter the READY standby pool (claim them atomically via colab_claim_card). Multiple sessions can race concurrently ONLY on disjoint accounts (via accountId or auto-avoidance of busy accounts). GUARDRAILS: (1) Always check colab_status and colab_discover_ready_cards first; (2) You MUST obtain explicit user confirmation for target GPU specs, count, and CU billing impact before passing userConfirmed=true; (3) Specify specs or minVramGb explicitly; (4) Enforced Agent caps: max ${AGENT_RACE_MAX_COUNT} cards per race (default 1) and ${AGENT_RACE_MIN_DURATION_SEC}-${AGENT_RACE_MAX_DURATION_SEC}s wall-clock timeout (default ${AGENT_RACE_DEFAULT_DURATION_SEC}s). Pure async: returns immediately; pass owner for stop isolation & 120s anti-hijack reservation; poll progress via colab_race_status or abort via colab_race_stop.`,
+        `Start an asynchronous, risk-controlled concurrent GPU race across eligible funded Colab accounts. Won GPUs enter the READY standby pool (claim them atomically via colab_claim_card, singly or in batches via endpoints/count). Multiple sessions can race concurrently on disjoint accounts (via accountId, maxAccounts, or auto-avoidance of busy accounts). GUARDRAILS: (1) Always check colab_status and colab_discover_ready_cards first; (2) You MUST obtain explicit user confirmation for target GPU specs, count, and CU billing impact before passing userConfirmed=true; (3) Specify specs or minVramGb explicitly; (4) Enforced Agent caps: max ${AGENT_RACE_MAX_COUNT} cards per race (default 1) and ${AGENT_RACE_MIN_DURATION_SEC}-${AGENT_RACE_MAX_DURATION_SEC}s wall-clock timeout (default ${AGENT_RACE_DEFAULT_DURATION_SEC}s); (5) owner is REQUIRED to enforce cross-session stop isolation and auto-renewed 120s anti-hijack reservations during multi-card races. Pure async: returns immediately; poll progress via colab_race_status or abort via colab_race_stop.`,
       inputSchema: {
         specs: z
           .array(raceGpuSpecSchema)
@@ -759,6 +1066,15 @@ export function registerAgentTools(
           .min(1)
           .optional()
           .describe('Optional specific account ID; omit to race across available non-busy funded accounts.'),
+        maxAccounts: z
+          .number()
+          .int()
+          .min(1)
+          .max(16)
+          .optional()
+          .describe(
+            'Optional maximum number of free accounts to lock for this race (ignored when accountId is provided). Pass maxAccounts=1 when sibling sessions also need to race concurrently on other accounts.'
+          ),
         maxDurationSec: z
           .number()
           .int()
@@ -770,10 +1086,10 @@ export function registerAgentTools(
           ),
         owner: z
           .string()
+          .trim()
           .min(1)
-          .optional()
           .describe(
-            'Optional Agent/session owner identifier (recommended). Protects this race from accidental stops by other sessions and reserves won READY cards for 120s for this owner.'
+            'REQUIRED: Unique Agent/session owner identifier (e.g. "cinema-director", "bamaomao-ops"). Protects this race from accidental stops by other sessions and reserves won READY cards for 120s (auto-renewed while multi-card racing continues).'
           ),
         userConfirmed: z
           .boolean()
@@ -790,6 +1106,12 @@ export function registerAgentTools(
       }
       if (!racer) {
         throw new Error('抢卡引擎尚未初始化');
+      }
+      const owner = typeof args.owner === 'string' ? args.owner.trim() : '';
+      if (!owner) {
+        throw new Error(
+          '必须提供 owner（当前会话/Agent 唯一标识），以启用跨会话停抢保护与 120s 防截胡预留。'
+        );
       }
       if ((!args.specs || args.specs.length === 0) && args.minVramGb === undefined) {
         throw new Error(
@@ -815,8 +1137,15 @@ export function registerAgentTools(
         );
       }
 
+      let maxAccounts: number | undefined;
+      if (args.maxAccounts !== undefined) {
+        if (!Number.isInteger(args.maxAccounts) || args.maxAccounts < 1 || args.maxAccounts > 16) {
+          throw new Error(`maxAccounts 必须在 1~16 之间（收到: ${String(args.maxAccounts)}）。`);
+        }
+        maxAccounts = args.maxAccounts;
+      }
+
       const accountId = args.accountId?.trim() || undefined;
-      const owner = args.owner?.trim() || undefined;
       let race: RaceJobSnapshot;
       try {
         race = await racer.start({
@@ -824,8 +1153,10 @@ export function registerAgentTools(
           minVramGb: args.minVramGb,
           count,
           accountId,
+          ...(maxAccounts !== undefined ? { maxAccounts } : {}),
           maxDurationMs: maxDurationSec * 1000,
-          ...(owner ? { owner, reserveForOwner: true } : {}),
+          owner,
+          reserveForOwner: true,
         });
       } catch (err) {
         const safeMsg = scrubProxyCredentialsFromText(
@@ -989,6 +1320,7 @@ export function registerAgentTools(
     note: z.string().optional(),
     minVramGb: z.number().positive().optional(),
     assignedGpu: z.string().optional(),
+    assignedEndpoint: z.string().optional(),
     estMinutes: z.number().positive().optional(),
   });
 
@@ -999,6 +1331,7 @@ export function registerAgentTools(
     status: stepStatusSchema.optional(),
     note: z.string().optional(),
     assignedGpu: z.string().optional(),
+    assignedEndpoint: z.string().nullable().optional(),
     estMinutes: z.number().positive().optional(),
   });
 
@@ -1014,7 +1347,7 @@ export function registerAgentTools(
     {
       title: 'Add Task to Colab Task Pool',
       description:
-        'Drop a negotiated task agreed between the user and Agent into the Colab Task Pool for read-only progress display in the panel. REQUIRED: You MUST report estimatedMinutes (positive estimated total duration in minutes) and optionally estimatedFinishAt (ISO 8601). Passing an existing id updates that task.',
+        'Drop a negotiated task agreed between the user and Agent into the Colab Task Pool for read-only progress display in the panel. REQUIRED: You MUST report estimatedMinutes (positive estimated total duration in minutes) and optionally estimatedFinishAt (ISO 8601). Bind single or multiple GPUs via assignedEndpoints (or assignedEndpoint) and optional step.assignedEndpoint so the idle-burn watchdog protects all shards. Passing an existing id updates that task.',
       inputSchema: {
         id: z.string().optional(),
         title: z.string().min(1),
@@ -1024,6 +1357,7 @@ export function registerAgentTools(
         progress: z.number().min(0).max(100).optional(),
         statusText: z.string().optional(),
         assignedEndpoint: z.string().optional(),
+        assignedEndpoints: z.array(z.string().min(1)).optional(),
         assignedGpu: z.string().optional(),
         accountLabel: z.string().optional(),
         estimatedMinutes: z
@@ -1056,7 +1390,7 @@ export function registerAgentTools(
     {
       title: 'Update Colab Task Pool Progress',
       description:
-        'Update progress, status, live statusText, ETA (estimatedMinutes = updated remaining minutes from now, recalculating estimatedFinishAt when running; or pass exact ISO 8601 estimatedFinishAt), bound GPU info, or individual step statuses for a task already in the Colab Task Pool.',
+        'Update progress, status, live statusText, ETA (estimatedMinutes = updated remaining minutes from now, recalculating estimatedFinishAt when running; or pass exact ISO 8601 estimatedFinishAt), bound GPU info (single assignedEndpoint or multi-card assignedEndpoints), or individual step statuses/endpoints for a task already in the Colab Task Pool.',
       inputSchema: {
         id: z.string().min(1),
         title: z.string().optional(),
@@ -1066,6 +1400,7 @@ export function registerAgentTools(
         progress: z.number().min(0).max(100).optional(),
         statusText: z.string().optional(),
         assignedEndpoint: z.string().nullable().optional(),
+        assignedEndpoints: z.array(z.string().min(1)).nullable().optional(),
         assignedGpu: z.string().nullable().optional(),
         accountLabel: z.string().nullable().optional(),
         estimatedMinutes: z
@@ -1116,10 +1451,16 @@ export function registerAgentTools(
         tasks.length === 0
           ? '任务池当前为空。'
           : tasks
-              .map(
-                (t) =>
-                  `- [${t.id}] ${t.title} | ${t.status} (${t.progress}%)${formatTaskEtaLabel(t)}${t.assignedGpu ? ` | ${t.assignedGpu}` : ''}${t.statusText ? ` | ${t.statusText}` : ''}`
-              )
+              .map((t) => {
+                const eps = getActiveTaskBoundEndpoints(t);
+                const cardsPart = eps.length > 1 ? ` (${eps.length} cards: ${eps.join(', ')})` : '';
+                const gpuPart = t.assignedGpu
+                  ? ` | ${t.assignedGpu}${cardsPart}`
+                  : cardsPart
+                    ? ` |${cardsPart}`
+                    : '';
+                return `- [${t.id}] ${t.title} | ${t.status} (${t.progress}%)${formatTaskEtaLabel(t)}${gpuPart}${t.statusText ? ` | ${t.statusText}` : ''}`;
+              })
               .join('\n');
       return {
         content: [{ type: 'text', text: summary }],

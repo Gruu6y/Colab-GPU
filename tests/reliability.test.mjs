@@ -1724,3 +1724,90 @@ test('Bug regressions: mid-poll registerReadyCard survival, DashboardCache mutat
     fs.rmSync(tmpData, { recursive: true, force: true });
   }
 });
+
+test('buildLiveDashboard protects multiple endpoints bound by a single running task (assignedEndpoints + running step assignedEndpoint) and unprotects released shards', async () => {
+  const { cacheMod, storeMod, dashboardMod } = await loadModules();
+  const { DashboardCache } = cacheMod;
+  const { PluginStore } = storeMod;
+  const { buildLiveDashboard } = dashboardMod;
+
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-multicard-dash-'));
+  try {
+    const store = new PluginStore(tmpData);
+    await store.ensureInitialized();
+    await store.updateConfig({ proxyEnabled: false, proxyUrl: '', proxyPool: [] });
+    await store.saveAccount(
+      {
+        id: 'oauth-multi',
+        label: 'Multi OAuth',
+        email: 'multi@example.com',
+        source: 'oauth',
+        createdAt: new Date().toISOString(),
+      },
+      { refreshToken: 'rt-multi', clientId: 'cid', clientSecret: 'csec' }
+    );
+
+    const activeAssignments = [
+      { endpoint: 'ep-shard-a', accelerator: 'A100', shape: 1, runtimeProxyInfo: { url: '', token: '', tokenExpiresInSeconds: 3600 } },
+      { endpoint: 'ep-shard-b', accelerator: 'A100', shape: 1, runtimeProxyInfo: { url: '', token: '', tokenExpiresInSeconds: 3600 } },
+      { endpoint: 'ep-shard-c', accelerator: 'A100', shape: 1, runtimeProxyInfo: { url: '', token: '', tokenExpiresInSeconds: 3600 } },
+    ];
+    const mockApi = {
+      async getCcuInfo() {
+        return { currentBalance: 300, consumptionRateHourly: 20, assignmentsCount: activeAssignments.length, eligibleGpus: ['A100'] };
+      },
+      async listAssignments() {
+        return activeAssignments;
+      },
+    };
+    const mockRacer = { getRateLimitedAccounts: () => new Map(), getSnapshot: () => null };
+    const cache = new DashboardCache();
+
+    // Bind ep-shard-a & ep-shard-b via assignedEndpoints and ep-shard-c via a running step's assignedEndpoint
+    await store.upsertTask({
+      id: 'multi-gpu-task',
+      title: 'Three-Shard Job',
+      status: 'running',
+      assignedEndpoints: ['ep-shard-a', 'ep-shard-b'],
+      estimatedMinutes: 30,
+      steps: [
+        { id: 'sa', name: 'Shard A', status: 'running', assignedEndpoint: 'ep-shard-a' },
+        { id: 'sb', name: 'Shard B', status: 'running', assignedEndpoint: 'ep-shard-b' },
+        { id: 'sc', name: 'Shard C', status: 'running', assignedEndpoint: 'ep-shard-c' },
+      ],
+    });
+
+    const snapBound = await buildLiveDashboard(store, {}, mockApi, cache, mockRacer, {
+      force: true,
+      serverBuildId: 'build-multi-test',
+    });
+    for (const ep of ['ep-shard-a', 'ep-shard-b', 'ep-shard-c']) {
+      const rt = snapBound.runtimes.find((r) => r.endpoint === ep);
+      assert.equal(rt?.isGhost, false, `${ep} must be protected by multi-card running task`);
+      assert.equal(rt?.idleReason, null, `${ep} must not be marked IDLE_BURN while multi-card task is active`);
+    }
+    assert.equal(snapBound.totals.ghostCount, 0);
+    assert.equal(snapBound.totals.inUseCount, 3);
+
+    // Unbind ep-shard-a and complete step sc -> ep-shard-a and ep-shard-c lose protection while ep-shard-b stays protected
+    await store.updateTask('multi-gpu-task', {
+      assignedEndpoints: ['ep-shard-b'],
+      stepUpdates: [
+        { id: 'sa', status: 'done' },
+        { id: 'sc', status: 'done' },
+      ],
+    });
+
+    const snapPartial = await buildLiveDashboard(store, {}, mockApi, cache, mockRacer, {
+      force: true,
+      serverBuildId: 'build-multi-test',
+    });
+    assert.equal(snapPartial.runtimes.find((r) => r.endpoint === 'ep-shard-a')?.isGhost, true, 'unbound ep-shard-a must no longer be task-protected');
+    assert.equal(snapPartial.runtimes.find((r) => r.endpoint === 'ep-shard-c')?.isGhost, true, 'completed step ep-shard-c must no longer be task-protected');
+    assert.equal(snapPartial.runtimes.find((r) => r.endpoint === 'ep-shard-b')?.isGhost, false, 'ep-shard-b must remain protected');
+    assert.equal(snapPartial.totals.ghostCount, 2);
+    assert.equal(snapPartial.totals.inUseCount, 1);
+  } finally {
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});
