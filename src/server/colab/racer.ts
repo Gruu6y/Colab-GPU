@@ -1,8 +1,11 @@
+import crypto from 'node:crypto';
 import type { ColabApiClient, GpuAccelerator } from './api.js';
 import type { KeepAliveManager } from './keepalive.js';
 import { fetchRuntimeResources } from './runtime.js';
 import type { DashboardCache } from '../state/dashboard-cache.js';
-import { upsertLegacySession } from '../state/legacy-sync.js';
+import { scrubProxyCredentialsFromText } from '../net/proxy-pool.js';
+import { isPidAlive } from '../state/file-lock.js';
+import { readLegacySessionMap, upsertLegacySession } from '../state/legacy-sync.js';
 import type { AccountMeta, PluginConfig, PluginStore } from '../state/store.js';
 
 export type VramTierGb = 16 | 24 | 40 | 80 | 96;
@@ -32,6 +35,8 @@ export interface WonCardSummary {
   accelerator: string;
   machineShape: 'High-RAM' | 'Standard';
   vramGb: number | null;
+  reservedFor?: string;
+  reservedUntil?: string;
 }
 
 export interface RaceJobSnapshot {
@@ -45,10 +50,50 @@ export interface RaceJobSnapshot {
   wonCards: WonCardSummary[];
   startedAt: string;
   finishedAt?: string;
+  updatedAt?: string;
   totalAttempts: number;
   activeAccountCount: number;
   statusMessage: string;
   cleanupWarnings?: string[];
+  owner?: string;
+  ownerPid?: number;
+  remote?: boolean;
+  accountIds?: string[];
+  accountLabels?: string[];
+}
+
+export interface PersistedActiveRaceRecord {
+  snapshot: RaceJobSnapshot;
+  ownerPid: number;
+  instanceId: string;
+  lockedAccountIds: string[];
+  heartbeatAt: string;
+  leaseExpiresAt: string;
+  stopRequestedAt?: string;
+  stopRequestedBy?: string;
+}
+
+export interface PersistedRaceState {
+  activeJobs: Record<string, PersistedActiveRaceRecord>;
+  recentJobs: RaceJobSnapshot[];
+  rateLimited412Until?: Record<string, number>;
+}
+
+export interface RaceStartInput {
+  specs?: string[];
+  minVramGb?: number;
+  count?: number;
+  accountId?: string;
+  maxDurationMs?: number;
+  owner?: string;
+  reserveForOwner?: boolean;
+}
+
+export interface RaceStopOptions {
+  raceId?: string;
+  owner?: string;
+  force?: boolean;
+  timeoutMs?: number;
 }
 
 export interface RaceManagerOptions {
@@ -56,6 +101,7 @@ export interface RaceManagerOptions {
   sleepFn?: (ms: number, signal?: AbortSignal) => Promise<void>;
   randomFn?: () => number;
   nowFn?: () => number;
+  isPidAliveFn?: (pid: number) => boolean;
   noCapacityDelayRangeMs?: [number, number];
   networkErrorDelayRangeMs?: [number, number];
   rateLimitCooldownsMs?: number[];
@@ -70,6 +116,10 @@ export interface RaceManagerOptions {
   launchStaggerMaxMs?: number;
   maxDurationMs?: number;
   keepAlive?: KeepAliveManager;
+  heartbeatIntervalMs?: number;
+  leaseTtlMs?: number;
+  stopPollIntervalMs?: number;
+  reservationTtlMs?: number;
 }
 
 export const RACE_GPU_SPECS: Record<RaceGpuSpecId, RaceGpuSpec> = {
@@ -95,6 +145,7 @@ export const RACE_GPU_SPECS: Record<RaceGpuSpecId, RaceGpuSpec> = {
 };
 
 const PRIORITY_ORDER: RaceGpuSpecId[] = ['G4', 'H100', 'A100_80', 'A100_40', 'L4', 'T4'];
+const MAX_RECENT_JOBS = 16;
 
 function snapVramTier(minGb: number): VramTierGb {
   if (minGb >= 96) return 96;
@@ -252,6 +303,21 @@ interface AccountPacer {
   epoch: number;
 }
 
+interface LocalRaceJob {
+  id: string;
+  owner?: string;
+  reserveForOwner: boolean;
+  snapshot: RaceJobSnapshot;
+  lockedAccountIds: string[];
+  abortController: AbortController | null;
+  runPromise: Promise<void> | null;
+  startDonePromise: Promise<void>;
+  starting: boolean;
+  userStopped: boolean;
+  heartbeatTimer: ReturnType<typeof setInterval> | null;
+  stopPollTimer: ReturnType<typeof setInterval> | null;
+}
+
 function defaultVramForAccelerator(accelerator: string, machineShape: 'High-RAM' | 'Standard'): number {
   const upper = accelerator.toUpperCase();
   if (upper.includes('G4')) return 96;
@@ -259,6 +325,63 @@ function defaultVramForAccelerator(accelerator: string, machineShape: 'High-RAM'
   if (upper.includes('A100')) return machineShape === 'High-RAM' ? 80 : 40;
   if (upper.includes('L4')) return 24;
   return 16;
+}
+
+function cloneSnapshot(snap: RaceJobSnapshot, remoteOverride?: boolean): RaceJobSnapshot {
+  return {
+    ...snap,
+    selectedSpecs: [...snap.selectedSpecs],
+    wonCards: snap.wonCards.map((c) => ({ ...c })),
+    statusMessage: scrubProxyCredentialsFromText(snap.statusMessage),
+    cleanupWarnings: (snap.cleanupWarnings ?? []).map((w) => scrubProxyCredentialsFromText(w)),
+    ...(snap.owner ? { owner: scrubProxyCredentialsFromText(snap.owner) } : {}),
+    ...(snap.accountIds ? { accountIds: [...snap.accountIds] } : {}),
+    ...(snap.accountLabels ? { accountLabels: [...snap.accountLabels] } : {}),
+    ...(remoteOverride !== undefined ? { remote: remoteOverride } : {}),
+  };
+}
+
+function emptyPersistedRaceState(): PersistedRaceState {
+  return {
+    activeJobs: {},
+    recentJobs: [],
+    rateLimited412Until: {},
+  };
+}
+
+function normalizePersistedRaceState(raw: unknown): PersistedRaceState {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return emptyPersistedRaceState();
+  }
+  const obj = raw as Partial<PersistedRaceState>;
+  const activeJobs: Record<string, PersistedActiveRaceRecord> = {};
+  if (obj.activeJobs && typeof obj.activeJobs === 'object' && !Array.isArray(obj.activeJobs)) {
+    for (const [id, rec] of Object.entries(obj.activeJobs)) {
+      if (rec && typeof rec === 'object' && rec.snapshot && typeof rec.ownerPid === 'number') {
+        activeJobs[id] = rec;
+      }
+    }
+  }
+  const recentJobs = Array.isArray(obj.recentJobs)
+    ? obj.recentJobs.filter((j): j is RaceJobSnapshot => Boolean(j && typeof j === 'object' && j.id))
+    : [];
+  const rateLimited412Until: Record<string, number> = {};
+  if (
+    obj.rateLimited412Until &&
+    typeof obj.rateLimited412Until === 'object' &&
+    !Array.isArray(obj.rateLimited412Until)
+  ) {
+    for (const [acctId, ts] of Object.entries(obj.rateLimited412Until)) {
+      if (typeof ts === 'number' && Number.isFinite(ts)) {
+        rateLimited412Until[acctId] = ts;
+      }
+    }
+  }
+  return {
+    activeJobs,
+    recentJobs: recentJobs.slice(0, MAX_RECENT_JOBS),
+    rateLimited412Until,
+  };
 }
 
 export class RaceManager {
@@ -269,6 +392,7 @@ export class RaceManager {
   private readonly sleepFn: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly randomFn: () => number;
   private readonly nowFn: () => number;
+  private readonly isPidAliveFn: (pid: number) => boolean;
   private readonly noCapacityDelayRangeMs: [number, number];
   private readonly networkErrorDelayRangeMs: [number, number];
   private readonly rateLimitCooldownsMs: number[];
@@ -283,14 +407,18 @@ export class RaceManager {
   private readonly launchStaggerMaxMs: number;
   private readonly maxDurationMs: number;
   private readonly keepAlive?: KeepAliveManager;
+  private readonly heartbeatIntervalMs: number;
+  private readonly leaseTtlMs: number;
+  private readonly stopPollIntervalMs: number;
+  private readonly reservationTtlMs: number;
 
-  private snapshot: RaceJobSnapshot | null = null;
-  private abortController: AbortController | null = null;
-  private runPromise: Promise<void> | null = null;
-  private startDonePromise: Promise<void> | null = null;
-  private starting = false;
-  private userStopped = false;
+  private readonly instanceId = crypto.randomUUID();
+  private readonly localJobs = new Map<string, LocalRaceJob>();
+  private readonly sessionJobIds = new Set<string>();
+  private readonly seenActiveIds = new Set<string>();
+  private readonly dismissedJobIds = new Set<string>();
   private readonly rateLimited412Until = new Map<string, number>();
+  private pruneInFlight = false;
 
   constructor(
     store: PluginStore,
@@ -305,6 +433,7 @@ export class RaceManager {
     this.sleepFn = options.sleepFn ?? defaultSleep;
     this.randomFn = options.randomFn ?? Math.random;
     this.nowFn = options.nowFn ?? (() => Date.now());
+    this.isPidAliveFn = options.isPidAliveFn ?? isPidAlive;
     this.noCapacityDelayRangeMs = options.noCapacityDelayRangeMs ?? [450, 900];
     this.networkErrorDelayRangeMs = options.networkErrorDelayRangeMs ?? [2000, 4000];
     this.rateLimitCooldownsMs = options.rateLimitCooldownsMs ?? [6000, 14000, 28000];
@@ -319,24 +448,237 @@ export class RaceManager {
     this.launchStaggerMaxMs = Math.max(0, options.launchStaggerMaxMs ?? 180);
     this.maxDurationMs = options.maxDurationMs ?? 15 * 60 * 1000;
     this.keepAlive = options.keepAlive;
+    this.heartbeatIntervalMs = Math.max(100, options.heartbeatIntervalMs ?? 2000);
+    this.leaseTtlMs = Math.max(500, options.leaseTtlMs ?? 15000);
+    this.stopPollIntervalMs = Math.max(50, options.stopPollIntervalMs ?? 500);
+    this.reservationTtlMs = Math.max(1000, options.reservationTtlMs ?? 120_000);
   }
 
-  getSnapshot(): RaceJobSnapshot | null {
-    if (!this.snapshot) return null;
-    return {
-      ...this.snapshot,
-      selectedSpecs: [...this.snapshot.selectedSpecs],
-      wonCards: [...this.snapshot.wonCards],
-      cleanupWarnings: [...(this.snapshot.cleanupWarnings ?? [])],
-    };
+  private readPersistedStateSync(): PersistedRaceState {
+    return normalizePersistedRaceState(this.store.readRaceStateSync<PersistedRaceState>());
+  }
+
+  private isRecordLive(rec: PersistedActiveRaceRecord, nowMs = this.nowFn()): boolean {
+    if (rec.instanceId === this.instanceId && this.localJobs.has(rec.snapshot.id)) {
+      return true;
+    }
+    if (!this.isPidAliveFn(rec.ownerPid)) {
+      return false;
+    }
+    const expMs = Date.parse(rec.leaseExpiresAt);
+    return Number.isFinite(expMs) && expMs > nowMs;
+  }
+
+  private pruneStalePersistedJobs(state: PersistedRaceState, nowMs = this.nowFn()): boolean {
+    let changed = false;
+    const nowIso = new Date(nowMs).toISOString();
+
+    for (const [jobId, rec] of Object.entries(state.activeJobs)) {
+      if (this.isRecordLive(rec, nowMs)) continue;
+      changed = true;
+      delete state.activeJobs[jobId];
+      const warnMsg = `所属抢卡进程 (PID ${rec.ownerPid}) 已异常退出或心跳超时，已自动回收账号锁，请核查 colab_status 确认无残留计费卡`;
+      const prevWarnings = Array.isArray(rec.snapshot.cleanupWarnings)
+        ? [...rec.snapshot.cleanupWarnings]
+        : [];
+      if (!prevWarnings.includes(warnMsg)) {
+        prevWarnings.push(warnMsg);
+      }
+      const finalized: RaceJobSnapshot = {
+        ...cloneSnapshot(rec.snapshot),
+        status: rec.snapshot.wonCards.length > 0 ? 'completed' : 'failed',
+        finishedAt: rec.snapshot.finishedAt || nowIso,
+        updatedAt: nowIso,
+        statusMessage: `进程异常退出已自动回收锁（${rec.snapshot.statusMessage}）`,
+        cleanupWarnings: prevWarnings,
+      };
+      this.prependRecentJob(state, finalized);
+    }
+
+    if (state.rateLimited412Until) {
+      for (const [acctId, exp] of Object.entries(state.rateLimited412Until)) {
+        if (!Number.isFinite(exp) || exp <= nowMs) {
+          delete state.rateLimited412Until[acctId];
+          changed = true;
+        }
+      }
+    }
+
+    return changed;
+  }
+
+  private prependRecentJob(state: PersistedRaceState, snap: RaceJobSnapshot): void {
+    const clean = cloneSnapshot(snap);
+    delete clean.remote;
+    state.recentJobs = [clean, ...state.recentJobs.filter((j) => j.id !== clean.id)].slice(
+      0,
+      MAX_RECENT_JOBS
+    );
+  }
+
+  private syncRateLimitedIntoState(state: PersistedRaceState, nowMs = this.nowFn()): void {
+    const merged: Record<string, number> = { ...(state.rateLimited412Until ?? {}) };
+    for (const [acctId, exp] of this.rateLimited412Until.entries()) {
+      if (exp > nowMs) {
+        merged[acctId] = Math.max(merged[acctId] ?? 0, exp);
+      } else {
+        this.rateLimited412Until.delete(acctId);
+      }
+    }
+    for (const [acctId, exp] of Object.entries(merged)) {
+      if (!Number.isFinite(exp) || exp <= nowMs) {
+        delete merged[acctId];
+      }
+    }
+    state.rateLimited412Until = merged;
+  }
+
+  private async mutateRaceState<T>(fn: (state: PersistedRaceState, nowMs: number) => Promise<T> | T): Promise<T> {
+    await this.store.ensureInitialized();
+    return this.store.withDomainLock('race', async () => {
+      const nowMs = this.nowFn();
+      const state = this.readPersistedStateSync();
+      this.pruneStalePersistedJobs(state, nowMs);
+      const result = await fn(state, nowMs);
+      this.syncRateLimitedIntoState(state, nowMs);
+      this.store.writeRaceState(state);
+      return result;
+    });
+  }
+
+  getActiveSnapshots(): RaceJobSnapshot[] {
+    const nowMs = this.nowFn();
+    const state = this.readPersistedStateSync();
+    const byId = new Map<string, RaceJobSnapshot>();
+
+    for (const job of this.localJobs.values()) {
+      this.seenActiveIds.add(job.id);
+      byId.set(job.id, cloneSnapshot(job.snapshot, false));
+    }
+
+    for (const rec of Object.values(state.activeJobs)) {
+      if (byId.has(rec.snapshot.id)) continue;
+      if (!this.isRecordLive(rec, nowMs)) continue;
+      this.seenActiveIds.add(rec.snapshot.id);
+      byId.set(rec.snapshot.id, cloneSnapshot(rec.snapshot, true));
+    }
+
+    return Array.from(byId.values()).sort(
+      (a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt)
+    );
+  }
+
+  getVisibleSnapshots(): RaceJobSnapshot[] {
+    const active = this.getActiveSnapshots();
+    const activeIds = new Set(active.map((j) => j.id));
+    const nowMs = this.nowFn();
+    const state = this.readPersistedStateSync();
+    const visibleFinished: RaceJobSnapshot[] = [];
+    const recentIds = new Set<string>();
+
+    for (const rec of state.recentJobs) {
+      recentIds.add(rec.id);
+      if (activeIds.has(rec.id)) continue;
+      if (this.dismissedJobIds.has(rec.id)) continue;
+      if (!this.sessionJobIds.has(rec.id) && !this.seenActiveIds.has(rec.id)) {
+        continue;
+      }
+      visibleFinished.push(cloneSnapshot(rec, false));
+    }
+
+    let hasStaleActive = false;
+    for (const [jobId, rec] of Object.entries(state.activeJobs)) {
+      if (activeIds.has(jobId) || this.isRecordLive(rec, nowMs)) {
+        continue;
+      }
+      hasStaleActive = true;
+      if (
+        !recentIds.has(jobId) &&
+        (this.sessionJobIds.has(jobId) || this.seenActiveIds.has(jobId)) &&
+        !this.dismissedJobIds.has(jobId)
+      ) {
+        const nowIso = new Date(nowMs).toISOString();
+        const warnMsg = `所属抢卡进程 (PID ${rec.ownerPid}) 已异常退出或心跳超时，已自动回收账号锁，请核查 colab_status 确认无残留计费卡`;
+        const prevWarnings = Array.isArray(rec.snapshot.cleanupWarnings)
+          ? [...rec.snapshot.cleanupWarnings]
+          : [];
+        if (!prevWarnings.includes(warnMsg)) {
+          prevWarnings.push(warnMsg);
+        }
+        visibleFinished.push(
+          cloneSnapshot(
+            {
+              ...rec.snapshot,
+              status: rec.snapshot.wonCards.length > 0 ? 'completed' : 'failed',
+              finishedAt: rec.snapshot.finishedAt || nowIso,
+              updatedAt: nowIso,
+              statusMessage: `进程异常退出已自动回收锁（${rec.snapshot.statusMessage}）`,
+              cleanupWarnings: prevWarnings,
+            },
+            false
+          )
+        );
+      }
+    }
+
+    if (hasStaleActive && !this.pruneInFlight) {
+      this.pruneInFlight = true;
+      void this.mutateRaceState(() => {
+        // prunes stale activeJobs into recentJobs under lock
+      })
+        .catch(() => {})
+        .finally(() => {
+          this.pruneInFlight = false;
+        });
+    }
+
+    return [...active, ...visibleFinished].sort(
+      (a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt)
+    );
+  }
+
+  getSnapshot(raceId?: string): RaceJobSnapshot | null {
+    const cleanId = raceId?.trim();
+    if (!cleanId) {
+      const visible = this.getVisibleSnapshots();
+      return visible[0] ?? null;
+    }
+
+    const local = this.localJobs.get(cleanId);
+    if (local) {
+      return cloneSnapshot(local.snapshot, false);
+    }
+
+    const nowMs = this.nowFn();
+    const state = this.readPersistedStateSync();
+    const activeRec = state.activeJobs[cleanId];
+    if (activeRec && this.isRecordLive(activeRec, nowMs)) {
+      return cloneSnapshot(activeRec.snapshot, activeRec.instanceId !== this.instanceId);
+    }
+
+    const recent = state.recentJobs.find((j) => j.id === cleanId);
+    if (recent) {
+      return cloneSnapshot(recent, false);
+    }
+    return null;
   }
 
   getRateLimitedAccounts(): Map<string, number> {
     const now = this.nowFn();
     const active = new Map<string, number>();
+    const state = this.readPersistedStateSync();
+
+    if (state.rateLimited412Until) {
+      for (const [accountId, expiresAt] of Object.entries(state.rateLimited412Until)) {
+        if (Number.isFinite(expiresAt) && expiresAt > now) {
+          active.set(accountId, expiresAt);
+        }
+      }
+    }
+
     for (const [accountId, expiresAt] of this.rateLimited412Until.entries()) {
       if (expiresAt > now) {
-        active.set(accountId, expiresAt);
+        active.set(accountId, Math.max(active.get(accountId) ?? 0, expiresAt));
       } else {
         this.rateLimited412Until.delete(accountId);
       }
@@ -344,47 +686,192 @@ export class RaceManager {
     return active;
   }
 
-  isRunning(): boolean {
-    return (
-      this.starting ||
-      (this.snapshot !== null &&
-        (this.snapshot.status === 'running' || this.snapshot.status === 'cleaning'))
-    );
-  }
-
-  dismiss(): RaceJobSnapshot | null {
-    if (!this.isRunning()) {
-      this.snapshot = null;
+  isRunning(raceId?: string): boolean {
+    const cleanId = raceId?.trim();
+    if (cleanId) {
+      return this.getActiveSnapshots().some((j) => j.id === cleanId);
     }
-    return this.getSnapshot();
+    return this.getActiveSnapshots().length > 0;
   }
 
-  async stop(): Promise<RaceJobSnapshot | null> {
-    if (!this.isRunning()) {
+  dismiss(raceId?: string): RaceJobSnapshot | null {
+    const cleanId = raceId?.trim();
+    if (cleanId) {
+      if (!this.isRunning(cleanId)) {
+        this.dismissedJobIds.add(cleanId);
+      }
       return this.getSnapshot();
     }
-    this.userStopped = true;
-    if (this.snapshot && (this.snapshot.status === 'running' || this.snapshot.status === 'cleaning')) {
-      this.snapshot.status = 'cleaning';
-      this.snapshot.statusMessage = '正在停止并核验清尾…';
-    }
-    this.abortController?.abort();
-    if (this.startDonePromise) {
-      await this.startDonePromise.catch(() => {});
-    }
-    if (this.runPromise) {
-      await this.runPromise.catch(() => {});
+
+    const state = this.readPersistedStateSync();
+    for (const j of state.recentJobs) {
+      if (!this.isRunning(j.id)) {
+        this.dismissedJobIds.add(j.id);
+      }
     }
     return this.getSnapshot();
+  }
+
+  private async stopLocalJob(job: LocalRaceJob): Promise<RaceJobSnapshot | null> {
+    job.userStopped = true;
+    if (job.snapshot.status === 'running' || job.snapshot.status === 'cleaning') {
+      job.snapshot.status = 'cleaning';
+      job.snapshot.statusMessage = '正在停止并核验清尾…';
+      job.snapshot.updatedAt = new Date(this.nowFn()).toISOString();
+    }
+    job.abortController?.abort();
+    await job.startDonePromise.catch(() => {});
+    if (job.runPromise) {
+      await job.runPromise.catch(() => {});
+    }
+    return this.getSnapshot(job.id);
+  }
+
+  private async stopRemoteJob(
+    raceId: string,
+    requestedBy?: string,
+    timeoutMs = 8000
+  ): Promise<RaceJobSnapshot | null> {
+    let foundActive = false;
+    await this.mutateRaceState((state, nowMs) => {
+      const rec = state.activeJobs[raceId];
+      if (!rec) return;
+      foundActive = true;
+      if (!rec.stopRequestedAt) {
+        rec.stopRequestedAt = new Date(nowMs).toISOString();
+        if (requestedBy) {
+          rec.stopRequestedBy = requestedBy;
+        }
+      }
+      if (rec.snapshot.status === 'running') {
+        rec.snapshot.status = 'cleaning';
+        rec.snapshot.statusMessage = '收到跨进程停抢信号，正在停止并核验清尾…';
+        rec.snapshot.updatedAt = new Date(nowMs).toISOString();
+      }
+    });
+
+    if (!foundActive) {
+      return this.getSnapshot(raceId);
+    }
+
+    const deadline = Date.now() + Math.max(500, timeoutMs);
+    while (Date.now() < deadline) {
+      const state = this.readPersistedStateSync();
+      const rec = state.activeJobs[raceId];
+      if (!rec || !this.isRecordLive(rec, this.nowFn())) {
+        if (rec && !this.isRecordLive(rec, this.nowFn())) {
+          await this.mutateRaceState(() => {
+            // prunes stale job into recentJobs
+          });
+        }
+        return this.getSnapshot(raceId);
+      }
+      await defaultSleep(80);
+    }
+
+    return this.getSnapshot(raceId);
+  }
+
+  private async stopOneSnapshot(
+    target: RaceJobSnapshot,
+    requestedBy?: string,
+    timeoutMs = 8000
+  ): Promise<RaceJobSnapshot | null> {
+    const local = this.localJobs.get(target.id);
+    if (local) {
+      return this.stopLocalJob(local);
+    }
+    return this.stopRemoteJob(target.id, requestedBy, timeoutMs);
+  }
+
+  async stop(options: RaceStopOptions = {}): Promise<RaceJobSnapshot | null> {
+    const cleanRaceId = options.raceId?.trim() || undefined;
+    const cleanOwner = options.owner?.trim() || undefined;
+    const force = Boolean(options.force);
+    const timeoutMs = options.timeoutMs ?? 8000;
+
+    const active = this.getActiveSnapshots();
+
+    if (cleanRaceId) {
+      const activeTarget = active.find((j) => j.id === cleanRaceId);
+      if (!activeTarget) {
+        const recentTarget = this.getSnapshot(cleanRaceId);
+        if (recentTarget) {
+          return recentTarget;
+        }
+        throw new Error(`未找到指定的抢卡任务: ${cleanRaceId}`);
+      }
+      if (!force && activeTarget.owner && activeTarget.owner !== cleanOwner) {
+        if (cleanOwner) {
+          throw new Error(
+            `抢卡任务 [${activeTarget.id}] 归属于「${activeTarget.owner}」，不可由「${cleanOwner}」中止（如用户明确同意强停请传 force: true）`
+          );
+        }
+        throw new Error(
+          `抢卡任务 [${activeTarget.id}] 归属于「${activeTarget.owner}」，请传入匹配的 owner 或经用户明确同意后传 force: true`
+        );
+      }
+      return this.stopOneSnapshot(activeTarget, cleanOwner, timeoutMs);
+    }
+
+    if (active.length === 0) {
+      return this.getSnapshot();
+    }
+
+    if (cleanOwner) {
+      const matched = active.filter((j) => j.owner === cleanOwner);
+      if (matched.length === 1) {
+        return this.stopOneSnapshot(matched[0], cleanOwner, timeoutMs);
+      }
+      if (matched.length > 1) {
+        if (!force) {
+          throw new Error(
+            `当前有多个属于「${cleanOwner}」的抢卡任务（${matched.map((j) => j.id).join(', ')}），请指定 raceId`
+          );
+        }
+        const results = await Promise.all(
+          matched.map((j) => this.stopOneSnapshot(j, cleanOwner, timeoutMs))
+        );
+        return results[0] ?? null;
+      }
+      if (force && active.length === 1) {
+        return this.stopOneSnapshot(active[0], cleanOwner, timeoutMs);
+      }
+      throw new Error(`没有找到属于「${cleanOwner}」的运行中抢卡任务`);
+    }
+
+    if (force) {
+      const results = await Promise.all(
+        active.map((j) => this.stopOneSnapshot(j, undefined, timeoutMs))
+      );
+      return results[0] ?? null;
+    }
+
+    if (active.length > 1) {
+      throw new Error(
+        `当前有 ${active.length} 个抢卡任务并发运行中（${active.map((j) => j.id).join(', ')}），请指定要停止的 raceId`
+      );
+    }
+
+    if (active[0].owner) {
+      throw new Error(
+        `当前抢卡任务 [${active[0].id}] 归属于「${active[0].owner}」，请传入匹配的 owner（及可选 raceId），或经用户明确同意后传 force: true`
+      );
+    }
+
+    return this.stopOneSnapshot(active[0], undefined, timeoutMs);
   }
 
   async stopAndWait(timeoutMs = 15000): Promise<RaceJobSnapshot | null> {
-    if (!this.isRunning()) {
+    const locals = Array.from(this.localJobs.values());
+    if (locals.length === 0) {
       return this.getSnapshot();
     }
-    const stopPromise = this.stop();
+    const firstId = locals[0].id;
+    const stopPromise = Promise.all(locals.map((job) => this.stopLocalJob(job)));
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-      return stopPromise;
+      await stopPromise;
+      return this.getSnapshot(firstId);
     }
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -400,61 +887,177 @@ export class RaceManager {
         clearTimeout(timer);
       }
     }
-    return this.getSnapshot();
+    return this.getSnapshot(firstId);
   }
 
-  async start(input: {
-    specs?: string[];
-    minVramGb?: number;
-    count?: number;
-    accountId?: string;
-    maxDurationMs?: number;
-  }): Promise<RaceJobSnapshot> {
-    if (this.starting || this.isRunning()) {
-      throw new Error('已有抢卡任务运行中，请先停抢');
+  async start(input: RaceStartInput): Promise<RaceJobSnapshot> {
+    const selection = resolveSelectedSpecs({
+      specs: input.specs,
+      minVramGb: input.minVramGb,
+    });
+    const targetCount = Math.min(8, Math.max(1, Math.round(input.count ?? 1)));
+    const effectiveMaxDurationMs =
+      typeof input.maxDurationMs === 'number' &&
+      Number.isFinite(input.maxDurationMs) &&
+      input.maxDurationMs > 0
+        ? Math.min(this.maxDurationMs, Math.max(1, Math.round(input.maxDurationMs)))
+        : this.maxDurationMs;
+    const cleanOwner = input.owner?.trim() || undefined;
+    const reserveForOwner = Boolean(input.reserveForOwner && cleanOwner);
+
+    const [config, allAccounts] = await Promise.all([
+      this.store.getConfig(),
+      this.store.listAccounts(),
+    ]);
+
+    const candidateAccounts = input.accountId
+      ? allAccounts.filter((a) => a.id === input.accountId)
+      : allAccounts;
+
+    if (candidateAccounts.length === 0) {
+      throw new Error(
+        input.accountId ? `账号不存在: ${input.accountId}` : '账号池为空，请先登录或导入账号'
+      );
     }
 
-    this.starting = true;
-    this.userStopped = false;
+    const startNowMs = this.nowFn();
+    const jobId = `race-${startNowMs}-${crypto.randomBytes(2).toString('hex')}`;
+    const startedAtIso = new Date(startNowMs).toISOString();
+
     let resolveStartDone!: () => void;
-    const startDone = new Promise<void>((resolve) => {
+    const startDonePromise = new Promise<void>((resolve) => {
       resolveStartDone = resolve;
     });
-    this.startDonePromise = startDone;
 
-    try {
-      const selection = resolveSelectedSpecs({
-        specs: input.specs,
-        minVramGb: input.minVramGb,
-      });
-      const targetCount = Math.min(8, Math.max(1, Math.round(input.count ?? 1)));
-      const effectiveMaxDurationMs =
-        typeof input.maxDurationMs === 'number' &&
-        Number.isFinite(input.maxDurationMs) &&
-        input.maxDurationMs > 0
-          ? Math.min(this.maxDurationMs, Math.max(1, Math.round(input.maxDurationMs)))
-          : this.maxDurationMs;
-      const [config, allAccounts] = await Promise.all([
-        this.store.getConfig(),
-        this.store.listAccounts(),
-      ]);
+    let reservedCandidates: AccountMeta[] = [];
+    const busySkippedLabels: string[] = [];
 
-      const selectedAccounts = input.accountId
-        ? allAccounts.filter((a) => a.id === input.accountId)
-        : allAccounts;
+    const initialSnapshot: RaceJobSnapshot = {
+      id: jobId,
+      status: 'running',
+      minVramGb: selection.minVramGb,
+      selectedSpecs: [...selection.specIds],
+      tierLabel: selection.label,
+      targetCount,
+      wonCount: 0,
+      wonCards: [],
+      startedAt: startedAtIso,
+      updatedAt: startedAtIso,
+      totalAttempts: 0,
+      activeAccountCount: candidateAccounts.length,
+      statusMessage: `正准备抢 ${selection.label}（保留 ${targetCount} 张）…`,
+      cleanupWarnings: [],
+      ...(cleanOwner ? { owner: cleanOwner } : {}),
+      ownerPid: process.pid,
+      remote: false,
+      accountIds: candidateAccounts.map((a) => a.id),
+      accountLabels: candidateAccounts.map((a) => a.label),
+    };
 
-      if (selectedAccounts.length === 0) {
-        throw new Error(
-          input.accountId ? `账号不存在: ${input.accountId}` : '账号池为空，请先登录或导入账号'
-        );
+    const localJob: LocalRaceJob = {
+      id: jobId,
+      owner: cleanOwner,
+      reserveForOwner,
+      snapshot: initialSnapshot,
+      lockedAccountIds: [],
+      abortController: null,
+      runPromise: null,
+      startDonePromise,
+      starting: true,
+      userStopped: false,
+      heartbeatTimer: null,
+      stopPollTimer: null,
+    };
+
+    // Atomically check & reserve disjoint accounts across processes
+    await this.mutateRaceState((state, nowMs) => {
+      const busyByAccountId = new Map<string, PersistedActiveRaceRecord>();
+      for (const rec of Object.values(state.activeJobs)) {
+        for (const acctId of rec.lockedAccountIds) {
+          busyByAccountId.set(acctId, rec);
+        }
+      }
+      for (const runningLocal of this.localJobs.values()) {
+        for (const acctId of runningLocal.lockedAccountIds) {
+          if (!busyByAccountId.has(acctId)) {
+            busyByAccountId.set(acctId, {
+              snapshot: runningLocal.snapshot,
+              ownerPid: process.pid,
+              instanceId: this.instanceId,
+              lockedAccountIds: runningLocal.lockedAccountIds,
+              heartbeatAt: new Date(nowMs).toISOString(),
+              leaseExpiresAt: new Date(nowMs + this.leaseTtlMs).toISOString(),
+            });
+          }
+        }
       }
 
+      if (input.accountId) {
+        const target = candidateAccounts[0];
+        const blocker = busyByAccountId.get(target.id);
+        if (blocker) {
+          const ownerHint = blocker.snapshot.owner ? `（发起方=${blocker.snapshot.owner}）` : '';
+          throw new Error(
+            `已有抢卡任务运行中 [${blocker.snapshot.id}]${ownerHint}，账号 ${target.label} 已被占用，请更换其他空闲账号或先停抢`
+          );
+        }
+        reservedCandidates = [target];
+      } else {
+        const free: AccountMeta[] = [];
+        for (const acct of candidateAccounts) {
+          if (busyByAccountId.has(acct.id)) {
+            busySkippedLabels.push(acct.label);
+          } else {
+            free.push(acct);
+          }
+        }
+        if (free.length === 0) {
+          const firstBlocker = busyByAccountId.get(candidateAccounts[0].id);
+          const ownerHint = firstBlocker?.snapshot.owner
+            ? `（发起方=${firstBlocker.snapshot.owner}）`
+            : '';
+          const idHint = firstBlocker ? ` [${firstBlocker.snapshot.id}]` : '';
+          throw new Error(
+            `已有抢卡任务运行中${idHint}${ownerHint}，当前可用账号均被占用，请先停抢或等待完成`
+          );
+        }
+        reservedCandidates = free;
+      }
+
+      const lockedIds = reservedCandidates.map((a) => a.id);
+      localJob.lockedAccountIds = lockedIds;
+      initialSnapshot.accountIds = [...lockedIds];
+      initialSnapshot.accountLabels = reservedCandidates.map((a) => a.label);
+      initialSnapshot.activeAccountCount = reservedCandidates.length;
+      if (busySkippedLabels.length > 0) {
+        initialSnapshot.cleanupWarnings = [
+          `已自动避让正在被其他抢卡任务占用的账号：${busySkippedLabels.join('、')}`,
+        ];
+      }
+
+      this.sessionJobIds.add(jobId);
+      this.seenActiveIds.add(jobId);
+      this.localJobs.set(jobId, localJob);
+
+      const nowIso = new Date(nowMs).toISOString();
+      state.activeJobs[jobId] = {
+        snapshot: cloneSnapshot(initialSnapshot),
+        ownerPid: process.pid,
+        instanceId: this.instanceId,
+        lockedAccountIds: [...lockedIds],
+        heartbeatAt: nowIso,
+        leaseExpiresAt: new Date(nowMs + this.leaseTtlMs).toISOString(),
+      };
+    });
+
+    let launchedExecution = false;
+    try {
       const preparedAll: PreparedAccount[] = [];
-      const preflightWarnings: string[] = [];
+      const preflightWarnings: string[] = [...(initialSnapshot.cleanupWarnings ?? [])];
       let preflightFailureCount = 0;
 
       await Promise.all(
-        selectedAccounts.map(async (meta) => {
+        reservedCandidates.map(async (meta) => {
           const [ccuSettled, assignmentsSettled] = await Promise.allSettled([
             this.api.getCcuInfo(meta.id),
             this.api.listAssignments(meta.id),
@@ -515,26 +1118,22 @@ export class RaceManager {
         })
       );
 
-      if (this.userStopped) {
-        const jobId = `race-${this.nowFn()}`;
-        const stoppedAt = new Date(this.nowFn()).toISOString();
-        this.snapshot = {
-          id: jobId,
+      if (localJob.userStopped) {
+        const stoppedIso = new Date(this.nowFn()).toISOString();
+        localJob.snapshot = {
+          ...initialSnapshot,
           status: 'stopped',
-          minVramGb: selection.minVramGb,
-          selectedSpecs: [...selection.specIds],
-          tierLabel: selection.label,
-          targetCount,
           wonCount: 0,
           wonCards: [],
-          startedAt: stoppedAt,
-          finishedAt: stoppedAt,
+          finishedAt: stoppedIso,
+          updatedAt: stoppedIso,
           totalAttempts: 0,
           activeAccountCount: 0,
           statusMessage: '已停止抢卡',
           cleanupWarnings: [...preflightWarnings],
         };
-        return this.getSnapshot()!;
+        await this.finalizeJobInState(localJob);
+        return cloneSnapshot(localJob.snapshot, false);
       }
 
       if (preparedAll.length > 0 && preparedAll.every((p) => p.balanceKnown && p.balance <= 0)) {
@@ -548,79 +1147,177 @@ export class RaceManager {
         return b.balance - a.balance;
       });
 
-      const jobId = `race-${this.nowFn()}`;
-      const startedAt = new Date(this.nowFn()).toISOString();
-
       if (activeAccounts.length === 0) {
+        const failedIso = new Date(this.nowFn()).toISOString();
         const reason =
-          preflightFailureCount === selectedAccounts.length
+          preflightFailureCount === reservedCandidates.length
             ? '所选账号预检或授权检查失败，请检查代理或账号登录状态'
             : preflightFailureCount > 0
               ? `当前没有支持 ${selection.label} 且可用的账号（另有 ${preflightFailureCount} 个账号基线预检失败已跳过）`
               : `当前没有支持 ${selection.label} 且可用的账号`;
-        this.snapshot = {
-          id: jobId,
+        localJob.snapshot = {
+          ...initialSnapshot,
           status: 'failed',
-          minVramGb: selection.minVramGb,
-          selectedSpecs: [...selection.specIds],
-          tierLabel: selection.label,
-          targetCount,
           wonCount: 0,
           wonCards: [],
-          startedAt,
-          finishedAt: startedAt,
+          finishedAt: failedIso,
+          updatedAt: failedIso,
           totalAttempts: 0,
           activeAccountCount: 0,
           statusMessage: reason,
           cleanupWarnings: [...preflightWarnings],
         };
-        return this.getSnapshot()!;
+        await this.finalizeJobInState(localJob);
+        return cloneSnapshot(localJob.snapshot, false);
       }
 
-      this.abortController = new AbortController();
-      this.snapshot = {
-        id: jobId,
+      // Shrink lockedAccountIds to only activeAccounts so skipped accounts are immediately available
+      const finalLockedIds = activeAccounts.map((a) => a.meta.id);
+      const skippedCount = preflightWarnings.length - (busySkippedLabels.length > 0 ? 1 : 0);
+      const liveNowIso = new Date(this.nowFn()).toISOString();
+
+      localJob.lockedAccountIds = finalLockedIds;
+      localJob.abortController = new AbortController();
+      localJob.snapshot = {
+        ...initialSnapshot,
         status: 'running',
-        minVramGb: selection.minVramGb,
-        selectedSpecs: [...selection.specIds],
-        tierLabel: selection.label,
-        targetCount,
-        wonCount: 0,
-        wonCards: [],
-        startedAt,
-        totalAttempts: 0,
+        updatedAt: liveNowIso,
         activeAccountCount: activeAccounts.length,
+        accountIds: finalLockedIds,
+        accountLabels: activeAccounts.map((a) => a.meta.label),
         statusMessage:
-          preflightWarnings.length > 0
-            ? `正全速并发抢 ${selection.label}（保留 ${targetCount} 张，已跳过 ${preflightWarnings.length} 个基线异常账号）…`
+          skippedCount > 0
+            ? `正全速并发抢 ${selection.label}（保留 ${targetCount} 张，已跳过 ${skippedCount} 个基线异常账号）…`
             : `正全速并发抢 ${selection.label}（保留 ${targetCount} 张）…`,
         cleanupWarnings: [...preflightWarnings],
       };
 
-      this.runPromise = this.executeRace({
+      await this.mutateRaceState((state, nowMs) => {
+        const rec = state.activeJobs[jobId];
+        if (rec) {
+          rec.lockedAccountIds = [...finalLockedIds];
+          rec.snapshot = cloneSnapshot(localJob.snapshot);
+          rec.heartbeatAt = new Date(nowMs).toISOString();
+          rec.leaseExpiresAt = new Date(nowMs + this.leaseTtlMs).toISOString();
+          if (rec.stopRequestedAt) {
+            localJob.userStopped = true;
+            localJob.abortController?.abort();
+          }
+        }
+      });
+
+      this.startJobTimers(localJob);
+
+      launchedExecution = true;
+      localJob.runPromise = this.executeRace({
+        job: localJob,
         selection,
         targetCount,
         accounts: activeAccounts,
         config,
-        controller: this.abortController,
+        controller: localJob.abortController,
         maxDurationMs: effectiveMaxDurationMs,
-      }).catch((err) => {
-        if (this.snapshot) {
-          this.snapshot.status = this.snapshot.wonCards.length > 0 ? 'completed' : 'failed';
-          this.snapshot.statusMessage =
+      })
+        .catch((err) => {
+          localJob.snapshot.status = localJob.snapshot.wonCards.length > 0 ? 'completed' : 'failed';
+          localJob.snapshot.statusMessage =
             err instanceof Error ? err.message : String(err || '抢卡异常终止');
-          this.snapshot.finishedAt = new Date(this.nowFn()).toISOString();
-        }
-      });
+          const finishedIso = new Date(this.nowFn()).toISOString();
+          localJob.snapshot.finishedAt = finishedIso;
+          localJob.snapshot.updatedAt = finishedIso;
+        })
+        .finally(async () => {
+          this.stopJobTimers(localJob);
+          await this.finalizeJobInState(localJob).catch(() => {});
+        });
 
-      return this.getSnapshot()!;
-    } finally {
-      this.starting = false;
-      if (this.startDonePromise === startDone) {
-        this.startDonePromise = null;
+      return cloneSnapshot(localJob.snapshot, false);
+    } catch (err) {
+      if (!launchedExecution) {
+        this.stopJobTimers(localJob);
+        this.localJobs.delete(jobId);
+        await this.mutateRaceState((state) => {
+          delete state.activeJobs[jobId];
+        }).catch(() => {});
       }
+      throw err;
+    } finally {
+      localJob.starting = false;
       resolveStartDone();
     }
+  }
+
+  private startJobTimers(job: LocalRaceJob): void {
+    let heartbeatInFlight = false;
+    job.heartbeatTimer = setInterval(() => {
+      if (heartbeatInFlight || !this.localJobs.has(job.id)) return;
+      heartbeatInFlight = true;
+      void this.mutateRaceState((state, nowMs) => {
+        const rec = state.activeJobs[job.id];
+        if (!rec) return;
+        const nowIso = new Date(nowMs).toISOString();
+        job.snapshot.updatedAt = nowIso;
+        rec.snapshot = cloneSnapshot(job.snapshot);
+        rec.heartbeatAt = nowIso;
+        rec.leaseExpiresAt = new Date(nowMs + this.leaseTtlMs).toISOString();
+        if (rec.stopRequestedAt && !job.userStopped) {
+          job.userStopped = true;
+          job.abortController?.abort();
+        }
+      })
+        .catch(() => {})
+        .finally(() => {
+          heartbeatInFlight = false;
+        });
+    }, this.heartbeatIntervalMs);
+    job.heartbeatTimer.unref?.();
+
+    job.stopPollTimer = setInterval(() => {
+      if (!this.localJobs.has(job.id)) return;
+      const state = this.readPersistedStateSync();
+      const rec = state.activeJobs[job.id];
+      if (rec?.stopRequestedAt && !job.userStopped) {
+        job.userStopped = true;
+        if (job.snapshot.status === 'running') {
+          job.snapshot.status = 'cleaning';
+          job.snapshot.statusMessage = '收到停抢指令，正在停止并核验清尾…';
+          job.snapshot.updatedAt = new Date(this.nowFn()).toISOString();
+        }
+        job.abortController?.abort();
+      }
+    }, this.stopPollIntervalMs);
+    job.stopPollTimer.unref?.();
+  }
+
+  private stopJobTimers(job: LocalRaceJob): void {
+    if (job.heartbeatTimer !== null) {
+      clearInterval(job.heartbeatTimer);
+      job.heartbeatTimer = null;
+    }
+    if (job.stopPollTimer !== null) {
+      clearInterval(job.stopPollTimer);
+      job.stopPollTimer = null;
+    }
+  }
+
+  private async finalizeJobInState(job: LocalRaceJob): Promise<void> {
+    this.localJobs.delete(job.id);
+    await this.mutateRaceState((state) => {
+      delete state.activeJobs[job.id];
+      this.prependRecentJob(state, job.snapshot);
+    });
+  }
+
+  private async pushJobSnapshotMilestone(job: LocalRaceJob): Promise<void> {
+    await this.mutateRaceState((state, nowMs) => {
+      const rec = state.activeJobs[job.id];
+      if (!rec) return;
+      const nowIso = new Date(nowMs).toISOString();
+      job.snapshot.updatedAt = nowIso;
+      rec.snapshot = cloneSnapshot(job.snapshot);
+      rec.heartbeatAt = nowIso;
+      rec.leaseExpiresAt = new Date(nowMs + this.leaseTtlMs).toISOString();
+    }).catch(() => {});
   }
 
   private jittered(minMs: number, maxMs: number): number {
@@ -695,6 +1392,7 @@ export class RaceManager {
   }
 
   private async executeRace(params: {
+    job: LocalRaceJob;
     selection: ResolvedRaceSelection;
     targetCount: number;
     accounts: PreparedAccount[];
@@ -702,13 +1400,14 @@ export class RaceManager {
     controller: AbortController;
     maxDurationMs: number;
   }): Promise<void> {
-    const { selection, targetCount, accounts, config, controller, maxDurationMs } = params;
+    const { job, selection, targetCount, accounts, config, controller, maxDurationMs } = params;
     const { signal } = controller;
     const allowDowngradedA100 = selection.specIds.includes('A100_40');
 
     const semaphores = new Map<string, AdaptiveSemaphore>();
     const pacers = new Map<string, AccountPacer>();
     const baselineByAccount = new Map<string, Set<string>>();
+    const accountMetaById = new Map<string, AccountMeta>();
 
     for (const acct of accounts) {
       const allowedCount = selection.specs.filter((s) => acct.allowedSpecs.has(s.id)).length;
@@ -723,6 +1422,7 @@ export class RaceManager {
         epoch: 0,
       });
       baselineByAccount.set(acct.meta.id, acct.baselineEndpoints);
+      accountMetaById.set(acct.meta.id, acct.meta);
     }
 
     const accountLabelById = new Map<string, string>(
@@ -739,6 +1439,8 @@ export class RaceManager {
     const accountBreatherUntil = new Map<string, number>();
     const touchedAccounts = new Set<string>();
     const keptEndpoints = new Set<string>();
+    const discardedByThisRace = new Set<string>();
+    const ambiguousPostAccounts = new Set<string>();
     const usedSessionNames = new Set<string>();
     const unreleasedEndpoints = new Set<string>();
 
@@ -752,14 +1454,14 @@ export class RaceManager {
       timedOut = true;
       controller.abort();
     }, maxDurationMs);
+    wallTimer.unref?.();
 
     const addWarning = (msg: string) => {
-      if (!this.snapshot) return;
-      if (!this.snapshot.cleanupWarnings) {
-        this.snapshot.cleanupWarnings = [];
+      if (!job.snapshot.cleanupWarnings) {
+        job.snapshot.cleanupWarnings = [];
       }
-      if (!this.snapshot.cleanupWarnings.includes(msg)) {
-        this.snapshot.cleanupWarnings.push(msg);
+      if (!job.snapshot.cleanupWarnings.includes(msg)) {
+        job.snapshot.cleanupWarnings.push(msg);
       }
     };
 
@@ -787,8 +1489,7 @@ export class RaceManager {
     };
 
     const updateActiveAccountCount = () => {
-      if (!this.snapshot) return;
-      this.snapshot.activeAccountCount = accounts.filter(
+      job.snapshot.activeAccountCount = accounts.filter(
         (a) => !retiredAccounts.has(a.meta.id)
       ).length;
     };
@@ -856,9 +1557,7 @@ export class RaceManager {
           }
           attemptEpoch = pacer.epoch;
           touchedAccounts.add(accountId);
-          if (this.snapshot) {
-            this.snapshot.totalAttempts += 1;
-          }
+          job.snapshot.totalAttempts += 1;
           result = await this.api.assignGpu(accountId, {
             accelerator: spec.accelerator,
             highMem: spec.highMem,
@@ -869,6 +1568,10 @@ export class RaceManager {
         }
 
         if (!result.ok) {
+          if (result.code === 'NETWORK_ERROR' && result.ambiguousPost !== false) {
+            ambiguousPostAccounts.add(accountId);
+          }
+
           if (signal.aborted || claimedCount >= targetCount) {
             break;
           }
@@ -878,12 +1581,10 @@ export class RaceManager {
             rateLimited412Accounts.add(accountId);
             retiredAccounts.add(accountId);
             updateActiveAccountCount();
-            if (this.snapshot) {
-              this.snapshot.statusMessage =
-                accounts.length - retiredAccounts.size > 0
-                  ? `${acct.meta.label} 达到 412 配额限流/并发上限，已自动切换其余账号…`
-                  : '可用账号均已达到 412 配额限流/并发上限';
-            }
+            job.snapshot.statusMessage =
+              accounts.length - retiredAccounts.size > 0
+                ? `${acct.meta.label} 达到 412 配额限流/并发上限，已自动切换其余账号…`
+                : '可用账号均已达到 412 配额限流/并发上限';
             break;
           }
 
@@ -891,9 +1592,7 @@ export class RaceManager {
             authErrorAccounts.add(accountId);
             retiredAccounts.add(accountId);
             updateActiveAccountCount();
-            if (this.snapshot) {
-              this.snapshot.statusMessage = `${acct.meta.label} 授权失效，已跳过并继续其余账号…`;
-            }
+            job.snapshot.statusMessage = `${acct.meta.label} 授权失效，已跳过并继续其余账号…`;
             break;
           }
 
@@ -906,8 +1605,8 @@ export class RaceManager {
               notEntitledAccounts.add(accountId);
               retiredAccounts.add(accountId);
               updateActiveAccountCount();
-              if (this.snapshot && !signal.aborted) {
-                this.snapshot.statusMessage =
+              if (!signal.aborted) {
+                job.snapshot.statusMessage =
                   accounts.length - retiredAccounts.size > 0
                     ? `${acct.meta.label} 无权使用该卡型，已自动切换其余账号…`
                     : `可用账号均无权使用该卡型 (${selection.label})`;
@@ -950,8 +1649,8 @@ export class RaceManager {
             laneCooldownUntil.set(laneKey, Math.max(existingLaneCd, ts + cooldownMs));
             const existingBreather = accountBreatherUntil.get(accountId) ?? 0;
             accountBreatherUntil.set(accountId, Math.max(existingBreather, ts + this.account429BreatherMs));
-            if (this.snapshot && !signal.aborted) {
-              this.snapshot.statusMessage = '部分通道触发限流，已自动调速并保持高强度重抢…';
+            if (!signal.aborted) {
+              job.snapshot.statusMessage = '部分通道触发限流，已自动调速并保持高强度重抢…';
             }
             continue;
           }
@@ -964,8 +1663,8 @@ export class RaceManager {
               Math.min(8000, Math.round(netMin * Math.max(1, pacer.paceMultiplier))),
               Math.min(12000, Math.round(netMax * Math.max(1, pacer.paceMultiplier)))
             );
-            if (this.snapshot && !signal.aborted) {
-              this.snapshot.statusMessage = '检测到代理或网络异常，已自动退避重试…';
+            if (!signal.aborted) {
+              job.snapshot.statusMessage = '检测到代理或网络异常，已自动退避重试…';
             }
             await this.sleepFn(netDelay, signal);
             continue;
@@ -1001,6 +1700,7 @@ export class RaceManager {
         recordCleanOutcome(accountId, attemptEpoch);
 
         if (signal.aborted || claimedCount >= targetCount) {
+          discardedByThisRace.add(result.endpoint);
           await releaseExtraEndpoint(accountId, result.endpoint, '多余并发');
           break;
         }
@@ -1016,15 +1716,17 @@ export class RaceManager {
         );
 
         if (verified.aborted || signal.aborted || claimedCount >= targetCount) {
+          discardedByThisRace.add(result.endpoint);
           await releaseExtraEndpoint(accountId, result.endpoint, '多余并发');
           break;
         }
 
         if (!verified.accepted) {
+          discardedByThisRace.add(result.endpoint);
           const released = await releaseExtraEndpoint(accountId, result.endpoint, '降级');
           laneCooldownUntil.set(laneKey, this.nowFn() + this.downgradeCooldownMs);
-          if (this.snapshot && !signal.aborted) {
-            this.snapshot.statusMessage = released
+          if (!signal.aborted) {
+            job.snapshot.statusMessage = released
               ? `检测到 ${spec.accelerator} 仅分配 ${verified.vramGb}G（降级卡），已自动退回并重抢…`
               : `检测到 ${spec.accelerator} 仅分配 ${verified.vramGb}G（降级卡），退回失败已记入告警，继续重抢…`;
           }
@@ -1033,6 +1735,7 @@ export class RaceManager {
 
         // Synchronous atomic reservation guard before async disk I/O
         if (signal.aborted || claimedCount >= targetCount) {
+          discardedByThisRace.add(result.endpoint);
           await releaseExtraEndpoint(accountId, result.endpoint, '多余并发');
           break;
         }
@@ -1061,6 +1764,11 @@ export class RaceManager {
           );
         }
 
+        const reservedFor = job.reserveForOwner && job.owner ? job.owner : undefined;
+        const reservedUntil = reservedFor
+          ? new Date(this.nowFn() + this.reservationTtlMs).toISOString()
+          : undefined;
+
         const persistTask = persistChain.then(async () => {
           try {
             await this.store.registerReadyCard({
@@ -1071,6 +1779,7 @@ export class RaceManager {
               machineShape: result.machineShape,
               vramGb: resolvedVram,
               note: cardNote,
+              ...(reservedFor && reservedUntil ? { reservedFor, reservedUntil } : {}),
             });
             void this.keepAlive?.onLeaseUpdated({
               endpoint: result.endpoint,
@@ -1110,17 +1819,17 @@ export class RaceManager {
           accelerator: result.accelerator,
           machineShape: result.machineShape,
           vramGb: resolvedVram,
+          ...(reservedFor && reservedUntil ? { reservedFor, reservedUntil } : {}),
         };
 
-        if (this.snapshot) {
-          this.snapshot.wonCards.push(card);
-          this.snapshot.wonCount = this.snapshot.wonCards.length;
-          this.snapshot.statusMessage =
-            this.snapshot.wonCount < targetCount
-              ? `已到位 ${this.snapshot.wonCount}/${targetCount} 张，继续全速抢剩余卡…`
-              : '已抢齐目标卡数，正在清退多余并发占位…';
-        }
+        job.snapshot.wonCards.push(card);
+        job.snapshot.wonCount = job.snapshot.wonCards.length;
+        job.snapshot.statusMessage =
+          job.snapshot.wonCount < targetCount
+            ? `已到位 ${job.snapshot.wonCount}/${targetCount} 张，继续全速抢剩余卡…`
+            : '已抢齐目标卡数，正在清退多余并发占位…';
         this.cache?.invalidateAll();
+        await this.pushJobSnapshotMilestone(job);
 
         if (claimedCount >= targetCount) {
           break;
@@ -1147,16 +1856,16 @@ export class RaceManager {
       clearTimeout(wallTimer);
     }
 
-    // Double-pass orphan cleanup across all touched accounts
-    if (this.snapshot) {
-      this.snapshot.status = 'cleaning';
-      this.snapshot.statusMessage = '正在双轮核验清尾…';
-    }
+    // Double-pass orphan cleanup across all touched accounts (with anti-friendly-fire guards)
+    job.snapshot.status = 'cleaning';
+    job.snapshot.statusMessage = '正在双轮核验清尾…';
+    await this.pushJobSnapshotMilestone(job);
 
     for (let pass = 0; pass < 2; pass += 1) {
       if (pass > 0 && this.cleanupSecondPassDelayMs > 0) {
         await this.sleepFn(this.cleanupSecondPassDelayMs);
       }
+      const latestLeases = await this.store.getLeases().catch(() => ({}));
       for (const accountId of touchedAccounts) {
         let active;
         try {
@@ -1171,9 +1880,29 @@ export class RaceManager {
           continue;
         }
         const baseline = baselineByAccount.get(accountId) ?? new Set<string>();
+        const meta = accountMetaById.get(accountId);
+        const legacyMap = meta?.legacySessionsPath ? readLegacySessionMap(meta.legacySessionsPath) : {};
+
         for (const item of active) {
-          if (!baseline.has(item.endpoint) && !keptEndpoints.has(item.endpoint)) {
+          if (baseline.has(item.endpoint) || keptEndpoints.has(item.endpoint)) {
+            continue;
+          }
+          if (discardedByThisRace.has(item.endpoint)) {
             await releaseExtraEndpoint(accountId, item.endpoint, '残留');
+            continue;
+          }
+          if (item.endpoint in latestLeases || item.endpoint in legacyMap) {
+            continue;
+          }
+          if (ambiguousPostAccounts.has(accountId)) {
+            await releaseExtraEndpoint(accountId, item.endpoint, '超时残留');
+            continue;
+          }
+          if (pass === 1) {
+            const label = accountLabelById.get(accountId) ?? accountId;
+            addWarning(
+              `检测到账号 ${label} 出现非本轮分配的外部显卡 ${item.endpoint}，已保护未自动关停，请在面板核查`
+            );
           }
         }
       }
@@ -1212,38 +1941,38 @@ export class RaceManager {
       return '可用账号均暂不可用';
     };
 
-    if (this.snapshot) {
-      const wonCount = this.snapshot.wonCards.length;
-      if (wonCount >= targetCount) {
-        this.snapshot.status = 'completed';
-        this.snapshot.statusMessage = `已抢到 ${wonCount} 张待用卡，Agent 可直接发现使用`;
-      } else if (this.userStopped) {
-        this.snapshot.status = 'stopped';
-        this.snapshot.statusMessage =
-          wonCount > 0 ? `已停止抢卡（已保留 ${wonCount} 张待用卡）` : '已停止抢卡';
-      } else if (timedOut) {
-        this.snapshot.status = wonCount > 0 ? 'completed' : 'failed';
-        this.snapshot.statusMessage =
-          wonCount > 0
-            ? `已达最长等待时间，已保留 ${wonCount} 张待用卡`
-            : networkErrorCount > 0 && networkErrorCount >= Math.max(1, this.snapshot.totalAttempts * 0.5)
-              ? '等待超时（期间持续出现网络异常，请检查代理连接）'
-              : '等待超时暂未有卡，请稍后再试';
-      } else {
-        this.snapshot.status = wonCount > 0 ? 'completed' : 'failed';
-        const reason = buildExhaustedReason();
-        this.snapshot.statusMessage =
-          wonCount > 0 ? `已保留 ${wonCount} 张待用卡（${reason}）` : reason;
-      }
-
-      if (unreleasedEndpoints.size > 0) {
-        this.snapshot.statusMessage += `（⚠️ ${unreleasedEndpoints.size} 张多余卡未能自动释放，请在面板核查停机）`;
-      } else if (cleanupListFailedCount > 0) {
-        this.snapshot.statusMessage += `（⚠️ ${cleanupListFailedCount} 个账号清尾核验失败，请在面板确认无残留卡）`;
-      }
-
-      this.snapshot.finishedAt = new Date(this.nowFn()).toISOString();
+    const wonCount = job.snapshot.wonCards.length;
+    if (wonCount >= targetCount) {
+      job.snapshot.status = 'completed';
+      job.snapshot.statusMessage = `已抢到 ${wonCount} 张待用卡，Agent 可直接发现使用`;
+    } else if (job.userStopped) {
+      job.snapshot.status = 'stopped';
+      job.snapshot.statusMessage =
+        wonCount > 0 ? `已停止抢卡（已保留 ${wonCount} 张待用卡）` : '已停止抢卡';
+    } else if (timedOut) {
+      job.snapshot.status = wonCount > 0 ? 'completed' : 'failed';
+      job.snapshot.statusMessage =
+        wonCount > 0
+          ? `已达最长等待时间，已保留 ${wonCount} 张待用卡`
+          : networkErrorCount > 0 && networkErrorCount >= Math.max(1, job.snapshot.totalAttempts * 0.5)
+            ? '等待超时（期间持续出现网络异常，请检查代理连接）'
+            : '等待超时暂未有卡，请稍后再试';
+    } else {
+      job.snapshot.status = wonCount > 0 ? 'completed' : 'failed';
+      const reason = buildExhaustedReason();
+      job.snapshot.statusMessage =
+        wonCount > 0 ? `已保留 ${wonCount} 张待用卡（${reason}）` : reason;
     }
+
+    if (unreleasedEndpoints.size > 0) {
+      job.snapshot.statusMessage += `（⚠️ ${unreleasedEndpoints.size} 张多余卡未能自动释放，请在面板核查停机）`;
+    } else if (cleanupListFailedCount > 0) {
+      job.snapshot.statusMessage += `（⚠️ ${cleanupListFailedCount} 个账号清尾核验失败，请在面板确认无残留卡）`;
+    }
+
+    const finishedIso = new Date(this.nowFn()).toISOString();
+    job.snapshot.finishedAt = finishedIso;
+    job.snapshot.updatedAt = finishedIso;
 
     this.cache?.invalidateAll();
   }

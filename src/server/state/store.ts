@@ -3,6 +3,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import type { ProxyNodeConfig, ProxyPoolStrategy } from '../net/proxy-pool.js';
+import { withFileLock } from './file-lock.js';
 import {
   addManualCreditBatch,
   applyBalanceObservation,
@@ -65,6 +66,8 @@ export interface LeaseEntry {
   snoozeUntil?: string | null;
   keepAliveEnabled?: boolean;
   readySince?: string;
+  reservedFor?: string;
+  reservedUntil?: string;
   createdAt?: string;
   updatedAt: string;
 }
@@ -638,6 +641,8 @@ export class PluginStore {
   readonly leasesPath: string;
   readonly ledgerPath: string;
   readonly tasksPath: string;
+  readonly raceStatePath: string;
+  readonly locksDir: string;
   private initPromise: Promise<void> | null = null;
   private readonly domainLocks = new Map<string, Promise<void>>();
 
@@ -648,9 +653,11 @@ export class PluginStore {
     this.leasesPath = path.join(dataDir, 'leases.json');
     this.ledgerPath = path.join(dataDir, 'balance-ledger.json');
     this.tasksPath = path.join(dataDir, 'tasks.json');
+    this.raceStatePath = path.join(dataDir, 'race-state.json');
+    this.locksDir = path.join(dataDir, '.locks');
   }
 
-  private async withDomainLock<T>(domain: string, fn: () => Promise<T>): Promise<T> {
+  async withDomainLock<T>(domain: string, fn: () => Promise<T>): Promise<T> {
     const prev = this.domainLocks.get(domain) ?? Promise.resolve();
     let release!: () => void;
     const current = new Promise<void>((resolve) => {
@@ -661,7 +668,9 @@ export class PluginStore {
 
     await prev;
     try {
-      return await fn();
+      const lockFileName = `${sanitizeId(domain)}.lock`;
+      const lockPath = path.join(this.locksDir, lockFileName);
+      return await withFileLock(lockPath, domain, fn);
     } finally {
       release();
       if (this.domainLocks.get(domain) === tail) {
@@ -674,6 +683,7 @@ export class PluginStore {
     if (this.initPromise) return this.initPromise;
     this.initPromise = (async () => {
       fs.mkdirSync(this.accountsDir, { recursive: true });
+      fs.mkdirSync(this.locksDir, { recursive: true });
       if (!fs.existsSync(this.configPath)) {
         const envProxy =
           (process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy || '').trim();
@@ -921,6 +931,14 @@ export class PluginStore {
     return summarizeExpiringBatch(ledger[safeId], nowMs);
   }
 
+  readRaceStateSync<T>(): T | null {
+    return readJsonSafe<T>(this.raceStatePath);
+  }
+
+  writeRaceState(state: unknown): void {
+    writeJsonAtomic(this.raceStatePath, state);
+  }
+
   async getLeases(): Promise<Record<string, LeaseEntry>> {
     await this.ensureInitialized();
     return readJsonSafe<Record<string, LeaseEntry>>(this.leasesPath) || {};
@@ -945,6 +963,8 @@ export class PluginStore {
           updatedAt: now,
         };
         delete entry.readySince;
+        delete entry.reservedFor;
+        delete entry.reservedUntil;
         if (existing?.state === 'ready') {
           delete entry.snoozeUntil;
         }
@@ -963,13 +983,17 @@ export class PluginStore {
     machineShape: 'High-RAM' | 'Standard';
     vramGb?: number | null;
     note?: string;
+    reservedFor?: string;
+    reservedUntil?: string;
   }): Promise<LeaseEntry> {
     return this.withDomainLock('leases', async () => {
       const leases = await this.getLeases();
       const existing = leases[params.endpoint];
       const now = new Date().toISOString();
+      const cleanReservedFor = params.reservedFor?.trim();
+      const hasReservation = Boolean(cleanReservedFor && params.reservedUntil);
       const entry: LeaseEntry = {
-        owner: '待用 · 等待 Agent 认领',
+        owner: hasReservation ? `待用 · 预留给 ${cleanReservedFor}` : '待用 · 等待 Agent 认领',
         note: params.note ?? '手动抢卡待用',
         state: 'ready',
         sessionName: params.sessionName,
@@ -981,6 +1005,9 @@ export class PluginStore {
           ? { keepAliveEnabled: existing.keepAliveEnabled }
           : {}),
         readySince: now,
+        ...(hasReservation
+          ? { reservedFor: cleanReservedFor, reservedUntil: params.reservedUntil }
+          : {}),
         createdAt: existing?.createdAt || now,
         updatedAt: now,
       };
@@ -1012,6 +1039,8 @@ export class PluginStore {
       };
       delete entry.snoozeUntil;
       delete entry.readySince;
+      delete entry.reservedFor;
+      delete entry.reservedUntil;
       leases[endpoint] = entry;
       writeJsonAtomic(this.leasesPath, leases);
       return entry;
@@ -1022,7 +1051,8 @@ export class PluginStore {
     endpoint: string,
     owner: string,
     note?: string,
-    fallbackMeta?: Partial<Pick<LeaseEntry, 'sessionName' | 'accountId' | 'accelerator' | 'machineShape' | 'vramGb'>>
+    fallbackMeta?: Partial<Pick<LeaseEntry, 'sessionName' | 'accountId' | 'accelerator' | 'machineShape' | 'vramGb'>>,
+    nowMs = Date.now()
   ): Promise<LeaseEntry> {
     return this.withDomainLock('leases', async () => {
       const leases = await this.getLeases();
@@ -1030,8 +1060,17 @@ export class PluginStore {
       if (existing?.state === 'in_use') {
         throw new Error(`卡 ${endpoint} 已被 ${existing.owner} 认领`);
       }
-      const now = new Date().toISOString();
       const cleanOwner = owner.trim() || 'agent';
+      if (existing?.reservedFor && existing?.reservedUntil) {
+        const resMs = Date.parse(existing.reservedUntil);
+        if (Number.isFinite(resMs) && resMs > nowMs && existing.reservedFor !== cleanOwner) {
+          const remainSec = Math.max(1, Math.ceil((resMs - nowMs) / 1000));
+          throw new Error(
+            `卡 ${endpoint} 正为「${existing.reservedFor}」预留中（剩余约 ${remainSec}s），请勿截胡或等待预留过期`
+          );
+        }
+      }
+      const now = new Date(nowMs).toISOString();
       const entry: LeaseEntry = {
         ...(fallbackMeta || {}),
         ...(existing || {}),
@@ -1043,6 +1082,8 @@ export class PluginStore {
       };
       delete entry.snoozeUntil;
       delete entry.readySince;
+      delete entry.reservedFor;
+      delete entry.reservedUntil;
       leases[endpoint] = entry;
       writeJsonAtomic(this.leasesPath, leases);
       return entry;
@@ -1063,6 +1104,8 @@ export class PluginStore {
         updatedAt: now,
       };
       delete entry.snoozeUntil;
+      delete entry.reservedFor;
+      delete entry.reservedUntil;
       leases[endpoint] = entry;
       writeJsonAtomic(this.leasesPath, leases);
       return entry;
