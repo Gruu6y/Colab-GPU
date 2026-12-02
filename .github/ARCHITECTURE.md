@@ -10,7 +10,7 @@ Dependencies flow strictly downward from interface boundaries to persistence & t
 L4  UI Console        src/ui/* (App.tsx, components/, lib/mcp-client.ts, theme.css)
                       └─ communicates exclusively via MCP App bridge (App -> Server tools)
 L3  MCP Tool Layer    src/server/index.ts, src/server/tools/{agent-tools.ts, app-tools.ts, dashboard.ts}
-                      └─ dual-visibility boundary: 10 colab_* (model) vs 19 app_* (app-only)
+                      └─ dual-visibility boundary: 13 colab_* (model) vs 21 app_* (app-only)
 L2  Orchestration     src/server/colab/{api.ts, auth.ts, racer.ts, runtime.ts}
                       └─ OAuth PKCE, AIMD concurrent racer, runtime resource/keepalive probing
 L1  State & Watchdog  src/server/state/{store.ts, dashboard-cache.ts, balance-ledger.ts, legacy-sync.ts}
@@ -23,7 +23,7 @@ No `L0` or `L1` module may import `L3` tools or `src/ui/`. No `src/ui/` file may
 
 ## 2. Core Engineering Invariants
 
-1. **Dual-Visibility Tool Separation**: Account removal, OAuth initiation, raw proxy edits, and manual stop/race controls remain registered with `_meta: { ui: { visibility: ['app'] } }`.
+1. **Dual-Visibility Tool Separation**: Account removal, OAuth initiation, raw proxy edits, plugin self-updates, and manual Sidecar controls remain registered with `_meta: { ui: { visibility: ['app'] } }`. Agent-accessible async racing (`colab_race_start` / `colab_race_status` / `colab_race_stop`) shares the same `RaceManager` singleton and enforces explicit `userConfirmed: true`, explicit GPU spec selection, a max cap of `4` cards per race, and a `30–900s` duration ceiling.
 2. **Plugin Identity & User-Data Isolation**: `plugin.json` `name` remains `"agy-colab"`, while credentials, leases, balance batches, snoozes, and tasks live solely inside `${PLUGIN_DATA}` (`~/.gemini/antigravity/plugin_data/agy-colab`).
 3. **Domain-Locked Concurrency**: All mutations in `PluginStore` go through `withDomainLock(domain, ...)`. `claimReadyCard` is atomic.
 4. **Zero Credential Leaks**: Proxy credentials are scrubbed via `maskProxyUrl` / `scrubProxyCredentialsFromText`; runtime `proxyToken` and OAuth `refresh_token` are never persisted into Task Pool summaries or status notes.

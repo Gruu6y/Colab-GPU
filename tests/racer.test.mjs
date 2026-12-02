@@ -18,8 +18,10 @@ test.before(async () => {
   const specs = [
     { src: 'src/server/colab/api.ts', out: 'api.mjs' },
     { src: 'src/server/state/store.ts', out: 'store.mjs' },
+    { src: 'src/server/state/dashboard-cache.ts', out: 'dashboard-cache.mjs' },
     { src: 'src/server/state/legacy-sync.ts', out: 'legacy-sync.mjs' },
     { src: 'src/server/colab/racer.ts', out: 'racer.mjs' },
+    { src: 'src/server/tools/agent-tools.ts', out: 'agent-tools.mjs' },
   ];
 
   for (const spec of specs) {
@@ -1158,7 +1160,329 @@ test('RaceManager A100_80 marks vramGb=null with warning when all 3 VRAM probes 
   }
 });
 
-test('Built dist/server.mjs exposes app_race_* (with specs schema) and agent ready-card tools', async () => {
+test('RaceManager.start honors per-job maxDurationMs override bounded by manager ceiling', async () => {
+  const { store: storeMod, racer } = mods;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-race-maxdur-'));
+  try {
+    const store = new storeMod.PluginStore(tmpDir);
+    await store.ensureInitialized();
+    await store.saveAccount(
+      {
+        id: 'acct-dur',
+        label: 'DurAcct',
+        email: 'dur@example.com',
+        source: 'oauth',
+        createdAt: new Date().toISOString(),
+      },
+      makeCreds('dur')
+    );
+
+    const api = {
+      async getCcuInfo() {
+        return {
+          currentBalance: 100,
+          consumptionRateHourly: 0,
+          assignmentsCount: 0,
+          eligibleGpus: ['L4'],
+        };
+      },
+      async listAssignments() {
+        return [];
+      },
+      async assignGpu() {
+        return { ok: false, code: 'NO_CAPACITY', message: 'busy' };
+      },
+      async stopAndVerify() {
+        return { stopped: true, remainingCount: 0 };
+      },
+    };
+
+    const manager = new racer.RaceManager(store, api, undefined, {
+      sleepFn: fastSleep,
+      randomFn: () => 0.5,
+      noCapacityDelayRangeMs: [5, 10],
+      cleanupSecondPassDelayMs: 0,
+      launchStaggerMaxMs: 0,
+      maxDurationMs: 60000,
+    });
+
+    const startSnap = await manager.start({ specs: ['L4'], count: 1, maxDurationMs: 40 });
+    assert.equal(startSnap.status, 'running');
+
+    const deadline = Date.now() + 2000;
+    while (manager.isRunning() && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    const endSnap = manager.getSnapshot();
+    assert.equal(endSnap?.status, 'failed');
+    assert.match(endSnap?.statusMessage || '', /等待超时/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Agent colab_race_* tools enforce confirmation, explicit specs, caps, pure-async lifecycle, claim handoff, and credential scrubbing', async () => {
+  const { store: storeMod, racer: racerMod, 'agent-tools': agentToolsMod, 'dashboard-cache': cacheMod } = mods;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-agent-race-'));
+  try {
+    const store = new storeMod.PluginStore(tmpDir);
+    await store.ensureInitialized();
+    await store.saveAccount(
+      {
+        id: 'acct-agent-1',
+        label: 'AgentPool1',
+        email: 'pool1@example.com',
+        source: 'oauth',
+        createdAt: new Date().toISOString(),
+      },
+      makeCreds('agent1')
+    );
+
+    const liveAssignments = [];
+    let allowAssignSuccess = false;
+    let assignGateResolve = null;
+    let assignCalls = 0;
+
+    const mockApi = {
+      async getCcuInfo() {
+        return {
+          currentBalance: 400,
+          consumptionRateHourly: 0,
+          assignmentsCount: liveAssignments.length,
+          eligibleGpus: ['L4', 'G4'],
+        };
+      },
+      async listAssignments() {
+        return [...liveAssignments];
+      },
+      async assignGpu(_accountId, opts) {
+        assignCalls += 1;
+        if (!allowAssignSuccess) {
+          if (assignGateResolve) {
+            assignGateResolve();
+            assignGateResolve = null;
+          }
+          return { ok: false, code: 'NO_CAPACITY', message: 'no capacity yet' };
+        }
+        const endpoint = `m-s-agent-${assignCalls}`;
+        const item = {
+          endpoint,
+          accelerator: opts.accelerator,
+          shape: opts.highMem ? 1 : 0,
+          runtimeProxyInfo: {
+            url: `https://8080-${endpoint}.prod.r.colab.dev`,
+            token: `secret-proxy-token-${assignCalls}`,
+            tokenExpiresInSeconds: 3600,
+          },
+        };
+        liveAssignments.push(item);
+        return {
+          ok: true,
+          endpoint,
+          accelerator: opts.accelerator,
+          machineShape: opts.highMem ? 'High-RAM' : 'Standard',
+          runtimeProxyInfo: item.runtimeProxyInfo,
+        };
+      },
+      async stopAndVerify(_accountId, endpoint) {
+        const idx = liveAssignments.findIndex((a) => a.endpoint === endpoint);
+        if (idx >= 0) liveAssignments.splice(idx, 1);
+        return { stopped: true, remainingCount: liveAssignments.length };
+      },
+    };
+
+    const cache = new cacheMod.DashboardCache();
+    const raceManager = new racerMod.RaceManager(store, mockApi, cache, {
+      sleepFn: fastSleep,
+      randomFn: () => 0.5,
+      noCapacityDelayRangeMs: [5, 10],
+      cleanupSecondPassDelayMs: 0,
+      launchStaggerMaxMs: 0,
+    });
+
+    const tools = new Map();
+    const mockServer = {
+      registerTool(name, cfg, handler) {
+        tools.set(name, { cfg, handler });
+      },
+    };
+    agentToolsMod.registerAgentTools(
+      mockServer,
+      'ui://agy-colab/panel.html',
+      store,
+      { invalidateToken() {} },
+      mockApi,
+      cache,
+      raceManager,
+      'test-build'
+    );
+
+    const raceStart = tools.get('colab_race_start').handler;
+    const raceStatus = tools.get('colab_race_status').handler;
+    const raceStop = tools.get('colab_race_stop').handler;
+    const statusTool = tools.get('colab_status').handler;
+    const claimTool = tools.get('colab_claim_card').handler;
+
+    // 1. Idle status & idempotent stop
+    const idleSt = await raceStatus({});
+    assert.equal(idleSt.structuredContent.active, false);
+    assert.equal(idleSt.structuredContent.race, null);
+
+    const idleStop = await raceStop({});
+    assert.equal(idleStop.structuredContent.active, false);
+    assert.equal(idleStop.structuredContent.stopped, false);
+
+    // 2. Confirmation, explicit specs, and upper-limit guardrails
+    await assert.rejects(
+      () => raceStart({ specs: ['L4'], count: 1, userConfirmed: false }),
+      /userConfirmed: true/
+    );
+    await assert.rejects(
+      () => raceStart({ userConfirmed: true }),
+      /请明确指定 specs/
+    );
+    await assert.rejects(
+      () => raceStart({ specs: ['L4'], count: 5, userConfirmed: true }),
+      /1~4/
+    );
+    await assert.rejects(
+      () => raceStart({ specs: ['L4'], count: 0, userConfirmed: true }),
+      /1~4/
+    );
+    await assert.rejects(
+      () => raceStart({ specs: ['L4'], count: 1, maxDurationSec: 29, userConfirmed: true }),
+      /30~900/
+    );
+    await assert.rejects(
+      () => raceStart({ specs: ['L4'], count: 1, maxDurationSec: 901, userConfirmed: true }),
+      /30~900/
+    );
+
+    // 3. Pure async start returns immediately while race runs in background
+    const firstAttemptSeen = new Promise((resolve) => {
+      assignGateResolve = resolve;
+    });
+    const started = await raceStart({
+      specs: ['L4'],
+      count: 1,
+      maxDurationSec: 120,
+      userConfirmed: true,
+    });
+    assert.equal(started.structuredContent.active, true);
+    assert.equal(started.structuredContent.race.status, 'running');
+    assert.equal(started.structuredContent.limits.maxCount, 4);
+    assert.equal(started.structuredContent.limits.appliedDurationSec, 120);
+
+    await firstAttemptSeen;
+
+    // Second concurrent start must be blocked while active
+    await assert.rejects(
+      () => raceStart({ specs: ['L4'], count: 1, userConfirmed: true }),
+      /已有抢卡任务运行中/
+    );
+
+    // colab_status reflects active race
+    const dashStatus = await statusTool({});
+    assert.equal(dashStatus.structuredContent.activeRace?.status, 'running');
+    assert.match(dashStatus.content[0].text, /Active GPU race:/);
+
+    // Allow allocation to succeed and poll colab_race_status until complete
+    allowAssignSuccess = true;
+    const winDeadline = Date.now() + 3000;
+    let finalPoll = await raceStatus({});
+    while (finalPoll.structuredContent.active && Date.now() < winDeadline) {
+      await new Promise((r) => setTimeout(r, 15));
+      finalPoll = await raceStatus({});
+    }
+    assert.equal(finalPoll.structuredContent.active, false);
+    assert.equal(finalPoll.structuredContent.race.status, 'completed');
+    assert.equal(finalPoll.structuredContent.race.wonCards.length, 1);
+    const won = finalPoll.structuredContent.race.wonCards[0];
+    assert.ok(
+      !JSON.stringify(finalPoll).includes('secret-proxy-token'),
+      'colab_race_status must never expose raw proxyToken before atomic claim'
+    );
+
+    // Claim won READY card atomically
+    const claimed = await claimTool({ endpoint: won.endpoint, owner: 'agent-race-test' });
+    assert.equal(claimed.structuredContent.card.endpoint, won.endpoint);
+    assert.ok(claimed.structuredContent.card.proxyToken.startsWith('secret-proxy-token-'));
+
+    // 4. Start another async race and abort via colab_race_stop
+    allowAssignSuccess = false;
+    const secondAttemptSeen = new Promise((resolve) => {
+      assignGateResolve = resolve;
+    });
+    const started2 = await raceStart({ minVramGb: 24, count: 1, userConfirmed: true });
+    assert.equal(started2.structuredContent.active, true);
+    assert.equal(started2.structuredContent.limits.appliedDurationSec, 300);
+    await secondAttemptSeen;
+
+    const stoppedRes = await raceStop({});
+    assert.equal(stoppedRes.structuredContent.stopped, true);
+    assert.equal(stoppedRes.structuredContent.active, false);
+    assert.equal(stoppedRes.structuredContent.race.status, 'stopped');
+
+    // 5. Proxy credential scrubbing on race errors & warnings
+    const leakyRacer = {
+      getSnapshot() {
+        return {
+          id: 'race-leak',
+          status: 'failed',
+          minVramGb: 24,
+          selectedSpecs: ['L4'],
+          tierLabel: 'L4',
+          targetCount: 1,
+          wonCount: 0,
+          wonCards: [],
+          startedAt: new Date().toISOString(),
+          finishedAt: new Date().toISOString(),
+          totalAttempts: 1,
+          activeAccountCount: 0,
+          statusMessage: 'proxy error via http://alice:topSecretPass88@127.0.0.1:7897',
+          cleanupWarnings: ['failed http://bob:anotherSecret77@10.0.0.1:8080'],
+        };
+      },
+      isRunning() {
+        return false;
+      },
+      async start() {
+        throw new Error('connect failed http://carol:errPass66@127.0.0.1:7897');
+      },
+      async stop() {
+        return null;
+      },
+    };
+    const leakyTools = new Map();
+    agentToolsMod.registerAgentTools(
+      { registerTool(name, cfg, handler) { leakyTools.set(name, { cfg, handler }); } },
+      'ui://agy-colab/panel.html',
+      store,
+      { invalidateToken() {} },
+      mockApi,
+      cache,
+      leakyRacer,
+      'test-build'
+    );
+    const scrubbedStatus = await leakyTools.get('colab_race_status').handler({});
+    const statusJson = JSON.stringify(scrubbedStatus);
+    assert.ok(!statusJson.includes('topSecretPass88'), 'statusMessage must scrub proxy password');
+    assert.ok(!statusJson.includes('anotherSecret77'), 'cleanupWarnings must scrub proxy password');
+
+    await assert.rejects(
+      () => leakyTools.get('colab_race_start').handler({ specs: ['L4'], userConfirmed: true }),
+      (err) => {
+        assert.ok(!String(err?.message || '').includes('errPass66'), 'thrown start error must scrub proxy password');
+        return true;
+      }
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Built dist/server.mjs exposes app_race_* (app-only) and colab_race_* (model-visible with confirmation & caps)', async () => {
   const serverEntry = path.join(repoRoot, 'dist', 'server.mjs');
   if (!fs.existsSync(serverEntry)) {
     return;
@@ -1233,9 +1557,99 @@ test('Built dist/server.mjs exposes app_race_* (with specs schema) and agent rea
     assert.equal(startErrRes.isError, true);
     assert.ok(String(startErrRes.content?.[0]?.text || '').includes('账号池为空'));
 
-    for (const agentTool of ['colab_discover_ready_cards', 'colab_claim_card', 'colab_release_card']) {
+    for (const agentTool of [
+      'colab_discover_ready_cards',
+      'colab_claim_card',
+      'colab_release_card',
+      'colab_race_start',
+      'colab_race_status',
+      'colab_race_stop',
+    ]) {
       assert.ok(byName[agentTool], `${agentTool} must be registered`);
+      assert.equal(
+        byName[agentTool]._meta?.ui?.visibility,
+        undefined,
+        `${agentTool} must be model-visible`
+      );
     }
+
+    const raceStartSchema = byName.colab_race_start.inputSchema;
+    assert.ok(raceStartSchema?.properties?.specs, 'colab_race_start must expose specs');
+    assert.ok(raceStartSchema?.properties?.userConfirmed, 'colab_race_start must expose userConfirmed');
+    assert.ok(
+      Array.isArray(raceStartSchema?.required) && raceStartSchema.required.includes('userConfirmed'),
+      'colab_race_start must require userConfirmed'
+    );
+    assert.equal(raceStartSchema?.properties?.count?.maximum, 4, 'colab_race_start count cap must be 4');
+    assert.equal(raceStartSchema?.properties?.maxDurationSec?.minimum, 30);
+    assert.equal(raceStartSchema?.properties?.maxDurationSec?.maximum, 900);
+
+    // Confirmation guardrail over real MCP stdio
+    const unconfirmedRes = await request('tools/call', {
+      name: 'colab_race_start',
+      arguments: { specs: ['L4'], count: 1, userConfirmed: false },
+    });
+    assert.equal(unconfirmedRes.isError, true);
+    assert.ok(String(unconfirmedRes.content?.[0]?.text || '').includes('userConfirmed: true'));
+
+    // Count upper-limit guardrail enforced by MCP schema
+    let rejectedHighCount = false;
+    try {
+      const highCountRes = await request('tools/call', {
+        name: 'colab_race_start',
+        arguments: { specs: ['L4'], count: 5, userConfirmed: true },
+      });
+      rejectedHighCount = Boolean(highCountRes?.isError);
+    } catch {
+      rejectedHighCount = true;
+    }
+    assert.equal(rejectedHighCount, true, 'colab_race_start must reject count > 4');
+
+    // Duration upper-limit guardrail enforced by MCP schema
+    let rejectedLongDur = false;
+    try {
+      const longDurRes = await request('tools/call', {
+        name: 'colab_race_start',
+        arguments: { specs: ['L4'], count: 1, maxDurationSec: 901, userConfirmed: true },
+      });
+      rejectedLongDur = Boolean(longDurRes?.isError);
+    } catch {
+      rejectedLongDur = true;
+    }
+    assert.equal(rejectedLongDur, true, 'colab_race_start must reject maxDurationSec > 900');
+
+    // Explicit spec requirement
+    const noSpecRes = await request('tools/call', {
+      name: 'colab_race_start',
+      arguments: { count: 1, userConfirmed: true },
+    });
+    assert.equal(noSpecRes.isError, true);
+    assert.ok(String(noSpecRes.content?.[0]?.text || '').includes('请明确指定 specs'));
+
+    // Valid confirmed request reaches RaceManager on empty store
+    const confirmedEmptyRes = await request('tools/call', {
+      name: 'colab_race_start',
+      arguments: { specs: ['G4'], count: 2, userConfirmed: true },
+    });
+    assert.equal(confirmedEmptyRes.isError, true);
+    assert.ok(String(confirmedEmptyRes.content?.[0]?.text || '').includes('账号池为空'));
+
+    // Idle colab_race_status & colab_race_stop over MCP stdio
+    const statusIdleRes = await request('tools/call', {
+      name: 'colab_race_status',
+      arguments: {},
+    });
+    assert.ok(!statusIdleRes.isError);
+    assert.equal(statusIdleRes.structuredContent.active, false);
+    assert.equal(statusIdleRes.structuredContent.race, null);
+
+    const stopIdleRes = await request('tools/call', {
+      name: 'colab_race_stop',
+      arguments: {},
+    });
+    assert.ok(!stopIdleRes.isError);
+    assert.equal(stopIdleRes.structuredContent.active, false);
+    assert.equal(stopIdleRes.structuredContent.stopped, false);
 
     const discoverRes = await request('tools/call', {
       name: 'colab_discover_ready_cards',

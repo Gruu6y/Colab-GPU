@@ -4,12 +4,66 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { ColabApiClient, RefreshedProxyToken } from '../colab/api.js';
 import type { AuthManager } from '../colab/auth.js';
-import type { RaceManager } from '../colab/racer.js';
+import type { RaceJobSnapshot, RaceManager } from '../colab/racer.js';
+import { scrubProxyCredentialsFromText } from '../net/proxy-pool.js';
 import type { DashboardCache } from '../state/dashboard-cache.js';
 import { removeLegacySessionByEndpoint } from '../state/legacy-sync.js';
 import type { PluginStore } from '../state/store.js';
 import type { PluginUpdater } from '../updater/updater.js';
 import { buildLiveDashboard } from './dashboard.js';
+
+export const AGENT_RACE_MAX_COUNT = 4;
+export const AGENT_RACE_MIN_DURATION_SEC = 30;
+export const AGENT_RACE_DEFAULT_DURATION_SEC = 300;
+export const AGENT_RACE_MAX_DURATION_SEC = 900;
+
+const raceGpuSpecSchema = z.enum(['T4', 'L4', 'A100_40', 'A100_80', 'H100', 'G4']);
+
+function isRaceActive(race: RaceJobSnapshot | null): boolean {
+  return Boolean(race && (race.status === 'running' || race.status === 'cleaning'));
+}
+
+function sanitizeRaceSnapshot(race: RaceJobSnapshot | null): RaceJobSnapshot | null {
+  if (!race) return null;
+  return {
+    ...race,
+    selectedSpecs: [...race.selectedSpecs],
+    wonCards: race.wonCards.map((c) => ({ ...c })),
+    statusMessage: scrubProxyCredentialsFromText(race.statusMessage),
+    cleanupWarnings: (race.cleanupWarnings ?? []).map((w) => scrubProxyCredentialsFromText(w)),
+  };
+}
+
+function formatRaceSummary(race: RaceJobSnapshot | null): string {
+  if (!race) {
+    return '当前没有正在运行或最近完成的抢卡任务。';
+  }
+  const lines: string[] = [
+    `[${race.id}] 状态=${race.status} | 目标=${race.tierLabel} | 已留=${race.wonCount}/${race.targetCount} | 活跃账号=${race.activeAccountCount} | 尝试=${race.totalAttempts} | ${race.statusMessage}`,
+  ];
+  if (race.wonCards.length > 0) {
+    lines.push('已到位待用卡 (READY):');
+    for (const c of race.wonCards) {
+      const vramPart = c.vramGb != null ? ` ${c.vramGb}G` : '';
+      lines.push(
+        `  * [${c.sessionName}] ${c.accelerator}${vramPart} (${c.machineShape}) | account=${c.accountLabel} | endpoint=${c.endpoint}`
+      );
+    }
+    lines.push('请调用 colab_claim_card 原子认领上述待用卡后再运行任务。');
+  }
+  if (race.cleanupWarnings && race.cleanupWarnings.length > 0) {
+    lines.push('⚠️ 告警:');
+    for (const warn of race.cleanupWarnings) {
+      lines.push(`  - ${warn}`);
+    }
+  }
+  if (isRaceActive(race)) {
+    lines.push(
+      '抢卡正在后台异步运行，请稍后调用 colab_race_status 查询进展，或调用 colab_race_stop 立即中止并清尾。'
+    );
+  }
+  return lines.join('\n');
+}
 
 function inferVramGb(accelerator: string, machineShape: 'High-RAM' | 'Standard'): number {
   const upper = accelerator.toUpperCase();
@@ -63,7 +117,7 @@ export function registerAgentTools(
         content: [{ type: 'text', text: summary }],
         structuredContent: {
           ...data,
-          activeRace: racer?.getSnapshot() ?? null,
+          activeRace: sanitizeRaceSnapshot(racer?.getSnapshot() ?? null),
         } as unknown as Record<string, unknown>,
       };
     }
@@ -165,6 +219,13 @@ export function registerAgentTools(
         }
       }
 
+      const activeRace = sanitizeRaceSnapshot(racer?.getSnapshot() ?? null);
+      if (activeRace && isRaceActive(activeRace)) {
+        lines.push(
+          `Active GPU race: [${activeRace.id}] ${activeRace.tierLabel} (${activeRace.wonCount}/${activeRace.targetCount}, ${activeRace.status}) — poll colab_race_status or abort via colab_race_stop.`
+        );
+      }
+
       return {
         content: [{ type: 'text', text: lines.join('\n') }],
         structuredContent: {
@@ -172,6 +233,7 @@ export function registerAgentTools(
           runtimes: filteredRuntimes,
           alerts: filteredAlerts,
           totals,
+          activeRace,
           fetchedAt: data.fetchedAt,
         } as unknown as Record<string, unknown>,
       };
@@ -231,7 +293,9 @@ export function registerAgentTools(
 
       const lines =
         readyCards.length === 0
-          ? ['当前没有处于 READY（待用）状态的 Colab GPU。可在 Colab GPU 面板点击「⚡ 抢卡」按显存梯度抢卡，或直接申请新卡。']
+          ? [
+              `当前没有处于 READY（待用）状态的 Colab GPU。可在征得用户明确确认后调用 colab_race_start 异步抢卡（单次最多 ${AGENT_RACE_MAX_COUNT} 张），或引导用户在 Colab GPU 面板点击「⚡ 抢卡」。`,
+            ]
           : readyCards.map(
               (c) =>
                 `- [${c.sessionName}] ${c.accelerator} (${c.vramTotalGb}GB, ${c.region}) | account=${c.accountLabel} | endpoint=${c.endpoint}${c.legacyConfigDir ? ` | COLAB_CLI_CONFIG_DIR=${c.legacyConfigDir}` : ''}`
@@ -497,6 +561,193 @@ export function registerAgentTools(
           },
         ],
         structuredContent: stopped as unknown as Record<string, unknown>,
+      };
+    }
+  );
+
+  server.registerTool(
+    'colab_race_start',
+    {
+      title: 'Start Async Colab GPU Race',
+      description:
+        `Start an asynchronous, risk-controlled concurrent GPU race across eligible funded Colab accounts. Won GPUs enter the READY standby pool (claim them atomically via colab_claim_card). GUARDRAILS: (1) Always check colab_status and colab_discover_ready_cards first; (2) You MUST obtain explicit user confirmation for target GPU specs, count, and CU billing impact before passing userConfirmed=true; (3) Specify specs or minVramGb explicitly; (4) Enforced Agent caps: max ${AGENT_RACE_MAX_COUNT} cards per race (default 1) and ${AGENT_RACE_MIN_DURATION_SEC}-${AGENT_RACE_MAX_DURATION_SEC}s wall-clock timeout (default ${AGENT_RACE_DEFAULT_DURATION_SEC}s). Pure async: returns immediately; poll progress via colab_race_status or abort via colab_race_stop.`,
+      inputSchema: {
+        specs: z
+          .array(raceGpuSpecSchema)
+          .min(1)
+          .optional()
+          .describe(
+            'Target GPU spec IDs to race concurrently in priority order (G4 > H100 > A100_80 > A100_40 > L4 > T4). Takes precedence over minVramGb when both are provided.'
+          ),
+        minVramGb: z
+          .number()
+          .positive()
+          .optional()
+          .describe(
+            'Minimum VRAM tier in GB (16, 24, 40, 80, 96) used to expand specs when specs is omitted. At least one of specs or minVramGb is required.'
+          ),
+        count: z
+          .number()
+          .int()
+          .min(1)
+          .max(AGENT_RACE_MAX_COUNT)
+          .optional()
+          .describe(
+            `Number of GPUs to keep (default 1, hard cap ${AGENT_RACE_MAX_COUNT} for Agent-initiated races).`
+          ),
+        accountId: z
+          .string()
+          .min(1)
+          .optional()
+          .describe('Optional specific account ID; omit to race across all eligible funded accounts.'),
+        maxDurationSec: z
+          .number()
+          .int()
+          .min(AGENT_RACE_MIN_DURATION_SEC)
+          .max(AGENT_RACE_MAX_DURATION_SEC)
+          .optional()
+          .describe(
+            `Maximum async race timeout in seconds (default ${AGENT_RACE_DEFAULT_DURATION_SEC}, min ${AGENT_RACE_MIN_DURATION_SEC}, max ${AGENT_RACE_MAX_DURATION_SEC}).`
+          ),
+        userConfirmed: z
+          .boolean()
+          .describe(
+            'REQUIRED: Must be true ONLY after the user explicitly confirmed the GPU specs, card count, and CU billing impact.'
+          ),
+      },
+    },
+    async (args) => {
+      if (args.userConfirmed !== true) {
+        throw new Error(
+          '启动抢卡会立即产生 Colab CU 计费：请先向用户确认目标卡型、张数和计费影响，获得明确同意后再传入 userConfirmed: true。'
+        );
+      }
+      if (!racer) {
+        throw new Error('抢卡引擎尚未初始化');
+      }
+      if ((!args.specs || args.specs.length === 0) && args.minVramGb === undefined) {
+        throw new Error(
+          '请明确指定 specs（如 ["L4"] / ["A100_80", "H100", "G4"]）或 minVramGb（16/24/40/80/96），避免误按默认高显存规格抢卡。'
+        );
+      }
+
+      const count = args.count ?? 1;
+      if (!Number.isInteger(count) || count < 1 || count > AGENT_RACE_MAX_COUNT) {
+        throw new Error(
+          `Agent 单次抢卡数量必须在 1~${AGENT_RACE_MAX_COUNT} 张之间（收到: ${String(args.count)}）。`
+        );
+      }
+
+      const maxDurationSec = args.maxDurationSec ?? AGENT_RACE_DEFAULT_DURATION_SEC;
+      if (
+        !Number.isInteger(maxDurationSec) ||
+        maxDurationSec < AGENT_RACE_MIN_DURATION_SEC ||
+        maxDurationSec > AGENT_RACE_MAX_DURATION_SEC
+      ) {
+        throw new Error(
+          `Agent 抢卡最长等待时间必须在 ${AGENT_RACE_MIN_DURATION_SEC}~${AGENT_RACE_MAX_DURATION_SEC} 秒之间（收到: ${String(args.maxDurationSec)}）。`
+        );
+      }
+
+      const accountId = args.accountId?.trim() || undefined;
+      let race: RaceJobSnapshot;
+      try {
+        race = await racer.start({
+          specs: args.specs,
+          minVramGb: args.minVramGb,
+          count,
+          accountId,
+          maxDurationMs: maxDurationSec * 1000,
+        });
+      } catch (err) {
+        const safeMsg = scrubProxyCredentialsFromText(
+          err instanceof Error ? err.message : String(err || '启动抢卡失败')
+        );
+        throw new Error(safeMsg);
+      }
+
+      const sanitized = sanitizeRaceSnapshot(race);
+      return {
+        content: [{ type: 'text', text: formatRaceSummary(sanitized) }],
+        structuredContent: {
+          active: isRaceActive(sanitized),
+          limits: {
+            maxCount: AGENT_RACE_MAX_COUNT,
+            minDurationSec: AGENT_RACE_MIN_DURATION_SEC,
+            maxDurationSec: AGENT_RACE_MAX_DURATION_SEC,
+            appliedDurationSec: maxDurationSec,
+          },
+          race: sanitized,
+        } as unknown as Record<string, unknown>,
+      };
+    }
+  );
+
+  server.registerTool(
+    'colab_race_status',
+    {
+      title: 'Get Colab GPU Race Status',
+      description:
+        'Poll the current or most recent asynchronous Colab GPU race snapshot (status, attempts, won READY cards, and any cleanup warnings).',
+      inputSchema: {},
+    },
+    async () => {
+      const race = sanitizeRaceSnapshot(racer?.getSnapshot() ?? null);
+      return {
+        content: [{ type: 'text', text: formatRaceSummary(race) }],
+        structuredContent: {
+          active: isRaceActive(race),
+          race,
+        } as unknown as Record<string, unknown>,
+      };
+    }
+  );
+
+  server.registerTool(
+    'colab_race_stop',
+    {
+      title: 'Stop Colab GPU Race',
+      description:
+        'Abort the currently running asynchronous GPU race and run double-pass orphan cleanup while preserving any already-won READY cards.',
+      inputSchema: {},
+    },
+    async () => {
+      if (!racer) {
+        throw new Error('抢卡引擎尚未初始化');
+      }
+      if (!racer.isRunning()) {
+        const existing = sanitizeRaceSnapshot(racer.getSnapshot());
+        const text = existing
+          ? `当前没有运行中的抢卡任务。\n${formatRaceSummary(existing)}`
+          : '当前没有运行中的抢卡任务。';
+        return {
+          content: [{ type: 'text', text }],
+          structuredContent: {
+            active: false,
+            stopped: false,
+            race: existing,
+          } as unknown as Record<string, unknown>,
+        };
+      }
+
+      let race: RaceJobSnapshot | null;
+      try {
+        race = await racer.stop();
+      } catch (err) {
+        const safeMsg = scrubProxyCredentialsFromText(
+          err instanceof Error ? err.message : String(err || '停止抢卡失败')
+        );
+        throw new Error(safeMsg);
+      }
+
+      const sanitized = sanitizeRaceSnapshot(race);
+      return {
+        content: [{ type: 'text', text: formatRaceSummary(sanitized) }],
+        structuredContent: {
+          active: isRaceActive(sanitized),
+          stopped: true,
+          race: sanitized,
+        } as unknown as Record<string, unknown>,
       };
     }
   );

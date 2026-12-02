@@ -404,6 +404,7 @@ export class RaceManager {
     minVramGb?: number;
     count?: number;
     accountId?: string;
+    maxDurationMs?: number;
   }): Promise<RaceJobSnapshot> {
     if (this.starting || this.isRunning()) {
       throw new Error('已有抢卡任务运行中，请先停抢');
@@ -423,6 +424,12 @@ export class RaceManager {
         minVramGb: input.minVramGb,
       });
       const targetCount = Math.min(8, Math.max(1, Math.round(input.count ?? 1)));
+      const effectiveMaxDurationMs =
+        typeof input.maxDurationMs === 'number' &&
+        Number.isFinite(input.maxDurationMs) &&
+        input.maxDurationMs > 0
+          ? Math.min(this.maxDurationMs, Math.max(1, Math.round(input.maxDurationMs)))
+          : this.maxDurationMs;
       const [config, allAccounts] = await Promise.all([
         this.store.getConfig(),
         this.store.listAccounts(),
@@ -592,6 +599,7 @@ export class RaceManager {
         accounts: activeAccounts,
         config,
         controller: this.abortController,
+        maxDurationMs: effectiveMaxDurationMs,
       }).catch((err) => {
         if (this.snapshot) {
           this.snapshot.status = this.snapshot.wonCards.length > 0 ? 'completed' : 'failed';
@@ -688,8 +696,9 @@ export class RaceManager {
     accounts: PreparedAccount[];
     config: PluginConfig;
     controller: AbortController;
+    maxDurationMs: number;
   }): Promise<void> {
-    const { selection, targetCount, accounts, config, controller } = params;
+    const { selection, targetCount, accounts, config, controller, maxDurationMs } = params;
     const { signal } = controller;
     const allowDowngradedA100 = selection.specIds.includes('A100_40');
 
@@ -738,7 +747,7 @@ export class RaceManager {
     const wallTimer = setTimeout(() => {
       timedOut = true;
       controller.abort();
-    }, this.maxDurationMs);
+    }, maxDurationMs);
 
     const addWarning = (msg: string) => {
       if (!this.snapshot) return;

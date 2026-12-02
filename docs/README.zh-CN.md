@@ -98,8 +98,8 @@
   <img src="./images/architecture-zh.png" width="100%" alt="Colab GPU 双可见性 MCP 架构图（中文版）" />
 </p>
 
-**严格的模型权限与前端权限隔离（`10` 个模型可见 Agent 工具 vs. `21` 个仅前端可见 UI 工具）**：
-- **模型可见 Agent 工具（`colab_*`）**：`colab_open_panel`、`colab_status`、`colab_discover_ready_cards`、`colab_claim_card`、`colab_refresh_card_token`、`colab_release_card`、`colab_task_create`、`colab_task_update`、`colab_task_list`、`colab_task_remove`。
+**严格的模型权限与前端权限隔离（`13` 个模型可见 Agent 工具 vs. `21` 个仅前端可见 UI 工具）**：
+- **模型可见 Agent 工具（`colab_*`）**：`colab_open_panel`、`colab_status`、`colab_discover_ready_cards`、`colab_claim_card`、`colab_refresh_card_token`、`colab_release_card`、`colab_race_start`、`colab_race_status`、`colab_race_stop`、`colab_task_create`、`colab_task_update`、`colab_task_list`、`colab_task_remove`。（其中 `colab_race_start` 采用纯异步设计，强制要求用户确认 `userConfirmed: true`、显式指定卡型规格，并限制单次最多 `4` 张卡与 `30–900` 秒超时上限。）
 - **仅前端 UI 可见工具（`app_*`，`visibility: ['app']`）**：完全隐藏在 Sidecar 面板上下文内，不占用 LLM 工具窗口，覆盖看板查询、配置热保存、多节点代理测速、OAuth 授权、账号删改、算力批次回填、手工抢停卡、Snooze 控制以及内置插件检查/升级（`app_check_update` / `app_apply_update`）。
 
 <details>
@@ -154,7 +154,7 @@ npm run install:plugin
 
 插件自带 [`skills/colab-agent-workflow/SKILL.md`](../skills/colab-agent-workflow/SKILL.md) 规范，约束 Agent 安全用卡：
 
-1. **查卡与认领**：先调 `colab_status` 与 `colab_discover_ready_cards` 找待用卡，再调 `colab_claim_card` 原子认领；严禁动用其他 Agent 的 `in_use` 卡。
+1. **查卡、确认抢卡与认领**：先调 `colab_status` 与 `colab_discover_ready_cards` 找待用卡；无合适待用卡时，先征得用户确认再通过 `colab_race_start`（`userConfirmed: true`，上限 4 张）异步抢卡并轮询 `colab_race_status`（或 `colab_race_stop` 随时停抢）；最后调 `colab_claim_card` 原子认领，严禁动用其他 Agent 的 `in_use` 卡。
 2. **丢入只读任务池（强制 ETA）**：用户与 Agent 协商确定任务后，调用 `colab_task_create` 上报正数 `estimatedMinutes`（可选 `estimatedFinishAt`）、步骤清单及 `assignedEndpoint`。
 3. **心跳续命与长任务热续期**：运行期间每 `5–8` 分钟调用 `colab_task_update` 上报进展与修正 ETA；任务预计超 50 分钟时调用 `colab_refresh_card_token` 热更新 `proxyToken`。
 4. **善始善终放卡/停卡**：任务完结先更新状态为 `done` / `failed` 并解绑卡位，随后调用 `colab_release_card`（默认 `action: "stop"` 彻底停卡停费，确认 `stopped: true`）。

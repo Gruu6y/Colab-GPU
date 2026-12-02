@@ -3,9 +3,11 @@ name: colab-agent-workflow
 description: >-
   Use this skill whenever an Agent works with Google Colab GPUs via the
   agy-colab MCP plugin — checking CU balances and active runtimes, discovering
-  and claiming READY GPUs, renewing proxyToken on jobs running over 50 minutes,
-  tracking user-negotiated tasks with mandatory ETA and 5–8 minute heartbeats
-  in the Colab Task Pool, and safely releasing or stopping GPUs when finished.
+  READY GPUs, starting confirmation- and cap-guarded async GPU races when no
+  READY card is available, claiming GPUs atomically, renewing proxyToken on
+  jobs running over 50 minutes, tracking user-negotiated tasks with mandatory
+  ETA and 5–8 minute heartbeats in the Colab Task Pool, and safely releasing or
+  stopping GPUs when finished.
 ---
 
 # Colab GPU Agent Collaboration Protocol (`agy-colab`)
@@ -19,6 +21,9 @@ Follow this protocol whenever you allocate, run jobs on, monitor, or release Goo
 | `colab_open_panel` | Open or refresh the Colab GPU side pane / global UI | *(none)* |
 | `colab_status` | Live CU balances, burn rate, active GPUs, VRAM/GPU util, `[READY/待用]`, `[GHOST]` | `accountId?` |
 | `colab_discover_ready_cards` | List pre-allocated `READY` GPUs available to claim | `minVramGb?`, `accountId?` |
+| `colab_race_start` | Start an async concurrent GPU race (requires explicit user confirmation; hard cap `<= 4` cards & `30–900s` timeout) | `userConfirmed` **(req: `true`)**, `specs?` / `minVramGb?` *(one req)*, `count?` (`1..4`), `accountId?`, `maxDurationSec?` (`30..900`) |
+| `colab_race_status` | Poll active/latest async GPU race progress, attempts, and won `READY` cards | *(none)* |
+| `colab_race_stop` | Abort a running GPU race and run double-pass orphan cleanup (preserves won `READY` cards) | *(none)* |
 | `colab_claim_card` | Atomically claim a `READY` GPU (`ready -> in_use`) and get proxy credentials | `owner` **(req)**, `endpoint?`, `sessionName?`, `minVramGb?`, `note?` |
 | `colab_refresh_card_token` | Renew an expiring runtime `proxyToken` without stopping the GPU | `endpoint` **(req)**, `accountId?` |
 | `colab_release_card` | Return your GPU to `READY` standby or stop/unassign billing completely | `endpoint` **(req)**, `action?: "ready" \| "stop"` |
@@ -36,8 +41,29 @@ Follow this protocol whenever you allocate, run jobs on, monitor, or release Goo
 1. Call `colab_status` to inspect account CU balances, current hourly burn, active runtimes, and any `[GHOST]` or idle alerts.
 2. Call `colab_discover_ready_cards` (pass `minVramGb` when your workload needs a minimum VRAM tier, e.g. `24`, `40`, `80`, or `96`) to see pre-allocated `READY` (待用) cards.
 3. If no suitable `READY` GPU is available:
-   - Tell the user what VRAM/GPU spec is needed and invite them to grab one in the Colab GPU panel (call `colab_open_panel` if helpful so they can use **⚡ 抢卡**).
    - Do **not** attempt to hijack an `in_use` GPU owned by another Agent or user session.
+   - Ask the user for explicit confirmation before starting a billing GPU race: clearly state the target GPU specs (`specs` or `minVramGb`), card `count` (`1..4`, keep minimal), optional `accountId` / `maxDurationSec`, and that won GPUs immediately begin consuming Colab CU.
+   - Alternatively, you may also open the panel via `colab_open_panel` if the user prefers clicking **⚡ 抢卡** manually.
+
+### 1b. Async GPU Racing (Confirmation & Cap Guarded)
+
+Only invoke `colab_race_start` **after** `colab_discover_ready_cards` confirmed no suitable `READY` card exists **and** the user explicitly approved racing:
+
+```json
+{
+  "specs": ["A100_80", "H100", "G4"],
+  "count": 1,
+  "maxDurationSec": 300,
+  "userConfirmed": true
+}
+```
+
+Rules for `colab_race_start` / `colab_race_status` / `colab_race_stop`:
+- **Pure async**: `colab_race_start` returns immediately with a race snapshot (`status: "running"`). Do not assume the GPU is ready yet.
+- **Hard caps**: Agent races are capped at **`count <= 4`** (default `1`) and **`maxDurationSec` in `30..900` seconds** (default `300`s / 5 min), and must specify `specs` or `minVramGb` explicitly so you never race high-tier GPUs by accident. Only one race can run globally at a time.
+- **Calm polling**: Poll `colab_race_status` periodically (e.g., every 10–20 seconds) until `active: false` (`completed`, `stopped`, or `failed`), or call `colab_race_stop` immediately if the user cancels or asks to stop early. The Sidecar panel reflects the exact same live race so the user can also click **■ 停抢** at any time.
+- **Still claim atomically**: Cards listed in `wonCards` enter the `READY` standby pool. You **must** still call `colab_claim_card` to atomically claim an endpoint (`ready -> in_use`) and obtain its `proxyUrl` / `proxyToken`.
+- **Inspect `cleanupWarnings`**: If a finished/stopped race reports non-empty `cleanupWarnings`, surface them to the user and check `colab_status` immediately to ensure no excess GPUs remain billing.
 
 ### 2. Claim a Ready GPU
 
@@ -145,3 +171,4 @@ When the workload completes (or terminates on an unrecoverable error):
 3. **Report errors and overruns honestly.** Never fake progress, suppress CUDA/OOM/network errors, or leave stale optimistic ETAs in the Task Pool. Mark failed steps `failed` with real diagnostics and revise `estimatedMinutes` / `estimatedFinishAt` promptly when a run slips.
 4. **Never leak credentials.** Never paste `proxyToken`, OAuth `refresh_token`, or `client_secret` into `statusText`, `note`, `summary`, or user-visible output.
 5. **Never leave finished GPUs burning.** Always pair task completion or cancellation with an explicit `colab_release_card` (`stop` unless handoff/standby was explicitly requested) and confirm stop verification succeeded.
+6. **Never start a GPU race without explicit user confirmation.** Always verify no suitable `READY` card exists first, confirm specs/count/billing with the user before passing `userConfirmed: true` to `colab_race_start`, stay within minimal card counts (`<= 4`), and only call `colab_race_stop` for a race you started or when explicitly requested by the user.
