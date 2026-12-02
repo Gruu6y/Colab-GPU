@@ -82,6 +82,7 @@ export interface SelectNodeOptions {
 export interface RecordFailureOptions {
   poolSize?: number;
   immediateCooldown?: boolean;
+  skipRecycle?: boolean;
 }
 
 export interface ProxyPoolManagerOptions {
@@ -905,7 +906,9 @@ export class ProxyPoolManager {
     // Network / proxy transport failure: recycle ONLY this node's ProxyAgent
     state.failureCount += 1;
     state.consecutiveFailures += 1;
-    this.recycleNode(nodeId);
+    if (!options?.skipRecycle) {
+      this.recycleNode(nodeId);
+    }
 
     const immediateDeath = Boolean(options?.immediateCooldown) || isImmediateSocketDeathError(sanitizedError);
     if (state.consecutiveFailures >= 2 || immediateDeath) {

@@ -46,8 +46,9 @@ class McpBridgeClient {
   private lastConnectError: string | null = null;
   private events: HostBridgeEvents | null = null;
   private connectPromise: Promise<boolean> | null = null;
-  private inFlightDashboard: Promise<DashboardSnapshot> | null = null;
-  private inFlightRefresh: Promise<DashboardSnapshot> | null = null;
+  private mutationEpoch = 0;
+  private inFlightDashboard: { promise: Promise<DashboardSnapshot>; epoch: number } | null = null;
+  private inFlightRefresh: { promise: Promise<DashboardSnapshot>; epoch: number } | null = null;
 
   isEmbedded(): boolean {
     return typeof window !== 'undefined' && window.parent !== window;
@@ -204,38 +205,67 @@ class McpBridgeClient {
         (getCurrentLocale() === 'en' ? 'Tool call failed' : '工具调用失败');
       throw new Error(errText);
     }
+    if (
+      name !== 'app_get_dashboard' &&
+      name !== 'app_refresh_dashboard' &&
+      name !== 'app_race_status'
+    ) {
+      this.mutationEpoch += 1;
+      if (this.inFlightDashboard && this.inFlightDashboard.epoch < this.mutationEpoch) {
+        this.inFlightDashboard = null;
+      }
+      if (this.inFlightRefresh && this.inFlightRefresh.epoch < this.mutationEpoch) {
+        this.inFlightRefresh = null;
+      }
+    }
     return (res.structuredContent || {}) as T;
   }
 
   async getDashboard(): Promise<DashboardSnapshot> {
-    if (this.inFlightDashboard) {
-      return this.inFlightDashboard;
+    const epoch = this.mutationEpoch;
+    if (this.inFlightDashboard && this.inFlightDashboard.epoch === epoch) {
+      return this.inFlightDashboard.promise;
     }
-    this.inFlightDashboard = this.callTool<DashboardSnapshot>('app_get_dashboard', {}).finally(
-      () => {
-        this.inFlightDashboard = null;
-      }
-    );
-    return this.inFlightDashboard;
+    const flight = {
+      epoch,
+      promise: this.callTool<DashboardSnapshot>('app_get_dashboard', {}).finally(() => {
+        if (this.inFlightDashboard?.promise === flight.promise) {
+          this.inFlightDashboard = null;
+        }
+      }),
+    };
+    this.inFlightDashboard = flight;
+    return flight.promise;
   }
 
-  async refreshDashboard(): Promise<DashboardSnapshot> {
-    if (this.inFlightRefresh) {
-      return this.inFlightRefresh;
+  async refreshDashboard(options?: { bypassInFlight?: boolean }): Promise<DashboardSnapshot> {
+    const epoch = this.mutationEpoch;
+    if (
+      !options?.bypassInFlight &&
+      this.inFlightRefresh &&
+      this.inFlightRefresh.epoch === epoch
+    ) {
+      return this.inFlightRefresh.promise;
     }
-    this.inFlightRefresh = (async () => {
-      try {
-        return await this.callTool<DashboardSnapshot>('app_refresh_dashboard', {});
-      } catch (err) {
-        if (isUnknownToolError(err)) {
-          return this.callTool<DashboardSnapshot>('app_get_dashboard', {});
+    const flight = {
+      epoch,
+      promise: (async () => {
+        try {
+          return await this.callTool<DashboardSnapshot>('app_refresh_dashboard', {});
+        } catch (err) {
+          if (isUnknownToolError(err)) {
+            return this.callTool<DashboardSnapshot>('app_get_dashboard', {});
+          }
+          throw err;
         }
-        throw err;
-      }
-    })().finally(() => {
-      this.inFlightRefresh = null;
-    });
-    return this.inFlightRefresh;
+      })().finally(() => {
+        if (this.inFlightRefresh?.promise === flight.promise) {
+          this.inFlightRefresh = null;
+        }
+      }),
+    };
+    this.inFlightRefresh = flight;
+    return flight.promise;
   }
 
   async testProxyPool(args: TestProxyPoolArgs = {}): Promise<ProxyPoolSnapshot> {

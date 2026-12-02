@@ -7,7 +7,7 @@ import type {
   AccountMeta,
   PluginStore,
 } from '../state/store.js';
-import { withFileLockSync } from './file-lock.js';
+import { withFileLock, withFileLockSync } from './file-lock.js';
 import { sanitizeId, writeJsonAtomic } from '../state/store.js';
 
 export interface LegacySessionRecord {
@@ -25,6 +25,60 @@ export interface LegacySessionRecord {
   running?: string | null;
 }
 
+export interface UpsertLegacySessionInput {
+  name: string;
+  token: string;
+  url: string;
+  endpoint: string;
+  tokenExpiresInSeconds?: number;
+  accelerator: string;
+  machineShape: 'High-RAM' | 'Standard';
+}
+
+const RETRYABLE_WIN_FS_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
+function sleepSyncMs(ms: number): void {
+  if (ms <= 0) return;
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    const until = Date.now() + ms;
+    while (Date.now() < until) {
+      // fallback busy wait
+    }
+  }
+}
+
+function readLegacyRawObjectWithRetry(sessionsPath: string): Record<string, LegacySessionRecord> | null {
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    try {
+      if (!fs.existsSync(sessionsPath)) return {};
+      const text = fs.readFileSync(sessionsPath, 'utf8');
+      if (!text.trim()) {
+        if (attempt < 3) {
+          sleepSyncMs(10 * (attempt + 1));
+          continue;
+        }
+        return {};
+      }
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, LegacySessionRecord>;
+      }
+      return {};
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      const retryable = (code && RETRYABLE_WIN_FS_CODES.has(code)) || err instanceof SyntaxError;
+      if (retryable && attempt < 3) {
+        sleepSyncMs(10 * (attempt + 1));
+        continue;
+      }
+      return null;
+    }
+  }
+  return null;
+}
+
 function writeLegacySessionsAtomic(sessionsPath: string, data: Record<string, LegacySessionRecord>): void {
   writeJsonAtomic(sessionsPath, data);
 }
@@ -33,56 +87,69 @@ function getSessionsLockPath(sessionsPath: string): string {
   return path.join(path.dirname(sessionsPath), '.agy-colab-sessions.lock');
 }
 
+function applyLegacyUpsert(sessionsPath: string, session: UpsertLegacySessionInput): void {
+  const existing = readLegacyRawObjectWithRetry(sessionsPath) ?? {};
+  for (const [key, entry] of Object.entries(existing)) {
+    if (entry && entry.endpoint === session.endpoint && key !== session.name) {
+      delete existing[key];
+    }
+  }
+
+  existing[session.name] = {
+    name: session.name,
+    token: session.token,
+    url: session.url,
+    endpoint: session.endpoint,
+    token_expires_at: session.tokenExpiresInSeconds
+      ? new Date(Date.now() + session.tokenExpiresInSeconds * 1000).toISOString()
+      : null,
+    variant: 'GPU',
+    accelerator: session.accelerator.toUpperCase(),
+    machine_shape: session.machineShape === 'High-RAM' ? 'HIGH_RAM' : 'STANDARD',
+    kernel_id: null,
+    session_id: null,
+    last_execution: null,
+    running: null,
+  };
+
+  writeLegacySessionsAtomic(sessionsPath, existing);
+}
+
+function applyLegacyRemoveByEndpoint(sessionsPath: string, endpoint: string): void {
+  if (!fs.existsSync(sessionsPath)) return;
+  const existing = readLegacyRawObjectWithRetry(sessionsPath);
+  if (!existing) return;
+
+  let changed = false;
+  for (const [key, entry] of Object.entries(existing)) {
+    if (entry && entry.endpoint === endpoint) {
+      delete existing[key];
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    writeLegacySessionsAtomic(sessionsPath, existing);
+  }
+}
+
 export function upsertLegacySession(
   sessionsPath: string | null | undefined,
-  session: {
-    name: string;
-    token: string;
-    url: string;
-    endpoint: string;
-    tokenExpiresInSeconds?: number;
-    accelerator: string;
-    machineShape: 'High-RAM' | 'Standard';
-  }
+  session: UpsertLegacySessionInput
 ): void {
   if (!sessionsPath) return;
   withFileLockSync(getSessionsLockPath(sessionsPath), 'legacy-sessions', () => {
-    let existing: Record<string, LegacySessionRecord> = {};
-    try {
-      if (fs.existsSync(sessionsPath)) {
-        const parsed = JSON.parse(fs.readFileSync(sessionsPath, 'utf8'));
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          existing = parsed as Record<string, LegacySessionRecord>;
-        }
-      }
-    } catch {
-      existing = {};
-    }
+    applyLegacyUpsert(sessionsPath, session);
+  });
+}
 
-    for (const [key, entry] of Object.entries(existing)) {
-      if (entry && entry.endpoint === session.endpoint && key !== session.name) {
-        delete existing[key];
-      }
-    }
-
-    existing[session.name] = {
-      name: session.name,
-      token: session.token,
-      url: session.url,
-      endpoint: session.endpoint,
-      token_expires_at: session.tokenExpiresInSeconds
-        ? new Date(Date.now() + session.tokenExpiresInSeconds * 1000).toISOString()
-        : null,
-      variant: 'GPU',
-      accelerator: session.accelerator.toUpperCase(),
-      machine_shape: session.machineShape === 'High-RAM' ? 'HIGH_RAM' : 'STANDARD',
-      kernel_id: null,
-      session_id: null,
-      last_execution: null,
-      running: null,
-    };
-
-    writeLegacySessionsAtomic(sessionsPath, existing);
+export async function upsertLegacySessionAsync(
+  sessionsPath: string | null | undefined,
+  session: UpsertLegacySessionInput
+): Promise<void> {
+  if (!sessionsPath) return;
+  await withFileLock(getSessionsLockPath(sessionsPath), 'legacy-sessions', async () => {
+    applyLegacyUpsert(sessionsPath, session);
   });
 }
 
@@ -92,27 +159,17 @@ export function removeLegacySessionByEndpoint(
 ): void {
   if (!sessionsPath || !fs.existsSync(sessionsPath)) return;
   withFileLockSync(getSessionsLockPath(sessionsPath), 'legacy-sessions', () => {
-    if (!fs.existsSync(sessionsPath)) return;
-    let existing: Record<string, LegacySessionRecord> = {};
-    try {
-      const parsed = JSON.parse(fs.readFileSync(sessionsPath, 'utf8'));
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
-      existing = parsed as Record<string, LegacySessionRecord>;
-    } catch {
-      return;
-    }
+    applyLegacyRemoveByEndpoint(sessionsPath, endpoint);
+  });
+}
 
-    let changed = false;
-    for (const [key, entry] of Object.entries(existing)) {
-      if (entry && entry.endpoint === endpoint) {
-        delete existing[key];
-        changed = true;
-      }
-    }
-
-    if (changed) {
-      writeLegacySessionsAtomic(sessionsPath, existing);
-    }
+export async function removeLegacySessionByEndpointAsync(
+  sessionsPath: string | null | undefined,
+  endpoint: string
+): Promise<void> {
+  if (!sessionsPath || !fs.existsSync(sessionsPath)) return;
+  await withFileLock(getSessionsLockPath(sessionsPath), 'legacy-sessions', async () => {
+    applyLegacyRemoveByEndpoint(sessionsPath, endpoint);
   });
 }
 
@@ -188,21 +245,18 @@ export function scanLegacyAccounts(
 
 export function readLegacySessionMap(sessionsPath?: string | null): Record<string, LegacySessionRecord> {
   if (!sessionsPath || !fs.existsSync(sessionsPath)) return {};
-  try {
-    const raw = JSON.parse(fs.readFileSync(sessionsPath, 'utf8')) as Record<string, LegacySessionRecord>;
-    const byEndpoint: Record<string, LegacySessionRecord> = {};
-    for (const [sessionName, entry] of Object.entries(raw || {})) {
-      if (entry && typeof entry.endpoint === 'string' && entry.endpoint) {
-        byEndpoint[entry.endpoint] = {
-          ...entry,
-          name: entry.name || sessionName,
-        };
-      }
+  const raw = readLegacyRawObjectWithRetry(sessionsPath);
+  if (!raw) return {};
+  const byEndpoint: Record<string, LegacySessionRecord> = {};
+  for (const [sessionName, entry] of Object.entries(raw)) {
+    if (entry && typeof entry.endpoint === 'string' && entry.endpoint) {
+      byEndpoint[entry.endpoint] = {
+        ...entry,
+        name: entry.name || sessionName,
+      };
     }
-    return byEndpoint;
-  } catch {
-    return {};
   }
+  return byEndpoint;
 }
 
 export async function importLegacyAccount(

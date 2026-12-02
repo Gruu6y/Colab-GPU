@@ -183,10 +183,9 @@ export async function buildLiveDashboard(
   const serverBuildId = options?.serverBuildId ?? 'dev';
 
   const base = await activeCache.runCoalesced<Omit<LiveDashboardSnapshot, 'tasks'>>(force, async () => {
-    const [config, accountMetas, leases, runningTasks] = await Promise.all([
+    const [config, accountMetas, runningTasks] = await Promise.all([
       store.getConfig(),
       store.listAccounts(),
-      store.getLeases(),
       store.listTasks('running'),
     ]);
 
@@ -231,11 +230,23 @@ export async function buildLiveDashboard(
         return { accountView, runtimes: [] as RuntimeDashboardView[] };
       }
 
+      // Capture per-account lease timestamps BEFORE listAssignments so any brand-new
+      // or updated lease written concurrently (e.g. by RaceManager) is never pruned as stale.
+      const preListLeases = await store.getLeases();
+      const eligibleUpdatedAt: Record<string, string> = {};
+      for (const [ep, entry] of Object.entries(preListLeases)) {
+        if (!entry || !entry.accountId) continue;
+        if (entry.accountId === meta.id) {
+          eligibleUpdatedAt[ep] = entry.updatedAt || entry.createdAt || '';
+        }
+      }
+
       const [ccuResult, assignmentsSettled] = await Promise.allSettled([
         api.getCcuInfo(meta.id),
         api.listAssignments(meta.id),
       ]);
 
+      const latestLeases = await store.getLeases();
       let runtimeResult: PromiseSettledResult<RuntimeDashboardView[]>;
       if (assignmentsSettled.status === 'fulfilled') {
         const legacyMap = readLegacySessionMap(meta.legacySessionsPath);
@@ -243,7 +254,7 @@ export async function buildLiveDashboard(
         const freshRuntimes: RuntimeDashboardView[] = await Promise.all(
           assignmentsSettled.value.map(async (a: ListedAssignment) => {
             const legacy = legacyMap[a.endpoint];
-            const lease = leases[a.endpoint];
+            const lease = latestLeases[a.endpoint];
             const hasLocalLease = Boolean(lease && (lease.state || lease.sessionName || lease.owner));
             const hasBoundTask = activeTaskUpdatedByEndpoint.has(a.endpoint);
             const isGhost = hasLegacyStore
@@ -327,23 +338,45 @@ export async function buildLiveDashboard(
       if (reconciled.assignmentsFresh && assignmentsSettled.status === 'fulfilled') {
         await store.pruneMissingLeases(
           meta.id,
-          new Set(assignmentsSettled.value.map((a) => a.endpoint))
+          new Set(assignmentsSettled.value.map((a) => a.endpoint)),
+          { eligibleUpdatedAt }
         );
+        const postPruneLeases = await store.getLeases();
         const observedForAccount: ObservedKeepAliveRuntime[] = reconciled.runtimes.map((rt) => ({
           endpoint: rt.endpoint,
           accountId: rt.accountId,
           isGhost: rt.isGhost,
-          leaseKeepAlive: leases[rt.endpoint]?.keepAliveEnabled,
+          leaseKeepAlive: postPruneLeases[rt.endpoint]?.keepAliveEnabled,
         }));
         options?.keepAlive?.syncAccountRuntimes(meta.id, observedForAccount, config.defaultKeepAlive);
       }
 
       const runtimes = reconciled.assignmentsFresh
         ? reconciled.runtimes
-        : reconciled.runtimes.map((rt) => ({
-            ...rt,
-            resources: rt.resources ? { ...rt.resources, stale: true } : null,
-          }));
+        : reconciled.runtimes.map((rt) => {
+            const lease = latestLeases[rt.endpoint];
+            const hasLocalLease = Boolean(lease && (lease.state || lease.sessionName || lease.owner));
+            const leaseState: 'ready' | 'in_use' = lease?.state === 'ready' ? 'ready' : 'in_use';
+            const snoozeTs = lease?.snoozeUntil ? Date.parse(lease.snoozeUntil) : NaN;
+            const snoozeUntil =
+              Number.isFinite(snoozeTs) && snoozeTs > Date.now() ? lease!.snoozeUntil! : null;
+            const isGhost = hasLocalLease ? false : rt.isGhost;
+            return {
+              ...rt,
+              isGhost,
+              leaseState,
+              owner: lease?.owner || rt.owner,
+              ownerNote: lease?.note ?? rt.ownerNote,
+              snoozeUntil,
+              keepConfirmed: Boolean(snoozeUntil),
+              keepAliveEnabled: resolveEffectiveKeepAlive({
+                isGhost,
+                leaseKeepAlive: lease?.keepAliveEnabled,
+                defaultKeepAlive: config.defaultKeepAlive,
+              }),
+              resources: rt.resources ? { ...rt.resources, stale: true } : null,
+            };
+          });
 
       const ccu = reconciled.ccu;
       const activeGpuCount = ccu

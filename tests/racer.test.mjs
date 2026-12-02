@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -2338,6 +2339,219 @@ test('RaceManager excludes frozen accounts, rejects explicit frozen accountId, c
     // Freeze remaining account -> all frozen must throw clear error
     await store.setAccountFrozen('acct-live', true);
     await assert.rejects(() => manager.start({ specs: ['L4'], count: 1 }), /均已冻结/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Bug #3 regression: ColabApiClient.assignGpu classifies 403/outcome quota, HTML error, and POST timeout separately from NETWORK_ERROR', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-api-classify-'));
+  let mode = '403_quota';
+  const server = http.createServer((req, res) => {
+    const url = req.url || '';
+    if (req.method === 'GET' && url.includes('/tun/m/assign')) {
+      if (mode === 'html_captcha') {
+        res.writeHead(200, { 'Content-Type': 'text/html' });
+        res.end('<html><body>sorry unusual traffic captcha</body></html>');
+        return;
+      }
+      if (mode === 'html_login') {
+        res.writeHead(200, { 'Content-Type': 'text/html' });
+        res.end('<html><body><a href="https://accounts.google.com/v3/auth">redirect</a></body></html>');
+        return;
+      }
+      if (mode === 'html_spoofed_host') {
+        res.writeHead(200, { 'Content-Type': 'text/html' });
+        res.end('<html><body><a href="https://evil.example/?next=accounts.google.com">err</a></body></html>');
+        return;
+      }
+      if (mode === 'get_outcome_1') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(")]}'\n" + JSON.stringify({ outcome: 1 }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(")]}'\n" + JSON.stringify({ token: 'xsrf-1' }));
+      return;
+    }
+    if (req.method === 'POST' && url.includes('/tun/m/assign')) {
+      if (mode === '403_quota') {
+        res.writeHead(403, { 'Content-Type': 'text/plain' });
+        res.end('Too many assignments quota exceeded');
+        return;
+      }
+      if (mode === 'post_outcome_quota') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(")]}'\n" + JSON.stringify({ outcome: 'OUTCOME_QUOTA_DENIED_REQUESTED_VARIANTS' }));
+        return;
+      }
+      res.writeHead(404);
+      res.end('not found');
+    }
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const port = server.address().port;
+
+  try {
+    const { store: storeMod, api: apiMod } = mods;
+    const store = new storeMod.PluginStore(tmpDir);
+    await store.ensureInitialized();
+    await store.updateConfig({ proxyEnabled: false, proxyUrl: '', proxyPool: [] });
+    await store.saveAccount(
+      { id: 'acct-c', label: 'Classify', email: 'c@example.com', source: 'oauth', createdAt: new Date().toISOString() },
+      makeCreds('c')
+    );
+
+    const mockAuth = { async getAccessToken() { return 'fake-access-token'; } };
+    const client = new apiMod.ColabApiClient(store, mockAuth, { colabDomain: `http://127.0.0.1:${port}` });
+
+    mode = '403_quota';
+    const r403 = await client.assignGpu('acct-c', { accelerator: 'A100' });
+    assert.equal(r403.ok, false);
+    assert.equal(r403.code, 'TOO_MANY_ASSIGNMENTS');
+
+    mode = 'post_outcome_quota';
+    const rPostOutcome = await client.assignGpu('acct-c', { accelerator: 'A100' });
+    assert.equal(rPostOutcome.ok, false);
+    assert.equal(rPostOutcome.code, 'TOO_MANY_ASSIGNMENTS');
+
+    mode = 'get_outcome_1';
+    const rGetOutcome = await client.assignGpu('acct-c', { accelerator: 'A100' });
+    assert.equal(rGetOutcome.ok, false);
+    assert.equal(rGetOutcome.code, 'TOO_MANY_ASSIGNMENTS');
+
+    mode = 'html_captcha';
+    const rCaptcha = await client.assignGpu('acct-c', { accelerator: 'A100' });
+    assert.equal(rCaptcha.ok, false);
+    assert.equal(rCaptcha.code, 'RATE_LIMITED');
+
+    mode = 'html_login';
+    const rLogin = await client.assignGpu('acct-c', { accelerator: 'A100' });
+    assert.equal(rLogin.ok, false);
+    assert.equal(rLogin.code, 'AUTH_ERROR');
+
+    mode = 'html_spoofed_host';
+    const rSpoof = await client.assignGpu('acct-c', { accelerator: 'A100' });
+    assert.equal(rSpoof.ok, false);
+    assert.equal(rSpoof.code, 'ERROR');
+
+    // Simulate GET ok then POST AbortError timeout without caller abort -> UPSTREAM_TIMEOUT
+    const timeoutClient = new apiMod.ColabApiClient(store, mockAuth, { colabDomain: `http://127.0.0.1:${port}` });
+    let callIdx = 0;
+    timeoutClient.requestAssignRaw = async () => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        return { ok: true, status: 200, text: JSON.stringify({ token: 'xsrf-tok' }) };
+      }
+      throw new Error('请求超时 (25000ms)');
+    };
+    const rTimeout = await timeoutClient.assignGpu('acct-c', { accelerator: 'A100' });
+    assert.equal(rTimeout.ok, false);
+    assert.equal(rTimeout.code, 'UPSTREAM_TIMEOUT');
+    assert.equal(rTimeout.ambiguousPost, true);
+  } finally {
+    await new Promise((r) => server.close(r));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Bug #1 & #3 regression: RaceManager retries registerReadyCard and reports UPSTREAM_TIMEOUT with active GPU accurately', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-race-fixes-'));
+  try {
+    const { store: storeMod, racer: racerMod } = mods;
+    const store = new storeMod.PluginStore(tmpDir);
+    await store.ensureInitialized();
+    await store.saveAccount(
+      { id: 'acct-active-one', label: 'Ash', email: 'ash@example.com', source: 'oauth', createdAt: new Date().toISOString() },
+      makeCreds('ash')
+    );
+
+    // Part A: UPSTREAM_TIMEOUT when account already has active GPU must NOT misreport proxy failure
+    let fakeNow = Date.now();
+    const apiTimeout = {
+      async getCcuInfo() {
+        return { currentBalance: 100, consumptionRateHourly: 5, assignmentsCount: 1, eligibleGpus: ['A100'] };
+      },
+      async listAssignments() {
+        return [{ endpoint: 'ep-existing-active', accelerator: 'A100', shape: 1 }];
+      },
+      async assignGpu() {
+        return { ok: false, code: 'UPSTREAM_TIMEOUT', status: 0, message: '请求超时 (25000ms)', ambiguousPost: true };
+      },
+      async stopAndVerify() {
+        return { stopped: true, remainingCount: 0, remainingEndpoints: [] };
+      },
+    };
+    const mgrTimeout = new racerMod.RaceManager(store, apiTimeout, undefined, {
+      nowFn: () => fakeNow,
+      sleepFn: async (ms, signal) => {
+        fakeNow += Math.max(ms, 400);
+        if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+        await new Promise((r) => setTimeout(r, 2));
+      },
+      randomFn: () => 0.5,
+      launchStaggerMaxMs: 0,
+      maxPerAccountConcurrency: 1,
+      networkErrorDelayRangeMs: [50, 50],
+      cleanupSecondPassDelayMs: 0,
+    });
+    await mgrTimeout.start({ specs: ['A100_80'], count: 1, accountId: 'acct-active-one', maxDurationMs: 250 });
+    for (let i = 0; i < 100; i += 1) {
+      const s = mgrTimeout.getSnapshot();
+      if (s && s.status !== 'running') break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const timeoutSnap = mgrTimeout.getSnapshot();
+    assert.equal(timeoutSnap?.status, 'failed');
+    assert.ok(!timeoutSnap?.statusMessage.includes('请检查代理连接'), `Must not blame local proxy: ${timeoutSnap?.statusMessage}`);
+    assert.ok(timeoutSnap?.statusMessage.includes('已有在用卡'), `Expected active GPU timeout message, got: ${timeoutSnap?.statusMessage}`);
+
+    // Part B: registerReadyCard retries on transient EBUSY/Error and succeeds cleanly without split-brain
+    let regAttempts = 0;
+    const origRegister = store.registerReadyCard.bind(store);
+    store.registerReadyCard = async (input) => {
+      regAttempts += 1;
+      if (regAttempts === 1) {
+        throw new Error('EBUSY: transient lock contention');
+      }
+      return origRegister(input);
+    };
+    const apiWin = {
+      async getCcuInfo() {
+        return { currentBalance: 100, consumptionRateHourly: 0, assignmentsCount: 0, eligibleGpus: ['L4'] };
+      },
+      async listAssignments() {
+        return [];
+      },
+      async assignGpu() {
+        return {
+          ok: true,
+          endpoint: 'ep-retry-ready',
+          accelerator: 'L4',
+          machineShape: 'Standard',
+          runtimeProxyInfo: { token: 'tok', url: 'https://retry-ready.colab.example.com' },
+        };
+      },
+      async stopAndVerify() {
+        return { stopped: true, remainingCount: 0, remainingEndpoints: [] };
+      },
+    };
+    const mgrWin = new racerMod.RaceManager(store, apiWin, undefined, {
+      sleepFn: fastSleep,
+      randomFn: () => 0.5,
+      launchStaggerMaxMs: 0,
+      cleanupSecondPassDelayMs: 0,
+    });
+    await mgrWin.start({ specs: ['L4'], count: 1, accountId: 'acct-active-one' });
+    for (let i = 0; i < 80; i += 1) {
+      const s = mgrWin.getSnapshot();
+      if (s && s.status !== 'running') break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(mgrWin.getSnapshot()?.status, 'completed');
+    assert.equal(regAttempts, 2, 'RaceManager must retry transient registerReadyCard failure');
+    const leases = await store.getLeases();
+    assert.equal(leases['ep-retry-ready']?.state, 'ready');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

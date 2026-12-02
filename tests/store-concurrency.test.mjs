@@ -833,3 +833,76 @@ test('PluginStore setAccountFrozen persists cleanly under concurrency and remove
     fs.rmSync(tmpData, { recursive: true, force: true });
   }
 });
+
+test('Bug #1 & #4 regression: pruneMissingLeases eligibleUpdatedAt guard, async legacy session sync, and concurrent ensureInitialized', async () => {
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-store-guards-'));
+  const sessionsPath = path.join(tmpData, 'legacy', 'sessions.json');
+  try {
+    const store = new storeMod.PluginStore(tmpData);
+    // 1. Concurrent ensureInitialized must not throw or leave corrupt JSON
+    await Promise.all(Array.from({ length: 8 }, () => store.ensureInitialized()));
+
+    // 2. pruneMissingLeases with eligibleUpdatedAt keeps leases created or updated after snapshot
+    await store.registerReadyCard({
+      endpoint: 'ep-old-stale',
+      sessionName: 'old-s',
+      accountId: 'acc-1',
+      accelerator: 'L4',
+      machineShape: 'Standard',
+    });
+    await store.registerReadyCard({
+      endpoint: 'ep-updated-midpoll',
+      sessionName: 'upd-s',
+      accountId: 'acc-1',
+      accelerator: 'L4',
+      machineShape: 'Standard',
+    });
+    const preLeases = await store.getLeases();
+    const eligibleUpdatedAt = {
+      'ep-old-stale': preLeases['ep-old-stale'].updatedAt || preLeases['ep-old-stale'].createdAt || '',
+      'ep-updated-midpoll':
+        preLeases['ep-updated-midpoll'].updatedAt || preLeases['ep-updated-midpoll'].createdAt || '',
+    };
+    await new Promise((r) => setTimeout(r, 25));
+    await store.registerReadyCard({
+      endpoint: 'ep-new-race',
+      sessionName: 'new-s',
+      accountId: 'acc-1',
+      accelerator: 'A100',
+      machineShape: 'High-RAM',
+    });
+    await store.updateLease('ep-updated-midpoll', 'agent-1');
+    const pruned = await store.pruneMissingLeases('acc-1', new Set(), { eligibleUpdatedAt });
+    assert.equal(pruned, 1);
+    const leasesAfter = await store.getLeases();
+    assert.equal(leasesAfter['ep-old-stale'], undefined);
+    assert.equal(leasesAfter['ep-new-race']?.state, 'ready');
+    assert.equal(leasesAfter['ep-updated-midpoll']?.owner, 'agent-1');
+
+    // 3. Concurrent async legacy session upserts and removals must preserve non-removed entries cleanly
+    await Promise.all(
+      Array.from({ length: 8 }, (_, idx) =>
+        legacyMod.upsertLegacySessionAsync(sessionsPath, {
+          name: `async-s-${idx}`,
+          token: `tok-${idx}`,
+          url: `https://proxy.example/${idx}`,
+          endpoint: `ep-async-${idx}`,
+          accelerator: 'L4',
+          machineShape: 'Standard',
+        })
+      )
+    );
+    await Promise.all([
+      legacyMod.removeLegacySessionByEndpointAsync(sessionsPath, 'ep-async-1'),
+      legacyMod.removeLegacySessionByEndpointAsync(sessionsPath, 'ep-async-3'),
+    ]);
+    const finalMap = legacyMod.readLegacySessionMap(sessionsPath);
+    assert.equal(finalMap['ep-async-1'], undefined);
+    assert.equal(finalMap['ep-async-3'], undefined);
+    for (const idx of [0, 2, 4, 5, 6, 7]) {
+      assert.equal(finalMap[`ep-async-${idx}`]?.name, `async-s-${idx}`);
+    }
+  } finally {
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});

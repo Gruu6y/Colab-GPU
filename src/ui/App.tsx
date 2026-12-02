@@ -13,6 +13,7 @@ import { TaskPipeline } from './components/TaskPipeline';
 import { useI18n } from './lib/i18n';
 import { EXPECTED_PROTOCOL_VERSION, mcpClient } from './lib/mcp-client';
 import {
+  classifyRuntimeUsage,
   createClientSyncTracker,
   GPU_CATALOG,
   isLiveCheckForceableError,
@@ -65,6 +66,49 @@ const EMPTY_LIVE_SNAPSHOT: DashboardSnapshot = {
   },
   fetchedAt: new Date(0).toISOString(),
 };
+
+function recomputeSnapshotTotals(
+  snap: DashboardSnapshot,
+  idleAlertMinutes: number
+): DashboardSnapshot {
+  let ghostCount = 0;
+  let idleBurnCount = 0;
+  let readyCount = 0;
+  let inUseCount = 0;
+
+  for (const rt of snap.runtimes) {
+    const usage = classifyRuntimeUsage(rt, idleAlertMinutes);
+    if (usage === 'ghost') {
+      ghostCount += 1;
+    } else if (usage === 'idle_burn') {
+      if (isRuntimeSnoozed(rt)) {
+        if (rt.leaseState === 'ready') {
+          readyCount += 1;
+        } else {
+          inUseCount += 1;
+        }
+      } else {
+        idleBurnCount += 1;
+      }
+    } else if (usage === 'ready') {
+      readyCount += 1;
+    } else {
+      inUseCount += 1;
+    }
+  }
+
+  return {
+    ...snap,
+    totals: {
+      ...snap.totals,
+      activeRuntimeCount: snap.runtimes.length,
+      ghostCount,
+      idleBurnCount,
+      readyCount,
+      inUseCount,
+    },
+  };
+}
 
 function getDiskBuildId(): string | null {
   if (typeof window === 'undefined') return null;
@@ -256,18 +300,21 @@ export const App: React.FC = () => {
   );
 
   const fetchLive = useCallback(
-    async (opts?: { silent?: boolean; force?: boolean }): Promise<boolean> => {
+    async (opts?: { silent?: boolean; force?: boolean; bypassInFlight?: boolean }): Promise<boolean> => {
       if (!mcpClient.isHostConnected()) return false;
       const seq = ++fetchSeqRef.current;
       const silent = Boolean(opts?.silent);
       const force = Boolean(opts?.force);
+      const bypassInFlight = Boolean(opts?.bypassInFlight);
       if (silent) {
         setBackgroundSyncing(true);
       } else {
         setLoading(true);
       }
       try {
-        const rawSnap = force ? await mcpClient.refreshDashboard() : await mcpClient.getDashboard();
+        const rawSnap = force
+          ? await mcpClient.refreshDashboard({ bypassInFlight })
+          : await mcpClient.getDashboard();
         if (seq !== fetchSeqRef.current) return false;
         const normalized = normalizeDashboardSnapshot(rawSnap, DEFAULT_LIVE_CONFIG);
         const guarded = mergeLiveSnapshotWithGuard(
@@ -1125,6 +1172,44 @@ export const App: React.FC = () => {
     }
   };
 
+  const applyOptimisticRuntimePatch = useCallback(
+    (
+      endpoint: string,
+      updater: (rt: RuntimeView) => RuntimeView,
+      options?: { clearGhostAlert?: boolean }
+    ): DashboardSnapshot | null => {
+      let prevCaptured: DashboardSnapshot | null = null;
+      const patchSnap = (snap: DashboardSnapshot): DashboardSnapshot => {
+        const nextRuntimes = snap.runtimes.map((r) => (r.endpoint === endpoint ? updater(r) : r));
+        const nextAlerts = options?.clearGhostAlert
+          ? snap.alerts.filter((a) => !(a.code === 'GHOST_GPU' && a.endpoint === endpoint))
+          : snap.alerts;
+        const idleAlertMin = snap.config?.idleAlertMinutes ?? 15;
+        return recomputeSnapshotTotals(
+          {
+            ...snap,
+            runtimes: nextRuntimes,
+            alerts: nextAlerts,
+          },
+          idleAlertMin
+        );
+      };
+
+      setDashboard((prev) => {
+        prevCaptured = prev;
+        return patchSnap(prev);
+      });
+      if (lastLiveSnapRef.current) {
+        if (!prevCaptured) {
+          prevCaptured = lastLiveSnapRef.current;
+        }
+        lastLiveSnapRef.current = patchSnap(lastLiveSnapRef.current);
+      }
+      return prevCaptured;
+    },
+    []
+  );
+
   const handleUpdateLease = async (endpoint: string, owner: string) => {
     if (!hostConnected) {
       showToast(
@@ -1132,16 +1217,113 @@ export const App: React.FC = () => {
       );
       return;
     }
+    const cleanOwner = owner.trim();
+    const rt = dashboard.runtimes.find((r) => r.endpoint === endpoint);
     fetchSeqRef.current += 1;
+
+    const prevSnap = applyOptimisticRuntimePatch(
+      endpoint,
+      (cur) => {
+        const nextIsGhost = cleanOwner ? false : cur.isGhost;
+        const fallbackOwner =
+          cur.sessionName && !cur.sessionName.startsWith('[?]')
+            ? `session:${cur.sessionName}`
+            : '未登记归属';
+        return {
+          ...cur,
+          leaseState: 'in_use',
+          isGhost: nextIsGhost,
+          owner: cleanOwner || fallbackOwner,
+          ...(cleanOwner ? { ownerNote: '' } : {}),
+        };
+      },
+      { clearGhostAlert: Boolean(cleanOwner) }
+    );
+
     try {
-      await mcpClient.callTool('app_update_lease', { endpoint, owner });
-      await fetchLive({ force: true });
-      showToast(pick(`已更新归属标签：${owner}`, `Updated lease owner: ${owner}`));
+      await mcpClient.callTool('app_update_lease', {
+        endpoint,
+        owner: cleanOwner,
+        ...(rt
+          ? {
+              accountId: rt.accountId,
+              sessionName: rt.sessionName.startsWith('[?]') ? rt.endpoint : rt.sessionName,
+              accelerator: rt.accelerator,
+              machineShape: rt.machineShape === 'High-RAM' ? 'High-RAM' : 'Standard',
+              vramGb: rt.resources?.vramTotalGb ?? null,
+            }
+          : {}),
+      });
+      showToast(
+        cleanOwner
+          ? pick(`已更新归属标签：${cleanOwner}`, `Updated lease owner: ${cleanOwner}`)
+          : pick('已清除自定义归属标签', 'Cleared custom lease owner')
+      );
+      await fetchLive({ force: true, bypassInFlight: true });
     } catch (err) {
+      if (prevSnap) {
+        lastLiveSnapRef.current = prevSnap;
+        setDashboard(prevSnap);
+      }
       showToast(
         pick(
           `更新归属失败: ${err instanceof Error ? err.message : String(err)}`,
           `Failed to update lease: ${err instanceof Error ? err.message : String(err)}`
+        )
+      );
+    }
+  };
+
+  const handleSetLeaseReady = async (rt: RuntimeView) => {
+    if (!hostConnected) {
+      showToast(
+        pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
+      );
+      return;
+    }
+    fetchSeqRef.current += 1;
+
+    const prevSnap = applyOptimisticRuntimePatch(
+      rt.endpoint,
+      (cur) => ({
+        ...cur,
+        leaseState: 'ready',
+        isGhost: false,
+        sessionName: cur.sessionName.startsWith('[?]') ? cur.endpoint : cur.sessionName,
+        owner: '待用 · 等待 Agent 认领',
+        snoozeUntil: null,
+        keepConfirmed: false,
+      }),
+      { clearGhostAlert: true }
+    );
+
+    try {
+      await mcpClient.callTool('app_update_lease', {
+        endpoint: rt.endpoint,
+        owner: '',
+        state: 'ready',
+        accountId: rt.accountId,
+        sessionName: rt.sessionName.startsWith('[?]') ? rt.endpoint : rt.sessionName,
+        accelerator: rt.accelerator,
+        machineShape: rt.machineShape === 'High-RAM' ? 'High-RAM' : 'Standard',
+        vramGb: rt.resources?.vramTotalGb ?? null,
+      });
+      showToast(
+        pick(
+          `已将 ${rt.sessionName} 放入待用 (READY) 池，Agent 可直接发现认领`,
+          `Moved ${rt.sessionName} into READY pool for Agent discover/claim`
+        )
+      );
+      await fetchLive({ force: true, bypassInFlight: true });
+    } catch (err) {
+      if (prevSnap) {
+        lastLiveSnapRef.current = prevSnap;
+        setDashboard(prevSnap);
+      }
+      showToast(
+        pick(
+          `设为待用失败: ${err instanceof Error ? err.message : String(err)}`,
+          `Failed to set card READY: ${err instanceof Error ? err.message : String(err)}`
         )
       );
     }
@@ -1522,7 +1704,8 @@ export const App: React.FC = () => {
                     runtime={rt}
                     idleAlertMinutes={dashboard.config?.idleAlertMinutes}
                     onRequestStop={(target) => setConfirmRuntime(target)}
-                    onUpdateLease={(ep, owner) => void handleUpdateLease(ep, owner)}
+                    onUpdateLease={(ep, owner) => handleUpdateLease(ep, owner)}
+                    onSetLeaseReady={(target) => handleSetLeaseReady(target)}
                     onToggleKeepAlive={(ep, next) => void handleToggleKeepAlive(ep, next)}
                     onToggleKeepConfirmed={(ep, keep, mins) =>
                       void handleToggleKeepConfirmed(ep, keep, mins)

@@ -8,7 +8,7 @@ import type { KeepAliveManager } from '../colab/keepalive.js';
 import type { RaceJobSnapshot, RaceManager } from '../colab/racer.js';
 import { scrubProxyCredentialsFromText } from '../net/proxy-pool.js';
 import type { DashboardCache } from '../state/dashboard-cache.js';
-import { removeLegacySessionByEndpoint } from '../state/legacy-sync.js';
+import { readLegacySessionMap, removeLegacySessionByEndpointAsync } from '../state/legacy-sync.js';
 import type { PluginStore } from '../state/store.js';
 import type { PluginUpdater } from '../updater/updater.js';
 import { buildLiveDashboard } from './dashboard.js';
@@ -632,10 +632,47 @@ export function registerAgentTools(
     async (args) => {
       const action = args.action ?? 'ready';
       if (action === 'ready') {
-        const updated = await store.releaseCardToReady(args.endpoint);
+        let updated = await store.releaseCardToReady(args.endpoint);
+        if (!updated) {
+          const metas = await store.listAccounts();
+          for (const m of metas) {
+            if (m.frozen) continue;
+            const active = await api.listAssignments(m.id).catch(() => []);
+            const liveAssignment = active.find((a) => a.endpoint === args.endpoint);
+            if (!liveAssignment) continue;
+
+            const legacyMap = readLegacySessionMap(m.legacySessionsPath);
+            const legacy = legacyMap[args.endpoint];
+            const rawShape = String(liveAssignment.machineShape ?? '').toUpperCase();
+            const machineShape: 'High-RAM' | 'Standard' =
+              liveAssignment.machineShape === 1 || rawShape === '1' || rawShape.includes('HM') || rawShape.includes('HIGH')
+                ? 'High-RAM'
+                : 'Standard';
+            const accelerator = String(liveAssignment.accelerator || legacy?.accelerator || 'GPU');
+            const sessionName = legacy?.name || args.endpoint;
+
+            updated = await store.registerReadyCard({
+              endpoint: args.endpoint,
+              sessionName,
+              accountId: m.id,
+              accelerator,
+              machineShape,
+              note: '手动归还待用池',
+            });
+            break;
+          }
+        }
         cache?.invalidateAll();
         if (!updated) {
-          throw new Error(`未找到该显卡租约记录: ${args.endpoint}`);
+          throw new Error(`未找到该显卡租约记录，且未在任何活跃账号下检测到运行中的显卡: ${args.endpoint}`);
+        }
+        if (updated.accountId) {
+          void keepAlive?.onLeaseUpdated({
+            endpoint: args.endpoint,
+            accountId: updated.accountId,
+            isGhost: false,
+            leaseKeepAlive: updated.keepAliveEnabled,
+          });
         }
         return {
           content: [{ type: 'text', text: `已将 ${args.endpoint} 放回 READY（待用）池` }],
@@ -666,7 +703,7 @@ export function registerAgentTools(
         await store.removeLease(args.endpoint);
         const meta = await store.getAccountMeta(accountId);
         if (meta?.legacySessionsPath) {
-          removeLegacySessionByEndpoint(meta.legacySessionsPath, args.endpoint);
+          await removeLegacySessionByEndpointAsync(meta.legacySessionsPath, args.endpoint);
         }
       }
       cache?.invalidateEndpoint(args.endpoint);

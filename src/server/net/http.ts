@@ -74,9 +74,11 @@ export function isRetryableNetworkError(err: unknown): boolean {
     text.includes('ENETUNREACH') ||
     text.includes('EAI_AGAIN') ||
     text.includes('UND_ERR_SOCKET') ||
+    text.includes('UND_ERR_CLOSED') ||
     text.includes('UND_ERR_CONNECT_TIMEOUT') ||
     text.includes('UND_ERR_HEADERS_TIMEOUT') ||
     text.includes('UND_ERR_BODY_TIMEOUT') ||
+    text.includes('CLIENT IS CLOSED') ||
     text.includes('FETCH FAILED') ||
     text.includes('OTHER SIDE CLOSED') ||
     text.includes('SOCKET HANG UP')
@@ -199,7 +201,11 @@ export async function httpRequest(url: string, opts: HttpOptions): Promise<HttpR
       : 0;
 
     const localController = new AbortController();
-    const timeoutId = setTimeout(() => localController.abort(), timeoutMs);
+    let localTimedOut = false;
+    const timeoutId = setTimeout(() => {
+      localTimedOut = true;
+      localController.abort();
+    }, timeoutMs);
     const onCallerAbort = () => localController.abort();
     opts.signal?.addEventListener('abort', onCallerAbort, { once: true });
 
@@ -271,10 +277,11 @@ export async function httpRequest(url: string, opts: HttpOptions): Promise<HttpR
       const proxyAuth = isProxyAuthError(err);
 
       if (selected && (retryable || proxyAuth)) {
-        // recordFailure recycles ONLY selected.node's ProxyAgent and updates circuit breaker
+        // Solo-proxy request timeout must NOT recycle the ProxyAgent and break unrelated concurrent requests
         pool.recordFailure(selected.node.id, formatReadableNetworkError(err), false, {
           poolSize,
           immediateCooldown: proxyAuth,
+          skipRecycle: localTimedOut && poolSize === 1,
         });
         excludedNodeIds.add(selected.node.id);
       }

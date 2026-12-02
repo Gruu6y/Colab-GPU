@@ -16,7 +16,8 @@ import {
 import type { DashboardCache } from '../state/dashboard-cache.js';
 import {
   importLegacyAccount,
-  removeLegacySessionByEndpoint,
+  readLegacySessionMap,
+  removeLegacySessionByEndpointAsync,
   scanLegacyAccounts,
 } from '../state/legacy-sync.js';
 import type { PluginStore } from '../state/store.js';
@@ -614,7 +615,7 @@ export function registerAppOnlyTools(
         await store.removeLease(args.endpoint);
         const meta = await store.getAccountMeta(args.accountId);
         if (meta?.legacySessionsPath) {
-          removeLegacySessionByEndpoint(meta.legacySessionsPath, args.endpoint);
+          await removeLegacySessionByEndpointAsync(meta.legacySessionsPath, args.endpoint);
         }
       }
       cache?.invalidateEndpoint(args.endpoint);
@@ -639,20 +640,112 @@ export function registerAppOnlyTools(
     'app_update_lease',
     {
       title: 'Update Runtime Lease Owner',
-      description: 'Persist session/project owner tag for an active runtime endpoint.',
+      description:
+        'Persist session/project owner tag or move an active runtime endpoint into READY standby state (UI-only).',
       inputSchema: {
         endpoint: z.string(),
         owner: z.string(),
         note: z.string().optional(),
+        state: z.enum(['in_use', 'ready']).optional(),
+        accountId: z.string().optional(),
+        sessionName: z.string().optional(),
+        accelerator: z.string().optional(),
+        machineShape: z.enum(['High-RAM', 'Standard']).optional(),
+        vramGb: z.number().nullable().optional(),
       },
       _meta: appMeta,
     },
     async (args) => {
-      const leases = await store.updateLease(args.endpoint, args.owner, args.note || '');
+      const cleanEndpoint = args.endpoint.trim();
+      const fallbackMeta = {
+        ...(args.accountId?.trim() ? { accountId: args.accountId.trim() } : {}),
+        ...(args.sessionName?.trim() ? { sessionName: args.sessionName.trim() } : {}),
+        ...(args.accelerator?.trim() ? { accelerator: args.accelerator.trim() } : {}),
+        ...(args.machineShape ? { machineShape: args.machineShape } : {}),
+        ...(args.vramGb !== undefined ? { vramGb: args.vramGb } : {}),
+      };
+
+      if (args.state === 'ready') {
+        let lease = await store.releaseCardToReady(cleanEndpoint, fallbackMeta);
+        if (!lease) {
+          let resolvedAccountId = fallbackMeta.accountId;
+          let resolvedSessionName = fallbackMeta.sessionName;
+          let resolvedAccelerator = fallbackMeta.accelerator;
+          let resolvedShape = fallbackMeta.machineShape;
+
+          if (!resolvedAccountId || !resolvedAccelerator) {
+            const metas = await store.listAccounts();
+            for (const m of metas) {
+              if (m.frozen) continue;
+              const active = await api.listAssignments(m.id).catch(() => []);
+              const liveAssignment = active.find((a) => a.endpoint === cleanEndpoint);
+              if (!liveAssignment) continue;
+
+              const legacyMap = readLegacySessionMap(m.legacySessionsPath);
+              const legacy = legacyMap[cleanEndpoint];
+              const rawShape = String(liveAssignment.machineShape ?? '').toUpperCase();
+              const shapeFromLive: 'High-RAM' | 'Standard' =
+                liveAssignment.machineShape === 1 ||
+                rawShape === '1' ||
+                rawShape.includes('HM') ||
+                rawShape.includes('HIGH')
+                  ? 'High-RAM'
+                  : 'Standard';
+
+              resolvedAccountId = resolvedAccountId || m.id;
+              resolvedSessionName = resolvedSessionName || legacy?.name || cleanEndpoint;
+              resolvedAccelerator =
+                resolvedAccelerator || String(liveAssignment.accelerator || legacy?.accelerator || 'GPU');
+              resolvedShape = resolvedShape || shapeFromLive;
+              break;
+            }
+          }
+
+          if (!resolvedAccountId) {
+            throw new Error('无法确定显卡所属账号，请刷新面板后重试');
+          }
+
+          lease = await store.registerReadyCard({
+            endpoint: cleanEndpoint,
+            sessionName: resolvedSessionName || cleanEndpoint,
+            accountId: resolvedAccountId,
+            accelerator: resolvedAccelerator || 'GPU',
+            machineShape: resolvedShape || 'Standard',
+            vramGb: fallbackMeta.vramGb ?? null,
+            note: args.note?.trim() || '面板手动设为待用',
+          });
+        }
+
+        if (lease.accountId) {
+          void keepAlive?.onLeaseUpdated({
+            endpoint: cleanEndpoint,
+            accountId: lease.accountId,
+            isGhost: false,
+            leaseKeepAlive: lease.keepAliveEnabled,
+          });
+        }
+        cache?.invalidateAll();
+        const leases = await store.getLeases();
+        return {
+          content: [{ type: 'text', text: `Lease set to READY for ${cleanEndpoint}` }],
+          structuredContent: { leases, lease } as unknown as Record<string, unknown>,
+        };
+      }
+
+      const leases = await store.updateLease(cleanEndpoint, args.owner, args.note || '', fallbackMeta);
+      const updatedLease = leases[cleanEndpoint] ?? null;
+      if (updatedLease?.accountId) {
+        void keepAlive?.onLeaseUpdated({
+          endpoint: cleanEndpoint,
+          accountId: updatedLease.accountId,
+          isGhost: false,
+          leaseKeepAlive: updatedLease.keepAliveEnabled,
+        });
+      }
       cache?.invalidateAll();
       return {
-        content: [{ type: 'text', text: `Lease updated for ${args.endpoint}` }],
-        structuredContent: { leases } as unknown as Record<string, unknown>,
+        content: [{ type: 'text', text: `Lease updated for ${cleanEndpoint}` }],
+        structuredContent: { leases, lease: updatedLease } as unknown as Record<string, unknown>,
       };
     }
   );
