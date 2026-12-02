@@ -63,7 +63,7 @@ If you need new GPUs:
 1. Update the Task Pool to `done` (or `failed`), `progress: 100`, and clear GPU bindings (`assignedEndpoint: null, assignedEndpoints: null`) via `colab_task_update` (or `task-ping.mjs --status done --progress 100 --clear-gpu`).
 2. Release every claimed GPU promptly via `colab_release_card`:
    - `action: "stop"` — user has no further tasks or explicitly wants billing stopped.
-   - `action: "release_to_ready"` — user has immediate follow-up work on the card.
+   - `action: "ready"` — user has immediate follow-up work on the card.
    - Unclear -> ask concisely; idle billable GPUs must not sit unclaimed.
 
 ## 6. Hard Safety Rules

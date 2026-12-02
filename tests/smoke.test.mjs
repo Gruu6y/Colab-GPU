@@ -148,6 +148,13 @@ test('MCP stdio server initializes, serves ui:// resource, and enforces visibili
     assert.ok(byName.colab_refresh_card_token, 'colab_refresh_card_token must exist');
     assert.equal(byName.colab_refresh_card_token._meta?.ui?.visibility, undefined, 'colab_refresh_card_token must be model-visible');
 
+    assert.ok(byName.colab_release_card, 'colab_release_card must exist');
+    assert.equal(byName.colab_release_card._meta?.ui?.visibility, undefined, 'colab_release_card must be model-visible');
+    const releaseActionEnum = byName.colab_release_card.inputSchema?.properties?.action?.enum || [];
+    assert.ok(releaseActionEnum.includes('ready'), 'colab_release_card action enum must include ready');
+    assert.ok(releaseActionEnum.includes('release_to_ready'), 'colab_release_card action enum must include release_to_ready');
+    assert.ok(releaseActionEnum.includes('stop'), 'colab_release_card action enum must include stop');
+
     for (const raceAgentTool of ['colab_race_start', 'colab_race_status', 'colab_race_stop']) {
       assert.ok(byName[raceAgentTool], `${raceAgentTool} must exist`);
       assert.equal(

@@ -1082,12 +1082,17 @@ export function registerAgentTools(
         'Release a claimed Colab GPU card either back to READY (待用) standby pool for another Agent or stop/unassign it completely.',
       inputSchema: {
         endpoint: z.string(),
-        action: z.enum(['ready', 'stop']).optional(),
+        action: z
+          .enum(['ready', 'release_to_ready', 'stop'])
+          .optional()
+          .describe(
+            'Use "ready" (default; return card to READY standby pool) or "stop" (stop/unassign billing). "release_to_ready" is accepted as a legacy alias for "ready".'
+          ),
       },
     },
     async (args) => {
       const action = args.action ?? 'ready';
-      if (action === 'ready') {
+      if (action === 'ready' || action === 'release_to_ready') {
         let updated = await store.releaseCardToReady(args.endpoint);
         if (!updated) {
           const metas = await store.listAccounts();
