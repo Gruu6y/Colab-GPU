@@ -38,6 +38,8 @@ export interface AccountMeta {
   email: string;
   note?: string;
   tierTag?: string;
+  frozen?: boolean;
+  frozenAt?: string;
   source: 'oauth' | 'imported';
   legacySessionsPath?: string;
   legacyAdcPath?: string;
@@ -865,6 +867,25 @@ export class PluginStore {
     });
   }
 
+  async setAccountFrozen(accountId: string, frozen: boolean): Promise<AccountMeta | null> {
+    await this.ensureInitialized();
+    const safeId = sanitizeId(accountId);
+    return this.withDomainLock(`account:${safeId}`, async () => {
+      const existing = await this.getAccountMeta(safeId);
+      if (!existing) return null;
+      const next: AccountMeta = { ...existing };
+      if (frozen) {
+        next.frozen = true;
+        next.frozenAt = existing.frozen && existing.frozenAt ? existing.frozenAt : new Date().toISOString();
+      } else {
+        delete next.frozen;
+        delete next.frozenAt;
+      }
+      writeJsonAtomic(path.join(this.accountsDir, safeId, 'meta.json'), next);
+      return next;
+    });
+  }
+
   async removeAccount(accountId: string): Promise<boolean> {
     await this.ensureInitialized();
     const safeId = sanitizeId(accountId);
@@ -882,6 +903,7 @@ export class PluginStore {
         writeJsonAtomic(this.ledgerPath, ledger);
       }
     });
+    await this.pruneMissingLeases(safeId, new Set());
     return true;
   }
 

@@ -8,10 +8,13 @@ interface AccountStripProps {
   selectedAccountId: string | null;
   totalBalance: number;
   backendStale?: boolean;
+  busyAccountId?: string | null;
   onSelectAccount: (accountId: string | null) => void;
   onOpenAuthModal: () => void;
   onOpenAccountManageModal: () => void;
   onUpdateAccountNote: (accountId: string, note: string) => Promise<void> | void;
+  onToggleFreezeAccount: (accountId: string, frozen: boolean) => Promise<void> | void;
+  onRequestDeleteAccount: (accountId: string) => void;
   onRefresh?: () => void;
 }
 
@@ -51,10 +54,13 @@ export const AccountStrip: React.FC<AccountStripProps> = ({
   selectedAccountId,
   totalBalance,
   backendStale = false,
+  busyAccountId = null,
   onSelectAccount,
   onOpenAuthModal,
   onOpenAccountManageModal,
   onUpdateAccountNote,
+  onToggleFreezeAccount,
+  onRequestDeleteAccount,
   onRefresh,
 }) => {
   const { isEn, pick } = useI18n();
@@ -103,9 +109,9 @@ export const AccountStrip: React.FC<AccountStripProps> = ({
             type="button"
             className="btn"
             onClick={onOpenAccountManageModal}
-            title={pick('查看或编辑各账号备注', 'Manage account labels & notes')}
+            title={pick('管理账号备注、冻结或删除凭据', 'Manage account notes, freeze, or remove credentials')}
           >
-            {pick('备注', 'Notes')}
+            {pick('管理', 'Manage')}
           </button>
           <button type="button" className="btn" onClick={onOpenAuthModal}>
             {pick('+ 登录', '+ Sign In')}
@@ -124,13 +130,15 @@ export const AccountStrip: React.FC<AccountStripProps> = ({
         <div className="account-list">
           {accounts.map((acct) => {
             const isSelected = selectedAccountId === acct.id;
+            const isFrozen = Boolean(acct.frozen || acct.syncState === 'frozen');
+            const isActionBusy = busyAccountId === acct.id;
             const rate = Number(acct.ccu?.consumptionRateHourly ?? 0);
             const balance = Number(acct.ccu?.currentBalance ?? 0);
             const activeCount = acct.activeGpuCount ?? acct.ccu?.assignmentsCount ?? 0;
             const gpus = acct.eligibleGpus || acct.ccu?.eligibleGpus || [];
             const tpus = acct.eligibleTpus || acct.ccu?.eligibleTpus || [];
             const totalSpecsCount = gpus.length + tpus.length;
-            const isExpanded = expandedSpecsId === acct.id;
+            const isExpanded = !isFrozen && expandedSpecsId === acct.id;
             const isEditing = editingId === acct.id;
             const exp = acct.expiringBatch;
             const unknownTxt = pick('未知', 'Unknown');
@@ -140,7 +148,7 @@ export const AccountStrip: React.FC<AccountStripProps> = ({
                 key={acct.id}
                 role="button"
                 tabIndex={0}
-                className={`acct-card ${isSelected ? 'selected' : ''}`}
+                className={`acct-card ${isSelected ? 'selected' : ''} ${isFrozen ? 'frozen' : ''}`}
                 onClick={() => onSelectAccount(isSelected ? null : acct.id)}
                 onKeyDown={(e) => {
                   if (isEditing) return;
@@ -156,7 +164,18 @@ export const AccountStrip: React.FC<AccountStripProps> = ({
                       <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                         {acct.label}
                       </span>
-                      {acct.syncState === 'stale' ? (
+                      {isFrozen ? (
+                        <span
+                          className="badge frozen"
+                          title={
+                            acct.frozenAt
+                              ? `${pick('已冻结于', 'Frozen at')} ${formatDateShort(acct.frozenAt)}`
+                              : pick('该凭据已冻结，暂停同步与抢卡', 'Credentials frozen; sync and racing paused')
+                          }
+                        >
+                          {pick('❄ 已冻结', '❄ Frozen')}
+                        </span>
+                      ) : acct.syncState === 'stale' ? (
                         <span
                           className="badge muted"
                           title={
@@ -180,14 +199,56 @@ export const AccountStrip: React.FC<AccountStripProps> = ({
                         )
                       )}
                       {!isEditing && (
-                        <button
-                          type="button"
-                          className="acct-note-btn"
-                          title={acct.note ? pick('编辑备注', 'Edit note') : pick('添加备注', 'Add note')}
-                          onClick={(e) => startEdit(acct, e)}
-                        >
-                          ✎{acct.note ? '' : pick(' 备注', ' Note')}
-                        </button>
+                        <div className="acct-inline-actions" onClick={(e) => e.stopPropagation()}>
+                          <button
+                            type="button"
+                            className="acct-note-btn"
+                            title={acct.note ? pick('编辑备注', 'Edit note') : pick('添加备注', 'Add note')}
+                            onClick={(e) => startEdit(acct, e)}
+                          >
+                            ✎{acct.note ? '' : pick(' 备注', ' Note')}
+                          </button>
+                          <button
+                            type="button"
+                            className="acct-icon-btn"
+                            disabled={isActionBusy || (!isFrozen && acct.lockedByActiveGpu)}
+                            title={
+                              isFrozen
+                                ? pick(`解冻凭据 ${acct.label}`, `Unfreeze ${acct.label}`)
+                                : acct.lockedByActiveGpu
+                                  ? pick('有活跃 GPU 运行中，请先停机再冻结', 'Stop active GPUs before freezing')
+                                  : pick(`冻结凭据 ${acct.label}`, `Freeze ${acct.label}`)
+                            }
+                            aria-label={
+                              isFrozen
+                                ? pick(`解冻凭据 ${acct.label}`, `Unfreeze ${acct.label}`)
+                                : pick(`冻结凭据 ${acct.label}`, `Freeze ${acct.label}`)
+                            }
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void onToggleFreezeAccount(acct.id, !isFrozen);
+                            }}
+                          >
+                            {isFrozen ? '☀' : '❄'}
+                          </button>
+                          <button
+                            type="button"
+                            className="acct-icon-btn danger"
+                            disabled={isActionBusy || (!isFrozen && acct.lockedByActiveGpu)}
+                            title={
+                              !isFrozen && acct.lockedByActiveGpu
+                                ? pick('有活跃 GPU 运行中，请先停机再删除', 'Stop active GPUs before removing')
+                                : pick(`删除凭据 ${acct.label}`, `Remove ${acct.label}`)
+                            }
+                            aria-label={pick(`删除凭据 ${acct.label}`, `Remove ${acct.label}`)}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onRequestDeleteAccount(acct.id);
+                            }}
+                          >
+                            ✕
+                          </button>
+                        </div>
                       )}
                     </div>
 
@@ -245,28 +306,36 @@ export const AccountStrip: React.FC<AccountStripProps> = ({
                     )}
 
                     <div className="acct-meta-row">
-                      {acct.rateLimited412 ? (
-                        <span className="slot-pill full">{pick('412 暂满', '412 Quota Full')}</span>
-                      ) : activeCount > 0 ? (
-                        <span className="slot-pill busy">
-                          {isEn ? `${activeCount} Active` : `在烧 ${activeCount} 卡`}
+                      {isFrozen ? (
+                        <span className="slot-pill frozen">
+                          {pick('暂停同步与抢卡', 'Sync & race paused')}
                         </span>
                       ) : (
-                        <span className="slot-pill">{pick('空闲', 'Idle')}</span>
-                      )}
+                        <>
+                          {acct.rateLimited412 ? (
+                            <span className="slot-pill full">{pick('412 暂满', '412 Quota Full')}</span>
+                          ) : activeCount > 0 ? (
+                            <span className="slot-pill busy">
+                              {isEn ? `${activeCount} Active` : `在烧 ${activeCount} 卡`}
+                            </span>
+                          ) : (
+                            <span className="slot-pill">{pick('空闲', 'Idle')}</span>
+                          )}
 
-                      <button
-                        type="button"
-                        className={`acct-specs-btn ${isExpanded ? 'open' : ''}`}
-                        aria-expanded={isExpanded}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setExpandedSpecsId(isExpanded ? null : acct.id);
-                        }}
-                      >
-                        {pick('可用卡型', 'Eligible GPUs')}
-                        {totalSpecsCount > 0 ? ` (${totalSpecsCount})` : ''} {isExpanded ? '▴' : '▾'}
-                      </button>
+                          <button
+                            type="button"
+                            className={`acct-specs-btn ${isExpanded ? 'open' : ''}`}
+                            aria-expanded={isExpanded}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setExpandedSpecsId(isExpanded ? null : acct.id);
+                            }}
+                          >
+                            {pick('可用卡型', 'Eligible GPUs')}
+                            {totalSpecsCount > 0 ? ` (${totalSpecsCount})` : ''} {isExpanded ? '▴' : '▾'}
+                          </button>
+                        </>
+                      )}
 
                       {exp && (
                         <span
@@ -287,17 +356,19 @@ export const AccountStrip: React.FC<AccountStripProps> = ({
 
                   <div className="acct-right tabular">
                     <div
-                      className={`acct-cu ${acct.syncState === 'stale' || acct.status === 'error' ? 'stale' : ''}`}
+                      className={`acct-cu ${isFrozen || acct.syncState === 'stale' || acct.status === 'error' ? 'stale' : ''}`}
                       title={
-                        acct.syncState === 'stale' || acct.status === 'error'
-                          ? `${pick('上次同步', 'Last synced')} ${formatTimeHms(acct.lastSyncedAt, unknownTxt)}`
-                          : undefined
+                        isFrozen
+                          ? pick('凭据已冻结，余额暂不拉取', 'Credentials frozen; balance sync paused')
+                          : acct.syncState === 'stale' || acct.status === 'error'
+                            ? `${pick('上次同步', 'Last synced')} ${formatTimeHms(acct.lastSyncedAt, unknownTxt)}`
+                            : undefined
                       }
                     >
-                      {acct.ccu ? `${balance.toFixed(1)} CU` : '--'}
+                      {!isFrozen && acct.ccu ? `${balance.toFixed(1)} CU` : '--'}
                     </div>
                     <div className="acct-rate">
-                      {activeCount > 0 ? `${rate.toFixed(2)}/hr` : '0.00/hr'}
+                      {isFrozen ? pick('已冻结', 'Frozen') : activeCount > 0 ? `${rate.toFixed(2)}/hr` : '0.00/hr'}
                     </div>
                   </div>
                 </div>

@@ -70,7 +70,7 @@ export interface ExpiringBatchSummary {
   trackedBatchCount: number;
 }
 
-export type AccountSyncState = 'fresh' | 'stale' | 'error';
+export type AccountSyncState = 'fresh' | 'stale' | 'error' | 'frozen';
 
 export interface AccountView {
   id: string;
@@ -78,6 +78,8 @@ export interface AccountView {
   email: string;
   note: string;
   tierTag?: string;
+  frozen?: boolean;
+  frozenAt?: string;
   activeGpuCount: number;
   rateLimited412?: boolean;
   eligibleGpus?: string[];
@@ -184,6 +186,7 @@ export interface DashboardSnapshot {
     freshCount: number;
     staleCount: number;
     errorCount: number;
+    frozenCount?: number;
   };
   activeRace?: ActiveRaceState | null;
   activeRaces?: ActiveRaceState[];

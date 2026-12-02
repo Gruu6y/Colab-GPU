@@ -151,8 +151,9 @@ function normalizeExpiringBatch(raw: unknown): ExpiringBatchSummary | null {
   };
 }
 
-function normalizeSyncState(raw: unknown, status: 'ok' | 'error'): AccountSyncState {
-  if (raw === 'fresh' || raw === 'stale' || raw === 'error') return raw;
+function normalizeSyncState(raw: unknown, status: 'ok' | 'error', frozen = false): AccountSyncState {
+  if (frozen) return 'frozen';
+  if (raw === 'fresh' || raw === 'stale' || raw === 'error' || raw === 'frozen') return raw;
   return status === 'error' ? 'error' : 'fresh';
 }
 
@@ -284,31 +285,36 @@ export function normalizeDashboardSnapshot(
 
   const accounts: AccountView[] = rawAccounts.map((acct) => {
     const acctRts = rawRuntimes.filter((r) => r.accountId === acct.id);
+    const frozen = Boolean(acct.frozen || acct.syncState === 'frozen');
     const ccuEligibleGpus = Array.isArray(acct.ccu?.eligibleGpus) ? acct.ccu.eligibleGpus : undefined;
     const ccuEligibleTpus = Array.isArray(acct.ccu?.eligibleTpus) ? acct.ccu.eligibleTpus : undefined;
-    const ccu = acct.ccu
-      ? {
-          currentBalance: Number(acct.ccu.currentBalance) || 0,
-          consumptionRateHourly: Number(acct.ccu.consumptionRateHourly) || 0,
-          assignmentsCount: Number(acct.ccu.assignmentsCount) || 0,
-          ...(ccuEligibleGpus ? { eligibleGpus: ccuEligibleGpus } : {}),
-          ...(ccuEligibleTpus ? { eligibleTpus: ccuEligibleTpus } : {}),
-        }
-      : null;
-    const activeGpuCount =
-      typeof acct.activeGpuCount === 'number' && Number.isFinite(acct.activeGpuCount)
+    const ccu =
+      !frozen && acct.ccu
+        ? {
+            currentBalance: Number(acct.ccu.currentBalance) || 0,
+            consumptionRateHourly: Number(acct.ccu.consumptionRateHourly) || 0,
+            assignmentsCount: Number(acct.ccu.assignmentsCount) || 0,
+            ...(ccuEligibleGpus ? { eligibleGpus: ccuEligibleGpus } : {}),
+            ...(ccuEligibleTpus ? { eligibleTpus: ccuEligibleTpus } : {}),
+          }
+        : null;
+    const activeGpuCount = frozen
+      ? 0
+      : typeof acct.activeGpuCount === 'number' && Number.isFinite(acct.activeGpuCount)
         ? acct.activeGpuCount
         : Math.max(acctRts.length, ccu?.assignmentsCount ?? 0);
 
-    const eligibleGpus =
-      Array.isArray(acct.eligibleGpus) && acct.eligibleGpus.length > 0
+    const eligibleGpus = frozen
+      ? undefined
+      : Array.isArray(acct.eligibleGpus) && acct.eligibleGpus.length > 0
         ? acct.eligibleGpus
         : ccuEligibleGpus;
-    const eligibleTpus =
-      Array.isArray(acct.eligibleTpus) && acct.eligibleTpus.length > 0
+    const eligibleTpus = frozen
+      ? undefined
+      : Array.isArray(acct.eligibleTpus) && acct.eligibleTpus.length > 0
         ? acct.eligibleTpus
         : ccuEligibleTpus;
-    const status = acct.status === 'error' ? 'error' : 'ok';
+    const status = frozen ? 'ok' : acct.status === 'error' ? 'error' : 'ok';
 
     return {
       id: acct.id,
@@ -316,8 +322,10 @@ export function normalizeDashboardSnapshot(
       email: acct.email,
       note: typeof acct.note === 'string' ? acct.note : '',
       ...(typeof acct.tierTag === 'string' && acct.tierTag ? { tierTag: acct.tierTag } : {}),
+      frozen,
+      ...(typeof acct.frozenAt === 'string' && acct.frozenAt ? { frozenAt: acct.frozenAt } : {}),
       activeGpuCount,
-      rateLimited412: Boolean(acct.rateLimited412),
+      rateLimited412: frozen ? false : Boolean(acct.rateLimited412),
       eligibleGpus,
       eligibleTpus,
       detectedTier: typeof acct.detectedTier === 'string' ? acct.detectedTier : undefined,
@@ -325,13 +333,15 @@ export function normalizeDashboardSnapshot(
       source: acct.source === 'oauth' ? 'oauth' : 'imported',
       createdAt: acct.createdAt || new Date().toISOString(),
       hasLegacyLink: Boolean(acct.hasLegacyLink),
-      lockedByActiveGpu: activeGpuCount > 0,
+      lockedByActiveGpu: frozen ? false : activeGpuCount > 0,
       status,
-      syncState: normalizeSyncState(acct.syncState, status),
+      syncState: normalizeSyncState(acct.syncState, status, frozen),
       ...(typeof acct.lastSyncedAt === 'string' ? { lastSyncedAt: acct.lastSyncedAt } : {}),
-      ...(typeof acct.consecutiveFailures === 'number' ? { consecutiveFailures: acct.consecutiveFailures } : {}),
-      ...(typeof acct.lastSyncError === 'string' ? { lastSyncError: acct.lastSyncError } : {}),
-      ...(acct.error ? { error: acct.error } : {}),
+      ...(typeof acct.consecutiveFailures === 'number'
+        ? { consecutiveFailures: frozen ? 0 : acct.consecutiveFailures }
+        : {}),
+      ...(typeof acct.lastSyncError === 'string' && !frozen ? { lastSyncError: acct.lastSyncError } : {}),
+      ...(acct.error && !frozen ? { error: acct.error } : {}),
       ccu,
     };
   });
@@ -390,11 +400,21 @@ export function normalizeDashboardSnapshot(
       ? raw.totals.totalHourlyBurn
       : accounts.reduce((s, a) => s + (a.ccu?.consumptionRateHourly ?? 0), 0);
 
-  const syncSummary = raw?.syncSummary ?? {
-    freshCount: accounts.filter((a) => a.syncState === 'fresh').length,
-    staleCount: accounts.filter((a) => a.syncState === 'stale').length,
-    errorCount: accounts.filter((a) => a.syncState === 'error').length,
-  };
+  const computedFrozenCount = accounts.filter((a) => a.frozen || a.syncState === 'frozen').length;
+  const syncSummary = raw?.syncSummary
+    ? {
+        ...raw.syncSummary,
+        frozenCount:
+          typeof raw.syncSummary.frozenCount === 'number'
+            ? raw.syncSummary.frozenCount
+            : computedFrozenCount,
+      }
+    : {
+        freshCount: accounts.filter((a) => a.syncState === 'fresh').length,
+        staleCount: accounts.filter((a) => a.syncState === 'stale').length,
+        errorCount: accounts.filter((a) => a.syncState === 'error').length,
+        frozenCount: computedFrozenCount,
+      };
 
   const validTaskStatus = (s: unknown): TaskStatus =>
     s === 'queued' || s === 'running' || s === 'done' || s === 'failed' ? s : 'queued';
@@ -527,6 +547,14 @@ export function createClientSyncTracker(): ClientSyncTracker {
 const CLIENT_ERROR_THRESHOLD = 3;
 const CLIENT_RESOURCE_MAX_AGE_MS = 5 * 60 * 1000;
 
+export function isLiveCheckForceableError(msg?: string): boolean {
+  if (!msg) return false;
+  if (msg.includes('活跃 GPU 运行中') || msg.includes('抢卡任务运行中')) {
+    return false;
+  }
+  return msg.includes('无法核验该账号是否有在跑 GPU') || msg.includes('force: true');
+}
+
 export function isClientAuthError(msg?: string): boolean {
   if (!msg) return false;
   const lower = msg.toLowerCase();
@@ -554,6 +582,27 @@ export function mergeLiveSnapshotWithGuard(
   const mergedAccounts: AccountView[] = incoming.accounts.map((acct) => {
     const prevAcct = prev?.accounts.find((a) => a.id === acct.id);
     const hasIncomingRuntimes = incoming.runtimes.some((r) => r.accountId === acct.id);
+
+    if (acct.frozen || acct.syncState === 'frozen') {
+      tracker.failureStreaks[acct.id] = 0;
+      return {
+        ...acct,
+        tierTag: acct.tierTag ?? prevAcct?.tierTag,
+        frozen: true,
+        activeGpuCount: 0,
+        rateLimited412: false,
+        eligibleGpus: undefined,
+        eligibleTpus: undefined,
+        expiringBatch: acct.expiringBatch ?? prevAcct?.expiringBatch ?? null,
+        lockedByActiveGpu: false,
+        status: 'ok',
+        syncState: 'frozen',
+        consecutiveFailures: 0,
+        lastSyncError: undefined,
+        error: undefined,
+        ccu: null,
+      };
+    }
 
     // Explicitly fresh from server
     if (acct.status === 'ok' && acct.syncState !== 'stale') {
@@ -727,6 +776,14 @@ export function mergeLiveSnapshotWithGuard(
   }
 
   const finalAccounts = mergedAccounts.map((acct) => {
+    if (acct.frozen || acct.syncState === 'frozen') {
+      return {
+        ...acct,
+        frozen: true,
+        activeGpuCount: 0,
+        lockedByActiveGpu: false,
+      };
+    }
     const acctRts = mergedRuntimes.filter((r) => r.accountId === acct.id);
     const activeGpuCount = acct.ccu
       ? Math.max(acctRts.length, acct.ccu.assignmentsCount)
@@ -737,6 +794,13 @@ export function mergeLiveSnapshotWithGuard(
       lockedByActiveGpu: activeGpuCount > 0,
     };
   });
+
+  const activeAccountIdSet = new Set(finalAccounts.map((a) => a.id));
+  for (const id of Object.keys(tracker.failureStreaks)) {
+    if (!activeAccountIdSet.has(id)) {
+      delete tracker.failureStreaks[id];
+    }
+  }
 
   const accountById = new Map(finalAccounts.map((a) => [a.id, a]));
   const runtimeByEp = new Map(mergedRuntimes.map((r) => [r.endpoint, r]));
@@ -818,6 +882,7 @@ export function mergeLiveSnapshotWithGuard(
       freshCount: finalAccounts.filter((a) => a.syncState === 'fresh').length,
       staleCount: finalAccounts.filter((a) => a.syncState === 'stale').length,
       errorCount: finalAccounts.filter((a) => a.syncState === 'error').length,
+      frozenCount: finalAccounts.filter((a) => a.frozen || a.syncState === 'frozen').length,
     },
   };
 }

@@ -6,6 +6,7 @@ import {
 } from '@modelcontextprotocol/ext-apps';
 import { getCurrentLocale } from './i18n';
 import type {
+  AccountView,
   DashboardSnapshot,
   ProxyNodeConfig,
   ProxyPoolSnapshot,
@@ -272,6 +273,36 @@ class McpBridgeClient {
       }
       throw err;
     }
+  }
+
+  async setAccountFrozen(
+    accountId: string,
+    frozen: boolean,
+    force = false
+  ): Promise<{ account?: AccountView }> {
+    try {
+      return await this.callTool<{ account?: AccountView }>('app_account_set_frozen', {
+        accountId,
+        frozen,
+        ...(force ? { force: true } : {}),
+      });
+    } catch (err) {
+      if (isUnknownToolError(err)) {
+        throw new Error(
+          getCurrentLocale() === 'en'
+            ? 'Backend server not yet reloaded (credential freeze unavailable). Toggle agy-colab off/on in Plugins Manager.'
+            : '后端进程尚未重载（暂不支持冻结凭据），请在 Plugins Manager 重载 agy-colab 后重试'
+        );
+      }
+      throw err;
+    }
+  }
+
+  async removeAccount(accountId: string, force = false): Promise<{ removed?: boolean }> {
+    return this.callTool<{ removed?: boolean }>('app_account_remove', {
+      accountId,
+      ...(force ? { force: true } : {}),
+    });
   }
 
   async checkUpdate(force = false): Promise<UpdateCheckResult> {

@@ -81,6 +81,16 @@ function evaluateAccountForSpecs(
   selectedSpecs: GpuCandidateId[],
   isEn: boolean
 ): AccountQualification {
+  if (acct.frozen || acct.syncState === 'frozen') {
+    return {
+      hasInfo: true,
+      specEligible: false,
+      funded: false,
+      qualifies: false,
+      reason: isEn ? 'Frozen' : '已冻结',
+    };
+  }
+
   const eligibleList =
     acct.eligibleGpus && acct.eligibleGpus.length > 0
       ? acct.eligibleGpus
@@ -143,8 +153,11 @@ export const RaceArena: React.FC<RaceArenaProps> = ({
     const currentIds = new Set(accounts.map((a) => a.id));
     prevAccountIdsRef.current = currentIds;
 
-    if (accountId !== '__auto__' && !currentIds.has(accountId)) {
-      setAccountId('__auto__');
+    if (accountId !== '__auto__') {
+      const target = accounts.find((a) => a.id === accountId);
+      if (!target || target.frozen || target.syncState === 'frozen') {
+        setAccountId('__auto__');
+      }
     }
     if (lastTargetAccountId && !currentIds.has(lastTargetAccountId)) {
       setLastTargetAccountId(null);
@@ -155,6 +168,11 @@ export const RaceArena: React.FC<RaceArenaProps> = ({
     }
   }, [accounts, accountId, lastTargetAccountId]);
 
+  const unfrozenAccounts = useMemo(
+    () => accounts.filter((a) => !a.frozen && a.syncState !== 'frozen'),
+    [accounts]
+  );
+
   const accountEvalMap = useMemo(() => {
     const map = new Map<string, AccountQualification>();
     for (const a of accounts) {
@@ -164,13 +182,13 @@ export const RaceArena: React.FC<RaceArenaProps> = ({
   }, [accounts, selectedSpecs, isEn]);
 
   const qualifiedAccounts = useMemo(
-    () => accounts.filter((a) => accountEvalMap.get(a.id)?.qualifies !== false),
-    [accounts, accountEvalMap]
+    () => unfrozenAccounts.filter((a) => accountEvalMap.get(a.id)?.qualifies !== false),
+    [unfrozenAccounts, accountEvalMap]
   );
 
   const hasAnyEligibilityInfo = useMemo(
-    () => accounts.some((a) => accountEvalMap.get(a.id)?.hasInfo),
-    [accounts, accountEvalMap]
+    () => unfrozenAccounts.some((a) => accountEvalMap.get(a.id)?.hasInfo),
+    [unfrozenAccounts, accountEvalMap]
   );
 
   const runningRaces = useMemo(
@@ -190,8 +208,8 @@ export const RaceArena: React.FC<RaceArenaProps> = ({
   }, [runningRaces]);
 
   const freeAccounts = useMemo(
-    () => accounts.filter((a) => !busyAccountIds.has(a.id)),
-    [accounts, busyAccountIds]
+    () => unfrozenAccounts.filter((a) => !busyAccountIds.has(a.id)),
+    [unfrozenAccounts, busyAccountIds]
   );
 
   const freeQualifiedAccounts = useMemo(
@@ -220,18 +238,23 @@ export const RaceArena: React.FC<RaceArenaProps> = ({
 
   const selectedAccount =
     accountId !== '__auto__' ? accounts.find((a) => a.id === accountId) ?? null : null;
+  const selectedAccountFrozen = Boolean(
+    selectedAccount && (selectedAccount.frozen || selectedAccount.syncState === 'frozen')
+  );
   const selectedAccountEval = selectedAccount ? accountEvalMap.get(selectedAccount.id) : null;
   const selectedAccountBusy = Boolean(selectedAccount && busyAccountIds.has(selectedAccount.id));
 
   const canStart =
     !busy &&
     selectedSpecs.length > 0 &&
-    accounts.length > 0 &&
+    unfrozenAccounts.length > 0 &&
+    !selectedAccountFrozen &&
     !selectedAccountBusy &&
     (accountId !== '__auto__' || freeAccounts.length > 0);
 
+  const allAccountsFrozen = accounts.length > 0 && unfrozenAccounts.length === 0;
   const showZeroQualifiedWarn =
-    accounts.length > 0 &&
+    unfrozenAccounts.length > 0 &&
     selectedSpecs.length > 0 &&
     accountId === '__auto__' &&
     freeAccounts.length > 0 &&
@@ -240,6 +263,7 @@ export const RaceArena: React.FC<RaceArenaProps> = ({
 
   const showSelectedAccountWarn = Boolean(
     selectedAccount &&
+      !selectedAccountFrozen &&
       !selectedAccountBusy &&
       selectedAccountEval &&
       selectedAccountEval.hasInfo &&
@@ -279,16 +303,21 @@ export const RaceArena: React.FC<RaceArenaProps> = ({
 
         const itemSingleAccountId =
           raceItem.accountIds && raceItem.accountIds.length === 1 ? raceItem.accountIds[0] : null;
+        const itemSingleFrozen = Boolean(
+          itemSingleAccountId && !unfrozenAccounts.some((a) => a.id === itemSingleAccountId)
+        );
         const retryAccountId =
-          itemSingleAccountId && accounts.some((a) => a.id === itemSingleAccountId)
+          itemSingleAccountId && unfrozenAccounts.some((a) => a.id === itemSingleAccountId)
             ? itemSingleAccountId
-            : lastTargetAccountId && accounts.some((a) => a.id === lastTargetAccountId)
+            : lastTargetAccountId && unfrozenAccounts.some((a) => a.id === lastTargetAccountId)
               ? lastTargetAccountId
-              : accountId !== '__auto__' && accounts.some((a) => a.id === accountId)
+              : accountId !== '__auto__' && unfrozenAccounts.some((a) => a.id === accountId)
                 ? accountId
                 : null;
         const retryAccountBusy = Boolean(
-          retryAccountId ? busyAccountIds.has(retryAccountId) : freeAccounts.length === 0
+          itemSingleFrozen ||
+            unfrozenAccounts.length === 0 ||
+            (retryAccountId ? busyAccountIds.has(retryAccountId) : freeAccounts.length === 0)
         );
 
         const cleanupWarnings = Array.isArray(raceItem.cleanupWarnings)
@@ -509,6 +538,14 @@ export const RaceArena: React.FC<RaceArenaProps> = ({
                   : `全部空闲可用账号并发 (${autoEligibleCount})`}
               </option>
               {accounts.map((a) => {
+                const isFrozen = Boolean(a.frozen || a.syncState === 'frozen');
+                if (isFrozen) {
+                  return (
+                    <option key={a.id} value={a.id} disabled>
+                      {a.label} · {pick('❄ 已冻结', '❄ Frozen')}
+                    </option>
+                  );
+                }
                 const evalInfo = accountEvalMap.get(a.id);
                 const isBusyAcct = busyAccountIds.has(a.id);
                 const balLabel =
@@ -545,15 +582,23 @@ export const RaceArena: React.FC<RaceArenaProps> = ({
           </button>
         </div>
 
-        {busyAccountIds.size > 0 && accountId === '__auto__' && freeAccounts.length === 0 && (
+        {allAccountsFrozen && (
           <div className="race-qualify-warn" role="alert">
             {isEn
-              ? '⚠️ All configured accounts are currently racing in another job. Wait or stop an active race first.'
-              : '⚠️ 当前所有账号都在其他抢卡任务中占用，暂无空闲账号可发起新任务。'}
+              ? '❄️ All account credentials in the pool are currently frozen. Unfreeze at least one account before racing.'
+              : '❄️ 当前账号池中所有凭据均已冻结，请先在账号池或管理面板中解冻至少一个账号后再抢卡。'}
           </div>
         )}
 
-        {busyAccountIds.size > 0 && accountId === '__auto__' && freeAccounts.length > 0 && (
+        {!allAccountsFrozen && busyAccountIds.size > 0 && accountId === '__auto__' && freeAccounts.length === 0 && (
+          <div className="race-qualify-warn" role="alert">
+            {isEn
+              ? '⚠️ All active (unfrozen) accounts are currently racing in another job. Wait or stop an active race first.'
+              : '⚠️ 当前所有未冻结账号都在其他抢卡任务中占用，暂无空闲账号可发起新任务。'}
+          </div>
+        )}
+
+        {!allAccountsFrozen && busyAccountIds.size > 0 && accountId === '__auto__' && freeAccounts.length > 0 && (
           <div className="race-qualify-warn" role="status">
             {isEn
               ? `ℹ️ ${busyAccountIds.size} account(s) are busy in active races and will be skipped automatically; this race will use the remaining ${freeAccounts.length} idle account(s).`
@@ -572,8 +617,8 @@ export const RaceArena: React.FC<RaceArenaProps> = ({
         {showZeroQualifiedWarn && (
           <div className="race-qualify-warn" role="alert">
             {isEn
-              ? `⚠️ 0/${freeAccounts.length} idle accounts qualify (balance & GPU eligibility). Broaden GPU selection or check account balances.`
-              : `⚠️ 当前空闲账号中暂无符合权限且有余额的可用账号（0/${freeAccounts.length}），请放宽卡型选择或检查账号余额与可用卡型。`}
+              ? `⚠️ 0/${freeAccounts.length} idle unfrozen accounts qualify (balance & GPU eligibility). Broaden GPU selection or check account balances.`
+              : `⚠️ 当前空闲未冻结账号中暂无符合权限且有余额的可用账号（0/${freeAccounts.length}），请放宽卡型选择或检查账号余额与可用卡型。`}
           </div>
         )}
 

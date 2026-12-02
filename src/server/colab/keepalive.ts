@@ -140,12 +140,17 @@ export class KeepAliveManager {
 
   async hydrateFromStore(): Promise<void> {
     try {
-      const [config, leases] = await Promise.all([this.store.getConfig(), this.store.getLeases()]);
+      const [config, leases, accounts] = await Promise.all([
+        this.store.getConfig(),
+        this.store.getLeases(),
+        this.store.listAccounts(),
+      ]);
       this.defaultKeepAlive = config.defaultKeepAlive;
+      const activeAccountIds = new Set(accounts.filter((a) => !a.frozen).map((a) => a.id));
 
       for (const [endpoint, lease] of Object.entries(leases)) {
         const accountId = lease?.accountId?.trim();
-        if (!accountId || this.entries.has(endpoint)) continue;
+        if (!accountId || !activeAccountIds.has(accountId) || this.entries.has(endpoint)) continue;
         const isGhost = !Boolean(lease.state || lease.sessionName || lease.owner);
         const enabled = resolveEffectiveKeepAlive({
           isGhost,
@@ -372,6 +377,16 @@ export class KeepAliveManager {
 
   untrackEndpoint(endpoint: string): void {
     this.entries.delete(endpoint);
+  }
+
+  untrackAccount(accountId: string): void {
+    const cleanId = accountId.trim();
+    if (!cleanId) return;
+    for (const [endpoint, entry] of this.entries.entries()) {
+      if (entry.accountId === cleanId) {
+        this.entries.delete(endpoint);
+      }
+    }
   }
 
   private getDueIntervalMs(entry: TrackedEntry): number {

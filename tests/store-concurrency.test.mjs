@@ -478,6 +478,18 @@ test('importLegacyAccount preserves existing tierTag and note on re-import', asy
     assert.equal(reimported.label, 'Cinema Main');
     assert.equal(reimported.note, '主力号');
     assert.equal(reimported.tierTag, 'Pro+');
+
+    // Freezing and then re-importing fresh ADC credentials must clear frozen state while keeping note/tierTag
+    const frozenMeta = await store.setAccountFrozen(first.id, true);
+    assert.equal(frozenMeta?.frozen, true);
+    assert.ok(frozenMeta?.frozenAt);
+    const unfrozenByImport = await legacyMod.importLegacyAccount(store, fakeAuth, {
+      dirPath: legacyDir,
+    });
+    assert.equal(unfrozenByImport.frozen, undefined);
+    assert.equal(unfrozenByImport.frozenAt, undefined);
+    assert.equal(unfrozenByImport.note, '主力号');
+    assert.equal(unfrozenByImport.tierTag, 'Pro+');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -735,5 +747,89 @@ test('Real multi-process parallel mutations on tasks, leases, and legacy session
     }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('PluginStore setAccountFrozen persists cleanly under concurrency and removeAccount prunes account leases & ledger', async () => {
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-freeze-rm-'));
+  try {
+    const store = new storeMod.PluginStore(tmpData);
+    await store.ensureInitialized();
+
+    const makeCreds = (tag) => ({
+      type: 'authorized_user',
+      client_id: 'cid',
+      client_secret: 'csec',
+      refresh_token: `rt-${tag}`,
+    });
+
+    await store.saveAccount(
+      {
+        id: 'acct-freeze',
+        label: 'Freeze Me',
+        email: 'freeze@example.com',
+        source: 'oauth',
+        createdAt: '2026-12-01T00:00:00.000Z',
+      },
+      makeCreds('freeze')
+    );
+    await store.saveAccount(
+      {
+        id: 'acct-keep',
+        label: 'Keep Me',
+        email: 'keep@example.com',
+        source: 'oauth',
+        createdAt: '2026-12-01T00:01:00.000Z',
+      },
+      makeCreds('keep')
+    );
+
+    // Concurrent freeze + metadata updates on same account must not lose either update
+    await Promise.all([
+      store.setAccountFrozen('acct-freeze', true),
+      store.updateAccountMeta('acct-freeze', { note: '暂停使用', tierTag: 'Pro' }),
+    ]);
+    const loadedFrozen = await store.getAccountMeta('acct-freeze');
+    assert.equal(loadedFrozen?.frozen, true);
+    assert.ok(loadedFrozen?.frozenAt);
+    assert.equal(loadedFrozen?.note, '暂停使用');
+    assert.equal(loadedFrozen?.tierTag, 'Pro');
+
+    // Unfreezing removes frozen and frozenAt while preserving metadata
+    const loadedUnfrozen = await store.setAccountFrozen('acct-freeze', false);
+    assert.equal(loadedUnfrozen?.frozen, undefined);
+    assert.equal(loadedUnfrozen?.frozenAt, undefined);
+    assert.equal(loadedUnfrozen?.note, '暂停使用');
+    assert.equal(loadedUnfrozen?.tierTag, 'Pro');
+    assert.equal(await store.setAccountFrozen('missing-acct', true), null);
+
+    // removeAccount deletes directory, ledger entry, and all leases owned by that account without touching others
+    await store.addManualBalanceBatch('acct-freeze', 200, '2026-12-01T00:00:00.000Z');
+    await store.registerReadyCard({
+      endpoint: 'ep-freeze-1',
+      sessionName: 'sess-freeze',
+      accountId: 'acct-freeze',
+      accelerator: 'L4',
+      machineShape: 'Standard',
+    });
+    await store.registerReadyCard({
+      endpoint: 'ep-keep-1',
+      sessionName: 'sess-keep',
+      accountId: 'acct-keep',
+      accelerator: 'G4',
+      machineShape: 'Standard',
+    });
+
+    assert.equal(await store.removeAccount('acct-freeze'), true);
+    assert.equal(await store.removeAccount('acct-freeze'), false);
+    assert.equal(await store.getAccountMeta('acct-freeze'), null);
+    assert.equal(await store.getAccountCredentials('acct-freeze'), null);
+    assert.equal(await store.getAccountExpiringBatch('acct-freeze'), null);
+
+    const remainingLeases = await store.getLeases();
+    assert.equal(remainingLeases['ep-freeze-1'], undefined, 'Removed account leases must be pruned');
+    assert.ok(remainingLeases['ep-keep-1'], 'Other account leases must remain intact');
+  } finally {
+    fs.rmSync(tmpData, { recursive: true, force: true });
   }
 });

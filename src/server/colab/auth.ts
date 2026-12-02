@@ -177,6 +177,8 @@ export class AuthManager {
       source: 'oauth',
       createdAt: existing?.createdAt || new Date().toISOString(),
     };
+    delete meta.frozen;
+    delete meta.frozenAt;
 
     await this.store.saveAccount(meta, creds);
     this.tokenCache.set(meta.id, {
@@ -188,6 +190,12 @@ export class AuthManager {
   }
 
   async getAccessToken(accountId: string, forceRefresh = false): Promise<string> {
+    const meta = await this.store.getAccountMeta(accountId);
+    if (meta?.frozen) {
+      this.tokenCache.delete(accountId);
+      throw new Error(`账号 ${meta.label || accountId} 凭据已冻结，已禁止刷新或使用令牌，请先解冻`);
+    }
+
     const cached = this.tokenCache.get(accountId);
     if (!forceRefresh && cached && cached.expiresAtMs - Date.now() > TOKEN_REFRESH_MARGIN_MS) {
       return cached.accessToken;
@@ -271,6 +279,12 @@ export class AuthManager {
     const data = JSON.parse(res.text) as { access_token?: string; expires_in?: number };
     if (!data.access_token) {
       throw new Error('Google Token 接口未返回 access_token');
+    }
+
+    const latestMeta = await this.store.getAccountMeta(accountId);
+    if (latestMeta?.frozen) {
+      this.tokenCache.delete(accountId);
+      throw new Error(`账号 ${latestMeta.label || accountId} 凭据已冻结，已禁止刷新或使用令牌，请先解冻`);
     }
 
     this.tokenCache.set(accountId, {

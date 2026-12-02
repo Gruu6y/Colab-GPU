@@ -127,6 +127,24 @@ test('MCP stdio server initializes, serves ui:// resource, and enforces visibili
     assert.ok(byName.app_apply_update, 'app_apply_update must exist');
     assert.deepEqual(byName.app_apply_update._meta?.ui?.visibility, ['app']);
 
+    assert.ok(byName.app_account_remove, 'app_account_remove must exist');
+    assert.deepEqual(byName.app_account_remove._meta?.ui?.visibility, ['app']);
+
+    assert.ok(byName.app_account_set_frozen, 'app_account_set_frozen must exist');
+    assert.deepEqual(byName.app_account_set_frozen._meta?.ui?.visibility, ['app']);
+
+    // Dual-visibility boundary: no model-visible colab_* tool may expose credential delete or freeze
+    for (const tool of toolsRes.tools) {
+      if (tool._meta?.ui?.visibility === undefined) {
+        assert.ok(
+          !/^colab_.*(?:account|credential).*(?:remove|delete|freeze|unfreeze)|^colab_.*(?:remove_account|freeze)/i.test(
+            tool.name
+          ),
+          `Model-visible tool ${tool.name} must not expose credential delete/freeze`
+        );
+      }
+    }
+
     assert.ok(byName.colab_refresh_card_token, 'colab_refresh_card_token must exist');
     assert.equal(byName.colab_refresh_card_token._meta?.ui?.visibility, undefined, 'colab_refresh_card_token must be model-visible');
 
