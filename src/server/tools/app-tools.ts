@@ -426,6 +426,84 @@ export function registerAppOnlyTools(
 
   registerAppTool(
     server,
+    'app_account_set_frozen',
+    {
+      title: 'Freeze or Unfreeze Account',
+      description:
+        'Freeze or unfreeze an account credential in agy-colab (fail-closed on freeze if active GPU exists or live check fails unless force=true).',
+      inputSchema: {
+        accountId: z.string().min(1),
+        frozen: z.boolean(),
+        force: z.boolean().optional(),
+      },
+      _meta: appMeta,
+    },
+    async (args) => {
+      const existing = await store.getAccountMeta(args.accountId);
+      if (!existing) {
+        throw new Error(`账号不存在: ${args.accountId}`);
+      }
+
+      if (args.frozen) {
+        if (existing.frozen) {
+          keepAlive?.untrackAccount(args.accountId);
+          auth.invalidateToken(args.accountId);
+          cache?.invalidateAccount(args.accountId);
+          await racer?.clearRateLimitedAccount?.(args.accountId);
+          return {
+            content: [{ type: 'text', text: `Frozen ${existing.label}` }],
+            structuredContent: { account: existing } as unknown as Record<string, unknown>,
+          };
+        }
+        if (racer?.isRunning()) {
+          throw new Error('当前有抢卡任务运行中，请先停止抢卡后再冻结该凭据');
+        }
+
+        const force = Boolean(args.force);
+        let active: ListedAssignment[] | null = null;
+        try {
+          active = await api.listAssignments(args.accountId);
+        } catch (err) {
+          if (!force) {
+            const detail = err instanceof Error ? err.message : String(err || '未知错误');
+            throw new Error(
+              `无法核验该账号是否有在跑 GPU（网络/授权异常），已中止冻结；若确认无活跃卡请传入 force: true（原因：${detail}）`
+            );
+          }
+        }
+        if (active && active.length > 0) {
+          throw new Error(`该账号仍有 ${active.length} 张活跃 GPU 运行中，已锁定禁止冻结，请先停机！`);
+        }
+
+        const account = await store.setAccountFrozen(args.accountId, true);
+        if (!account) {
+          throw new Error(`账号不存在: ${args.accountId}`);
+        }
+        await store.pruneMissingLeases(args.accountId, new Set());
+        keepAlive?.untrackAccount(args.accountId);
+        auth.invalidateToken(args.accountId);
+        cache?.invalidateAccount(args.accountId);
+        await racer?.clearRateLimitedAccount?.(args.accountId);
+        return {
+          content: [{ type: 'text', text: `Frozen ${account.label}` }],
+          structuredContent: { account } as unknown as Record<string, unknown>,
+        };
+      }
+
+      const account = await store.setAccountFrozen(args.accountId, false);
+      if (!account) {
+        throw new Error(`账号不存在: ${args.accountId}`);
+      }
+      cache?.invalidateAccount(args.accountId);
+      return {
+        content: [{ type: 'text', text: `Unfrozen ${account.label}` }],
+        structuredContent: { account } as unknown as Record<string, unknown>,
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
     'app_account_remove',
     {
       title: 'Remove Account',
@@ -437,24 +515,46 @@ export function registerAppOnlyTools(
       _meta: appMeta,
     },
     async (args) => {
-      const force = Boolean(args.force);
-      let active: ListedAssignment[] | null = null;
-      try {
-        active = await api.listAssignments(args.accountId);
-      } catch (err) {
-        if (!force) {
-          const detail = err instanceof Error ? err.message : String(err || '未知错误');
-          throw new Error(
-            `无法核验该账号是否有在跑 GPU（网络/授权异常），已中止删除；若确认无活跃卡请传入 force: true（原因：${detail}）`
-          );
+      const existing = await store.getAccountMeta(args.accountId);
+      const hasCreds = Boolean(await store.getAccountCredentials(args.accountId));
+      if (!existing && !hasCreds) {
+        const removed = await store.removeAccount(args.accountId);
+        keepAlive?.untrackAccount(args.accountId);
+        auth.invalidateToken(args.accountId);
+        cache?.invalidateAccount(args.accountId);
+        await racer?.clearRateLimitedAccount?.(args.accountId);
+        return {
+          content: [{ type: 'text', text: removed ? 'Account removed' : 'Account not found' }],
+          structuredContent: { removed } as unknown as Record<string, unknown>,
+        };
+      }
+
+      if (!existing?.frozen) {
+        if (racer?.isRunning()) {
+          throw new Error('当前有抢卡任务运行中，请先停止抢卡后再移除该凭据');
+        }
+        const force = Boolean(args.force);
+        let active: ListedAssignment[] | null = null;
+        try {
+          active = await api.listAssignments(args.accountId);
+        } catch (err) {
+          if (!force) {
+            const detail = err instanceof Error ? err.message : String(err || '未知错误');
+            throw new Error(
+              `无法核验该账号是否有在跑 GPU（网络/授权异常），已中止删除；若确认无活跃卡请传入 force: true（原因：${detail}）`
+            );
+          }
+        }
+        if (active && active.length > 0) {
+          throw new Error(`该账号仍有 ${active.length} 张活跃 GPU 运行中，已锁定禁止移除，请先停机！`);
         }
       }
-      if (active && active.length > 0) {
-        throw new Error(`该账号仍有 ${active.length} 张活跃 GPU 运行中，已锁定禁止移除，请先停机！`);
-      }
+
       const removed = await store.removeAccount(args.accountId);
+      keepAlive?.untrackAccount(args.accountId);
       auth.invalidateToken(args.accountId);
       cache?.invalidateAccount(args.accountId);
+      await racer?.clearRateLimitedAccount?.(args.accountId);
       return {
         content: [{ type: 'text', text: removed ? 'Account removed' : 'Account not found' }],
         structuredContent: { removed } as unknown as Record<string, unknown>,
@@ -616,6 +716,20 @@ export function registerAppOnlyTools(
       const leases = await store.getLeases();
       const existingLease = leases[endpoint];
       const resolvedAccountId = args.accountId?.trim() || existingLease?.accountId?.trim() || undefined;
+      if (args.enabled && resolvedAccountId) {
+        const meta = await store.getAccountMeta(resolvedAccountId);
+        if (meta?.frozen) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: 'text',
+                text: `账号 ${resolvedAccountId} 处于冻结状态，无法开启后台保活；请先解冻。`,
+              },
+            ],
+          };
+        }
+      }
       const isGhost = !Boolean(
         existingLease && (existingLease.state || existingLease.sessionName || existingLease.owner)
       );

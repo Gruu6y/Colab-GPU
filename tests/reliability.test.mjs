@@ -23,6 +23,7 @@ async function loadModules() {
     cacheMod: path.join(repoRoot, 'src', 'server', 'state', 'dashboard-cache.ts'),
     schedMod: path.join(repoRoot, 'src', 'ui', 'lib', 'scheduler.ts'),
     storeMod: path.join(repoRoot, 'src', 'server', 'state', 'store.ts'),
+    authMod: path.join(repoRoot, 'src', 'server', 'colab', 'auth.ts'),
     runtimeMod: path.join(repoRoot, 'src', 'server', 'colab', 'runtime.ts'),
     dashboardMod: path.join(repoRoot, 'src', 'server', 'tools', 'dashboard.ts'),
     appToolsMod: path.join(repoRoot, 'src', 'server', 'tools', 'app-tools.ts'),
@@ -1278,6 +1279,287 @@ test('In-process tool handlers: colab_refresh_card_token, app_account_remove fai
   } finally {
     legacyProxySrv.close();
     savedProxySrv.close();
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});
+
+test('Credential freeze & delete lifecycle: AuthManager guard, buildLiveDashboard skip, app_account_set_frozen, colab_status, and UI guard', async () => {
+  const { authMod, cacheMod, dashboardMod, schedMod, storeMod, appToolsMod, agentToolsMod } =
+    await loadModules();
+  const { AuthManager } = authMod;
+  const { DashboardCache } = cacheMod;
+  const { buildLiveDashboard } = dashboardMod;
+  const {
+    createClientSyncTracker,
+    isLiveCheckForceableError,
+    mergeLiveSnapshotWithGuard,
+    normalizeDashboardSnapshot,
+  } = schedMod;
+  const { PluginStore } = storeMod;
+  const { registerAppOnlyTools } = appToolsMod;
+  const { registerAgentTools } = agentToolsMod;
+
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-freeze-e2e-'));
+  try {
+    const store = new PluginStore(tmpData);
+    await store.ensureInitialized();
+    await store.updateConfig({ proxyEnabled: false, proxyUrl: '', proxyPool: [] });
+
+    await store.saveAccount(
+      {
+        id: 'acct-active',
+        label: 'Active Acct',
+        email: 'active@example.com',
+        source: 'oauth',
+        createdAt: '2026-12-01T00:00:00.000Z',
+      },
+      {
+        type: 'authorized_user',
+        client_id: 'cid',
+        client_secret: 'csec',
+        refresh_token: 'rt-active',
+      }
+    );
+    await store.saveAccount(
+      {
+        id: 'acct-frozen',
+        label: 'Frozen Acct',
+        email: 'frozen@example.com',
+        tierTag: 'Pro',
+        frozen: true,
+        frozenAt: '2026-12-01T10:00:00.000Z',
+        source: 'oauth',
+        createdAt: '2026-12-01T00:01:00.000Z',
+      },
+      {
+        type: 'authorized_user',
+        client_id: 'cid',
+        client_secret: 'csec',
+        refresh_token: 'rt-frozen',
+      }
+    );
+
+    // 1. AuthManager.getAccessToken refuses frozen accounts without making network calls
+    const auth = new AuthManager(store);
+    await assert.rejects(() => auth.getAccessToken('acct-frozen'), /凭据已冻结/);
+
+    // Track API calls per account
+    const apiCalls = [];
+    let listMode = 'empty'; // 'empty' | 'error' | 'active'
+    let raceRunning = false;
+    const clearedRateLimits = [];
+
+    const mockApi = {
+      async getCcuInfo(accountId) {
+        apiCalls.push(`ccu:${accountId}`);
+        return {
+          currentBalance: accountId === 'acct-active' ? 500 : 999,
+          consumptionRateHourly: 0,
+          assignmentsCount: 0,
+          eligibleGpus: ['G4', 'L4'],
+        };
+      },
+      async listAssignments(accountId) {
+        apiCalls.push(`list:${accountId}`);
+        if (accountId === 'acct-active') {
+          if (listMode === 'error') throw new Error('proxy timeout');
+          if (listMode === 'active') {
+            return [{ endpoint: 'ep-running', accelerator: 'G4', shape: 0 }];
+          }
+        }
+        return [];
+      },
+      async refreshRuntimeProxyToken(accountId, endpoint) {
+        apiCalls.push(`refresh:${accountId}:${endpoint}`);
+        return null;
+      },
+    };
+    const mockRacer = {
+      isRunning: () => raceRunning,
+      getRateLimitedAccounts: () => new Map([['acct-active', Date.now() + 60_000]]),
+      clearRateLimitedAccount: (id) => clearedRateLimits.push(id),
+      getSnapshot: () => null,
+    };
+
+    const cache = new DashboardCache();
+
+    // 2. buildLiveDashboard skips API calls completely for frozen account and reports syncState === 'frozen'
+    const dash1 = await buildLiveDashboard(store, auth, mockApi, cache, mockRacer, {
+      force: true,
+      serverBuildId: 'build-freeze-test',
+    });
+    assert.ok(apiCalls.includes('ccu:acct-active'));
+    assert.ok(!apiCalls.some((c) => c.endsWith(':acct-frozen')), 'frozen account must trigger zero API calls');
+    assert.equal(dash1.totals.totalBalance, 500, 'frozen account must not affect active CU balance');
+    assert.equal(dash1.alerts.length, 0, 'frozen account must never emit ACCOUNT_ERROR alert');
+    assert.equal(dash1.syncSummary?.frozenCount, 1);
+
+    const frozenView = dash1.accounts.find((a) => a.id === 'acct-frozen');
+    assert.equal(frozenView?.frozen, true);
+    assert.equal(frozenView?.syncState, 'frozen');
+    assert.equal(frozenView?.status, 'ok');
+    assert.equal(frozenView?.ccu, null);
+
+    // 3. Tool handlers: colab_status, colab_refresh_card_token, app_account_set_frozen, app_account_remove
+    const tools = new Map();
+    const mockServer = {
+      registerTool(name, cfg, handler) {
+        tools.set(name, { cfg, handler });
+      },
+    };
+    registerAgentTools(mockServer, 'ui://agy-colab/panel.html', store, auth, mockApi, cache, mockRacer, 'build-freeze-test');
+    registerAppOnlyTools(mockServer, 'ui://agy-colab/panel.html', store, auth, mockApi, cache, mockRacer, 'build-freeze-test');
+
+    const statusRes = await tools.get('colab_status').handler({});
+    assert.match(statusRes.content[0].text, /\[Frozen Acct\] \(frozen@example\.com\): \[FROZEN\/已冻结\]/);
+    assert.doesNotMatch(statusRes.content[0].text, /Frozen Acct.*ERROR/);
+
+    // colab_refresh_card_token rejects explicit frozen account and skips frozen account in scan
+    const refreshTok = tools.get('colab_refresh_card_token').handler;
+    await assert.rejects(() => refreshTok({ endpoint: 'ep-x', accountId: 'acct-frozen' }), /凭据已冻结/);
+    apiCalls.length = 0;
+    await assert.rejects(() => refreshTok({ endpoint: 'ep-nonexistent' }), /未在任何账号下找到活跃显卡/);
+    assert.ok(
+      !apiCalls.some((c) => c.startsWith('refresh:acct-frozen:')),
+      'scan must skip frozen accounts'
+    );
+
+    const setFrozen = tools.get('app_account_set_frozen').handler;
+    const removeAcct = tools.get('app_account_remove').handler;
+
+    // Active race blocks freeze
+    raceRunning = true;
+    await assert.rejects(
+      () => setFrozen({ accountId: 'acct-active', frozen: true }),
+      /抢卡任务运行中/
+    );
+    raceRunning = false;
+
+    // Fail-closed when listAssignments errors -> force=true succeeds
+    listMode = 'error';
+    let caughtErrMsg = '';
+    await assert.rejects(
+      () => setFrozen({ accountId: 'acct-active', frozen: true }),
+      (err) => {
+        caughtErrMsg = err.message;
+        assert.match(caughtErrMsg, /无法核验该账号是否有在跑 GPU/);
+        return true;
+      }
+    );
+    assert.equal(isLiveCheckForceableError(caughtErrMsg), true);
+
+    // Active GPU blocks freeze even when force=true
+    listMode = 'active';
+    let activeErrMsg = '';
+    await assert.rejects(
+      () => setFrozen({ accountId: 'acct-active', frozen: true, force: true }),
+      (err) => {
+        activeErrMsg = err.message;
+        assert.match(activeErrMsg, /活跃 GPU 运行中/);
+        return true;
+      }
+    );
+    assert.equal(isLiveCheckForceableError(activeErrMsg), false);
+
+    // Seed lease for acct-active, then force-freeze during network outage -> prunes lease & clears 412 rate limit
+    await store.registerReadyCard({
+      endpoint: 'ep-stale-before-freeze',
+      sessionName: 'stale-s',
+      accountId: 'acct-active',
+      accelerator: 'L4',
+      machineShape: 'Standard',
+    });
+    listMode = 'error';
+    const freezeRes = await setFrozen({ accountId: 'acct-active', frozen: true, force: true });
+    assert.equal(freezeRes.structuredContent.account.frozen, true);
+    assert.ok(clearedRateLimits.includes('acct-active'));
+    assert.equal((await store.getLeases())['ep-stale-before-freeze'], undefined);
+
+    // Deleting an already-frozen account skips live API check and deletes cleanly even when listMode='error'
+    apiCalls.length = 0;
+    const rmFrozen = await removeAcct({ accountId: 'acct-active' });
+    assert.equal(rmFrozen.structuredContent.removed, true);
+    assert.equal(await store.getAccountMeta('acct-active'), null);
+    assert.equal(
+      apiCalls.some((c) => c === 'list:acct-active'),
+      false,
+      'removing a frozen account must not call listAssignments'
+    );
+
+    // Unfreezing acct-frozen restores live polling
+    const unfreezeRes = await setFrozen({ accountId: 'acct-frozen', frozen: false });
+    assert.equal(unfreezeRes.structuredContent.account.frozen, undefined);
+
+    // 4. UI scheduler mergeLiveSnapshotWithGuard resets errors/runtimes cleanly when transitioning error -> frozen
+    const baseCfg = {
+      proxyUrl: '',
+      proxyEnabled: false,
+      uiMode: 'live',
+      pollIntervalSec: 30,
+      idleAlertMinutes: 15,
+      defaultStrategy: 'worry_free',
+      defaultUrgency: 'normal',
+    };
+    const tracker = createClientSyncTracker();
+    const errSnap = normalizeDashboardSnapshot(
+      {
+        mode: 'live',
+        config: baseCfg,
+        accounts: [
+          {
+            id: 'acct-ui',
+            label: 'UI Acct',
+            email: 'ui@example.com',
+            note: '',
+            activeGpuCount: 0,
+            source: 'oauth',
+            createdAt: '2026-12-01T00:00:00.000Z',
+            hasLegacyLink: false,
+            lockedByActiveGpu: false,
+            status: 'error',
+            syncState: 'error',
+            consecutiveFailures: 3,
+            error: 'invalid_grant',
+            ccu: { currentBalance: 250, consumptionRateHourly: 0, assignmentsCount: 0 },
+          },
+        ],
+        runtimes: [],
+        alerts: [
+          {
+            id: 'acct-err-acct-ui',
+            severity: 'warning',
+            code: 'ACCOUNT_ERROR',
+            title: 'sync err',
+            detail: 'invalid_grant',
+            accountId: 'acct-ui',
+          },
+        ],
+        totals: { totalBalance: 250, totalHourlyBurn: 0, activeRuntimeCount: 0, inUseCount: 0, idleBurnCount: 0, ghostCount: 0 },
+        fetchedAt: '2026-12-01T12:00:00.000Z',
+      },
+      baseCfg
+    );
+    const sErr = mergeLiveSnapshotWithGuard(null, errSnap, tracker);
+    assert.equal(sErr.alerts.length, 1);
+    assert.equal(tracker.failureStreaks['acct-ui'], 3);
+
+    const frozenSnap = normalizeDashboardSnapshot(
+      {
+        ...errSnap,
+        accounts: [{ ...errSnap.accounts[0], frozen: true, status: 'ok', syncState: 'frozen', ccu: null, error: undefined }],
+        alerts: [],
+      },
+      baseCfg
+    );
+    const sFrozen = mergeLiveSnapshotWithGuard(sErr, frozenSnap, tracker);
+    assert.equal(sFrozen.accounts[0].frozen, true);
+    assert.equal(sFrozen.accounts[0].syncState, 'frozen');
+    assert.equal(sFrozen.accounts[0].ccu, null);
+    assert.equal(sFrozen.totals.totalBalance, 0);
+    assert.equal(sFrozen.alerts.length, 0);
+    assert.equal(sFrozen.syncSummary?.frozenCount, 1);
+    assert.equal(tracker.failureStreaks['acct-ui'], 0);
+  } finally {
     fs.rmSync(tmpData, { recursive: true, force: true });
   }
 });

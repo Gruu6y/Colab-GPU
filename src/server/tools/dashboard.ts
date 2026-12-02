@@ -35,6 +35,8 @@ export interface AccountDashboardView {
   email: string;
   note: string;
   tierTag?: string;
+  frozen?: boolean;
+  frozenAt?: string;
   activeGpuCount: number;
   rateLimited412?: boolean;
   eligibleGpus?: string[];
@@ -119,6 +121,7 @@ export interface LiveDashboardSnapshot {
     freshCount: number;
     staleCount: number;
     errorCount: number;
+    frozenCount?: number;
   };
   fetchedAt: string;
 }
@@ -202,6 +205,32 @@ export async function buildLiveDashboard(
     }
 
     const perAccount = await mapWithConcurrency(accountMetas, 2, async (meta: AccountMeta) => {
+      if (meta.frozen) {
+        options?.keepAlive?.untrackAccount(meta.id);
+        const expiringBatch = await store.getAccountExpiringBatch(meta.id);
+        const accountView: AccountDashboardView = {
+          id: meta.id,
+          label: meta.label,
+          email: meta.email,
+          note: typeof meta.note === 'string' ? meta.note : '',
+          tierTag: meta.tierTag,
+          frozen: true,
+          ...(meta.frozenAt ? { frozenAt: meta.frozenAt } : {}),
+          activeGpuCount: 0,
+          rateLimited412: false,
+          expiringBatch,
+          source: meta.source,
+          createdAt: meta.createdAt,
+          hasLegacyLink: Boolean(meta.legacyAdcPath),
+          lockedByActiveGpu: false,
+          status: 'ok',
+          syncState: 'frozen',
+          consecutiveFailures: 0,
+          ccu: null,
+        };
+        return { accountView, runtimes: [] as RuntimeDashboardView[] };
+      }
+
       const [ccuResult, assignmentsSettled] = await Promise.allSettled([
         api.getCcuInfo(meta.id),
         api.listAssignments(meta.id),
@@ -334,6 +363,7 @@ export async function buildLiveDashboard(
         email: meta.email,
         note: typeof meta.note === 'string' ? meta.note : '',
         tierTag: meta.tierTag,
+        frozen: false,
         activeGpuCount,
         rateLimited412: rateLimitedIds?.has(meta.id) ?? false,
         eligibleGpus: ccu?.eligibleGpus,
@@ -445,6 +475,7 @@ export async function buildLiveDashboard(
     const freshCount = accounts.filter((a) => a.syncState === 'fresh').length;
     const staleCount = accounts.filter((a) => a.syncState === 'stale').length;
     const errorCount = accounts.filter((a) => a.syncState === 'error' || a.status === 'error').length;
+    const frozenCount = accounts.filter((a) => a.frozen || a.syncState === 'frozen').length;
 
     return {
       mode: 'live',
@@ -468,6 +499,7 @@ export async function buildLiveDashboard(
         freshCount,
         staleCount,
         errorCount,
+        frozenCount,
       },
       fetchedAt: new Date().toISOString(),
     };

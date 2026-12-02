@@ -149,10 +149,11 @@ export function registerAgentTools(
         updatePendingVersion: updater?.getAppliedVersion() ?? null,
         keepAlive,
       });
+      const frozenCount = data.accounts.filter((a) => a.frozen).length;
       const summary =
         data.accounts.length === 0
           ? 'Colab GPU 面板已打开（当前尚未导入或登录账号，可在面板中一键登录 Google 账号或导入本机账号）。'
-          : `Colab GPU：${data.accounts.length} 个账号，总余额 ${data.totals.totalBalance.toFixed(2)} CU，活跃 GPU ${data.totals.activeRuntimeCount} 张（${data.totals.totalHourlyBurn.toFixed(2)} CU/hr）${data.totals.ghostCount > 0 ? `，⚠️ 发现 ${data.totals.ghostCount} 张幽灵卡！` : ''}。`;
+          : `Colab GPU：${data.accounts.length} 个账号${frozenCount > 0 ? `（含 ${frozenCount} 个已冻结）` : ''}，总余额 ${data.totals.totalBalance.toFixed(2)} CU，活跃 GPU ${data.totals.activeRuntimeCount} 张（${data.totals.totalHourlyBurn.toFixed(2)} CU/hr）${data.totals.ghostCount > 0 ? `，⚠️ 发现 ${data.totals.ghostCount} 张幽灵卡！` : ''}。`;
       const visibleRaces = getVisibleRacesSafe(racer)
         .map((r) => sanitizeRaceSnapshot(r))
         .filter((r): r is RaceJobSnapshot => Boolean(r));
@@ -237,7 +238,9 @@ export function registerAgentTools(
         );
       } else {
         for (const a of filteredAccounts) {
-          if (a.ccu) {
+          if (a.frozen) {
+            lines.push(`- [${a.label}] (${a.email}): [FROZEN/已冻结]`);
+          } else if (a.ccu) {
             lines.push(
               `- [${a.label}] (${a.email}): ${a.ccu.currentBalance.toFixed(2)} CU | ${a.ccu.consumptionRateHourly.toFixed(2)} CU/hr | active=${a.ccu.assignmentsCount}`
             );
@@ -320,6 +323,7 @@ export function registerAgentTools(
       const readyCards = data.runtimes
         .filter((r) => {
           if (r.leaseState !== 'ready') return false;
+          if (metaById.get(r.accountId)?.frozen) return false;
           if (args.accountId && r.accountId !== args.accountId) return false;
           const vram = r.resources?.vramTotalGb ?? leases[r.endpoint]?.vramGb ?? inferVramGb(r.accelerator, r.machineShape);
           if (typeof args.minVramGb === 'number' && vram < args.minVramGb) return false;
@@ -560,17 +564,24 @@ export function registerAgentTools(
       let refreshed: RefreshedProxyToken | null = null;
 
       if (explicitAccountId) {
+        const meta = await store.getAccountMeta(explicitAccountId);
+        if (meta?.frozen) {
+          throw new Error(`账号 ${meta.label || explicitAccountId} 凭据已冻结，无法刷新令牌`);
+        }
         refreshed = await api.refreshRuntimeProxyToken(explicitAccountId, endpoint);
       } else {
         const leases = await store.getLeases();
         const leaseAccountId = leases[endpoint]?.accountId;
         if (leaseAccountId) {
-          refreshed = await api.refreshRuntimeProxyToken(leaseAccountId, endpoint).catch(() => null);
+          const leaseMeta = await store.getAccountMeta(leaseAccountId);
+          if (!leaseMeta?.frozen) {
+            refreshed = await api.refreshRuntimeProxyToken(leaseAccountId, endpoint).catch(() => null);
+          }
         }
         if (!refreshed) {
           const metas = await store.listAccounts();
           for (const m of metas) {
-            if (m.id === leaseAccountId) continue;
+            if (m.id === leaseAccountId || m.frozen) continue;
             const candidate = await api.refreshRuntimeProxyToken(m.id, endpoint).catch(() => null);
             if (candidate) {
               refreshed = candidate;
@@ -637,6 +648,7 @@ export function registerAgentTools(
       if (!accountId) {
         const metas = await store.listAccounts();
         for (const m of metas) {
+          if (m.frozen) continue;
           const active = await api.listAssignments(m.id).catch(() => []);
           if (active.some((a) => a.endpoint === args.endpoint)) {
             accountId = m.id;

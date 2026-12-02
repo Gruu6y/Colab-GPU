@@ -2233,3 +2233,112 @@ test('Option B: agent-tools enforce owner reservations, discover flags, and race
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('RaceManager excludes frozen accounts, rejects explicit frozen accountId, clears persisted 412 rate limits, and fails clearly when all accounts are frozen', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-race-frozen-'));
+  const dataDir = path.join(tmpDir, 'data');
+
+  try {
+    const { store: storeMod, racer: racerMod } = mods;
+    const store = new storeMod.PluginStore(dataDir);
+
+    await store.saveAccount(
+      {
+        id: 'acct-frozen',
+        label: 'Frozen',
+        email: 'frozen@example.com',
+        frozen: true,
+        frozenAt: '2026-12-01T00:00:00.000Z',
+        source: 'oauth',
+        createdAt: new Date().toISOString(),
+      },
+      makeCreds('frozen')
+    );
+    await store.saveAccount(
+      {
+        id: 'acct-live',
+        label: 'Live',
+        email: 'live@example.com',
+        source: 'oauth',
+        createdAt: new Date().toISOString(),
+      },
+      makeCreds('live')
+    );
+
+    const touchedAccounts = new Set();
+    const fakeApi = {
+      async getCcuInfo(accountId) {
+        touchedAccounts.add(accountId);
+        return { currentBalance: 100, consumptionRateHourly: 0, assignmentsCount: 0, eligibleGpus: ['L4'] };
+      },
+      async listAssignments(accountId) {
+        touchedAccounts.add(accountId);
+        return [];
+      },
+      async assignGpu(accountId, opts) {
+        touchedAccounts.add(accountId);
+        return {
+          ok: true,
+          endpoint: `m-s-${accountId}-l4`,
+          accelerator: opts.accelerator,
+          machineShape: 'Standard',
+          runtimeProxyInfo: { token: 'tok', url: 'https://live.colab.example.com' },
+        };
+      },
+      async stopAndVerify() {
+        return { stopped: true, remainingCount: 0, remainingEndpoints: [] };
+      },
+    };
+
+    const manager = new racerMod.RaceManager(store, fakeApi, undefined, {
+      sleepFn: fastSleep,
+      randomFn: () => 0.5,
+      noCapacityDelayRangeMs: [2, 4],
+      cleanupSecondPassDelayMs: 5,
+      launchStaggerMaxMs: 0,
+    });
+
+    // Explicit frozen accountId rejected immediately
+    await assert.rejects(
+      () => manager.start({ specs: ['L4'], count: 1, accountId: 'acct-frozen' }),
+      /凭据已冻结/
+    );
+    assert.equal(touchedAccounts.has('acct-frozen'), false);
+
+    // Auto race skips frozen account and succeeds on live account
+    await manager.start({ specs: ['L4'], count: 1 });
+    for (let i = 0; i < 60; i += 1) {
+      const snap = manager.getSnapshot();
+      if (snap && snap.status === 'completed') break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const doneSnap = manager.getSnapshot();
+    assert.equal(doneSnap?.status, 'completed');
+    assert.equal(doneSnap?.wonCount, 1);
+    assert.equal(doneSnap?.wonCards[0]?.accountId, 'acct-live');
+    assert.equal(touchedAccounts.has('acct-frozen'), false, 'frozen account must never be queried or raced');
+
+    // clearRateLimitedAccount clears both in-memory and persisted race-state.json rateLimited412Until
+    store.writeRaceState({
+      activeJobs: {},
+      recentJobs: [],
+      rateLimited412Until: {
+        'acct-live': Date.now() + 300_000,
+        'acct-other': Date.now() + 300_000,
+      },
+    });
+    assert.ok(manager.getRateLimitedAccounts().has('acct-live'));
+    await manager.clearRateLimitedAccount('acct-live');
+    assert.equal(manager.getRateLimitedAccounts().has('acct-live'), false);
+    assert.equal(manager.getRateLimitedAccounts().has('acct-other'), true);
+    const persistedAfterClear = store.readRaceStateSync();
+    assert.equal(persistedAfterClear?.rateLimited412Until?.['acct-live'], undefined);
+    assert.ok(persistedAfterClear?.rateLimited412Until?.['acct-other']);
+
+    // Freeze remaining account -> all frozen must throw clear error
+    await store.setAccountFrozen('acct-live', true);
+    await assert.rejects(() => manager.start({ specs: ['L4'], count: 1 }), /均已冻结/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

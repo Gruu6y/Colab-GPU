@@ -1,7 +1,7 @@
 import type { CcuInfo } from '../colab/api.js';
 import type { RuntimeKernelSummary, RuntimeResourcesSnapshot } from '../colab/runtime.js';
 
-export type AccountSyncState = 'fresh' | 'stale' | 'error';
+export type AccountSyncState = 'fresh' | 'stale' | 'error' | 'frozen';
 
 export const ERROR_ESCALATION_THRESHOLD = 3;
 export const MIN_COOLDOWN_MS = 3000;

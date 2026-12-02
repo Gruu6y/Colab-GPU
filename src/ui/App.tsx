@@ -1,6 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AccountStrip } from './components/AccountStrip';
-import { AuthProxyModal, type SettingsModalTab } from './components/AuthProxyModal';
+import {
+  AuthProxyModal,
+  type AccountModalFocus,
+  type SettingsModalTab,
+} from './components/AuthProxyModal';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { RaceArena, type StartRaceInput } from './components/RaceArena';
 import { RuntimeCard } from './components/RuntimeCard';
@@ -11,6 +15,7 @@ import { EXPECTED_PROTOCOL_VERSION, mcpClient } from './lib/mcp-client';
 import {
   createClientSyncTracker,
   GPU_CATALOG,
+  isLiveCheckForceableError,
   isRuntimeSnoozed,
   mergeLiveSnapshotWithGuard,
   normalizeDashboardSnapshot,
@@ -153,10 +158,16 @@ export const App: React.FC = () => {
   const [lastPollError, setLastPollError] = useState<string | null>(null);
   const [stopBusy, setStopBusy] = useState(false);
   const [raceBusy, setRaceBusy] = useState(false);
+  const [accountActionBusyId, setAccountActionBusyId] = useState<string | null>(null);
   const [confirmRuntime, setConfirmRuntime] = useState<RuntimeView | null>(null);
-  const [modalState, setModalState] = useState<{ open: boolean; tab: SettingsModalTab }>({
+  const [modalState, setModalState] = useState<{
+    open: boolean;
+    tab: SettingsModalTab;
+    focusAccount?: AccountModalFocus | null;
+  }>({
     open: false,
     tab: 'oauth',
+    focusAccount: null,
   });
   const [toast, setToast] = useState<string | null>(null);
   const [backendStale, setBackendStale] = useState(false);
@@ -889,7 +900,7 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleRemoveAccount = async (accountId: string) => {
+  const handleToggleFreezeAccount = async (accountId: string, frozen: boolean, force = false) => {
     if (!hostConnected) {
       const err = new Error(
         pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
@@ -900,22 +911,86 @@ export const App: React.FC = () => {
     const target = dashboard.accounts.find((a) => a.id === accountId);
     const targetLabel = target?.label || accountId;
     fetchSeqRef.current += 1;
+    setAccountActionBusyId(accountId);
 
     try {
-      await mcpClient.callTool<{ removed?: boolean }>('app_account_remove', { accountId });
+      await mcpClient.setAccountFrozen(accountId, frozen, force);
+      await fetchLive({ force: true });
+      showToast(
+        frozen
+          ? pick(
+              `已冻结凭据 ${targetLabel}（已停止同步与抢卡）`,
+              `Frozen credentials for ${targetLabel} (sync & racing paused)`
+            )
+          : pick(`已解冻凭据 ${targetLabel}`, `Unfrozen credentials for ${targetLabel}`)
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast(
+        frozen
+          ? pick(`冻结凭据失败: ${msg}`, `Failed to freeze credentials: ${msg}`)
+          : pick(`解冻凭据失败: ${msg}`, `Failed to unfreeze credentials: ${msg}`)
+      );
+      throw err;
+    } finally {
+      setAccountActionBusyId(null);
+    }
+  };
+
+  const handleQuickToggleFreezeFromStrip = async (accountId: string, frozen: boolean) => {
+    try {
+      await handleToggleFreezeAccount(accountId, frozen, false);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (frozen && isLiveCheckForceableError(msg)) {
+        setModalState({
+          open: true,
+          tab: 'accounts',
+          focusAccount: { accountId, mode: 'force-freeze', reason: msg },
+        });
+      }
+    }
+  };
+
+  const handleRequestDeleteFromStrip = (accountId: string) => {
+    setModalState({
+      open: true,
+      tab: 'accounts',
+      focusAccount: { accountId, mode: 'delete' },
+    });
+  };
+
+  const handleRemoveAccount = async (accountId: string, force = false) => {
+    if (!hostConnected) {
+      const err = new Error(
+        pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
+      );
+      showToast(err.message);
+      throw err;
+    }
+    const target = dashboard.accounts.find((a) => a.id === accountId);
+    const targetLabel = target?.label || accountId;
+    fetchSeqRef.current += 1;
+    setAccountActionBusyId(accountId);
+
+    try {
+      await mcpClient.removeAccount(accountId, force);
       if (accountId in pendingNotesRef.current) {
         delete pendingNotesRef.current[accountId];
         writePendingNotes(pendingNotesRef.current);
       }
+      delete syncTrackerRef.current.failureStreaks[accountId];
       if (selectedAccountId === accountId) {
         setSelectedAccountId(null);
       }
       await fetchLive({ force: true });
-      showToast(pick(`已移除账号 ${targetLabel}`, `Removed account ${targetLabel}`));
+      showToast(pick(`已删除凭据 ${targetLabel}`, `Removed credentials for ${targetLabel}`));
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       showToast(pick(`移除账号失败: ${msg}`, `Failed to remove account: ${msg}`));
       throw err;
+    } finally {
+      setAccountActionBusyId(null);
     }
   };
 
@@ -1203,12 +1278,14 @@ export const App: React.FC = () => {
           setModalState({
             open: true,
             tab: dashboard.accounts.length === 0 ? 'import' : 'accounts',
+            focusAccount: null,
           })
         }
         onOpenUpdateTab={() =>
           setModalState({
             open: true,
             tab: 'update',
+            focusAccount: null,
           })
         }
         onEmergencyStopAlert={(alert) => {
@@ -1283,10 +1360,15 @@ export const App: React.FC = () => {
               selectedAccountId={selectedAccountId}
               totalBalance={dashboard.totals.totalBalance}
               backendStale={backendStale}
+              busyAccountId={accountActionBusyId}
               onSelectAccount={setSelectedAccountId}
-              onOpenAuthModal={() => setModalState({ open: true, tab: 'oauth' })}
-              onOpenAccountManageModal={() => setModalState({ open: true, tab: 'accounts' })}
+              onOpenAuthModal={() => setModalState({ open: true, tab: 'oauth', focusAccount: null })}
+              onOpenAccountManageModal={() =>
+                setModalState({ open: true, tab: 'accounts', focusAccount: null })
+              }
               onUpdateAccountNote={handleUpdateAccountNote}
+              onToggleFreezeAccount={handleQuickToggleFreezeFromStrip}
+              onRequestDeleteAccount={handleRequestDeleteFromStrip}
               onRefresh={() => void handleRefresh()}
             />
           </div>
@@ -1490,6 +1572,7 @@ export const App: React.FC = () => {
       <AuthProxyModal
         open={modalState.open}
         initialTab={modalState.tab}
+        initialFocusAccount={modalState.focusAccount ?? null}
         config={dashboard.config || DEFAULT_LIVE_CONFIG}
         accounts={dashboard.accounts}
         proxyPoolStatus={dashboard.proxyPoolStatus ?? null}
@@ -1500,7 +1583,7 @@ export const App: React.FC = () => {
         isRaceRunning={isLiveRaceRunning}
         onCheckUpdate={handleCheckUpdate}
         onApplyUpdate={handleApplyUpdate}
-        onClose={() => setModalState((s) => ({ ...s, open: false }))}
+        onClose={() => setModalState((s) => ({ ...s, open: false, focusAccount: null }))}
         onConfigUpdated={(nextCfg) => {
           setDashboard((prev) => {
             const mergedCfg: PluginConfig = {
@@ -1519,6 +1602,7 @@ export const App: React.FC = () => {
         }}
         onUpdateAccountNote={handleUpdateAccountNote}
         onRenameAccount={handleRenameAccount}
+        onToggleFreezeAccount={handleToggleFreezeAccount}
         onRemoveAccount={handleRemoveAccount}
         onAccountAdded={(msg) => {
           showToast(msg);

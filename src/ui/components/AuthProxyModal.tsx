@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { getCurrentLocale, useI18n } from '../lib/i18n';
 import { mcpClient } from '../lib/mcp-client';
+import { isLiveCheckForceableError } from '../lib/scheduler';
 import type {
   AccountView,
   DiscoveredLegacyAccount,
@@ -15,9 +16,16 @@ import type {
 
 export type SettingsModalTab = 'oauth' | 'import' | 'accounts' | 'proxy' | 'update';
 
+export interface AccountModalFocus {
+  accountId: string;
+  mode: 'delete' | 'force-freeze';
+  reason?: string;
+}
+
 interface AuthProxyModalProps {
   open: boolean;
   initialTab: SettingsModalTab;
+  initialFocusAccount?: AccountModalFocus | null;
   config: PluginConfig;
   accounts: AccountView[];
   proxyPoolStatus?: ProxyPoolSnapshot | null;
@@ -32,7 +40,8 @@ interface AuthProxyModalProps {
   onConfigUpdated: (next: PluginConfig) => void;
   onUpdateAccountNote: (accountId: string, note: string) => Promise<void> | void;
   onRenameAccount: (accountId: string, label: string) => Promise<void> | void;
-  onRemoveAccount: (accountId: string) => Promise<void> | void;
+  onToggleFreezeAccount: (accountId: string, frozen: boolean, force?: boolean) => Promise<void> | void;
+  onRemoveAccount: (accountId: string, force?: boolean) => Promise<void> | void;
   onAccountAdded: (msg: string) => void;
 }
 
@@ -232,6 +241,7 @@ function formatByteSize(bytes: number | null | undefined): string {
 export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
   open,
   initialTab,
+  initialFocusAccount = null,
   config,
   accounts,
   proxyPoolStatus,
@@ -246,6 +256,7 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
   onConfigUpdated,
   onUpdateAccountNote,
   onRenameAccount,
+  onToggleFreezeAccount,
   onRemoveAccount,
   onAccountAdded,
 }) => {
@@ -266,6 +277,8 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [labelDraft, setLabelDraft] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [forceDeletePrompt, setForceDeletePrompt] = useState<{ accountId: string; reason: string } | null>(null);
+  const [forceFreezePrompt, setForceFreezePrompt] = useState<{ accountId: string; reason: string } | null>(null);
 
   // Legacy import tab state
   const [legacyList, setLegacyList] = useState<DiscoveredLegacyAccount[]>([]);
@@ -303,7 +316,20 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
       setProxyInlineMsg(null);
       setProbedPool(null);
       setRenamingId(null);
-      setConfirmDeleteId(null);
+      setForceDeletePrompt(null);
+      if (initialFocusAccount?.mode === 'delete') {
+        setConfirmDeleteId(initialFocusAccount.accountId);
+        setForceFreezePrompt(null);
+      } else if (initialFocusAccount?.mode === 'force-freeze') {
+        setConfirmDeleteId(null);
+        setForceFreezePrompt({
+          accountId: initialFocusAccount.accountId,
+          reason: initialFocusAccount.reason || '',
+        });
+      } else {
+        setConfirmDeleteId(null);
+        setForceFreezePrompt(null);
+      }
       setBulkOpen(false);
       setBulkText('');
       setNewNodeName('');
@@ -360,6 +386,16 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
         setRenamingId(null);
         return;
       }
+      if (forceFreezePrompt) {
+        e.preventDefault();
+        setForceFreezePrompt(null);
+        return;
+      }
+      if (forceDeletePrompt) {
+        e.preventDefault();
+        setForceDeletePrompt(null);
+        return;
+      }
       if (confirmDeleteId) {
         e.preventDefault();
         setConfirmDeleteId(null);
@@ -370,7 +406,7 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [open, busy, probingPool, updateApplying, renamingId, confirmDeleteId, onClose]);
+  }, [open, busy, probingPool, updateApplying, renamingId, confirmDeleteId, forceDeletePrompt, forceFreezePrompt, onClose]);
 
   const effectivePoolSnapshot = probedPool || proxyPoolStatus || null;
 
@@ -547,17 +583,45 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
     }
   };
 
-  const handleConfirmDeleteAccount = async (accountId: string) => {
+  const handleToggleFreeze = async (accountId: string, nextFrozen: boolean, force = false) => {
     setErrMsg(null);
+    setConfirmDeleteId(null);
+    setForceDeletePrompt(null);
     setBusy(true);
     try {
-      await onRemoveAccount(accountId);
+      await onToggleFreezeAccount(accountId, nextFrozen, force);
+      setForceFreezePrompt(null);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (nextFrozen && !force && isLiveCheckForceableError(msg)) {
+        setForceFreezePrompt({ accountId, reason: msg });
+      } else {
+        setErrMsg(msg);
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleConfirmDeleteAccount = async (accountId: string, force = false) => {
+    setErrMsg(null);
+    setForceFreezePrompt(null);
+    setBusy(true);
+    try {
+      await onRemoveAccount(accountId, force);
       setConfirmDeleteId(null);
+      setForceDeletePrompt(null);
       if (renamingId === accountId) {
         setRenamingId(null);
       }
     } catch (err) {
-      setErrMsg(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!force && isLiveCheckForceableError(msg)) {
+        setConfirmDeleteId(accountId);
+        setForceDeletePrompt({ accountId, reason: msg });
+      } else {
+        setErrMsg(msg);
+      }
     } finally {
       setBusy(false);
     }
@@ -1127,26 +1191,45 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
               <div className="account-list">
                 {accounts.map((acct) => {
                   const gpus = acct.eligibleGpus || acct.ccu?.eligibleGpus || [];
+                  const isFrozen = Boolean(acct.frozen || acct.syncState === 'frozen');
                   const noteDraft = noteDrafts[acct.id] ?? acct.note ?? '';
                   const isRenaming = renamingId === acct.id;
                   const isConfirmingDelete = confirmDeleteId === acct.id;
+                  const isForceDelete = forceDeletePrompt?.accountId === acct.id;
+                  const isForceFreeze = forceFreezePrompt?.accountId === acct.id;
 
                   return (
-                    <div key={acct.id} className="acct-card acct-manage-card">
+                    <div key={acct.id} className={`acct-card acct-manage-card ${isFrozen ? 'frozen' : ''}`}>
                       <div className="acct-manage-head">
                         <div className="acct-main" style={{ flex: 1 }}>
                           <div className="acct-name-row" style={{ flexWrap: 'wrap' }}>
                             <strong>{acct.label}</strong>
                             {acct.tierTag && <span className="badge race">{acct.tierTag}</span>}
-                            <span className="badge tabular">
-                              {acct.ccu ? `${Number(acct.ccu.currentBalance || 0).toFixed(1)} CU` : '--'}
+                            {isFrozen ? (
+                              <span
+                                className="badge frozen"
+                                title={
+                                  acct.frozenAt
+                                    ? `${pick('已冻结于', 'Frozen at')} ${acct.frozenAt.slice(0, 10)}`
+                                    : pick('凭据已冻结，暂停同步与抢卡', 'Credentials frozen; sync & racing paused')
+                                }
+                              >
+                                {pick('❄ 已冻结', '❄ Frozen')}
+                              </span>
+                            ) : (
+                              <span className="badge tabular">
+                                {acct.ccu ? `${Number(acct.ccu.currentBalance || 0).toFixed(1)} CU` : '--'}
+                              </span>
+                            )}
+                            <span className="badge">
+                              {acct.source === 'oauth' ? 'OAuth' : pick('本地导入', 'Imported')}
                             </span>
-                            {acct.lockedByActiveGpu && (
+                            {!isFrozen && acct.lockedByActiveGpu && (
                               <span
                                 className="badge run"
                                 title={pick(
-                                  '该账号有活跃 GPU 运行中，已锁定禁止删除，请先停机',
-                                  'Account has active running GPUs; stop all runtimes before deleting'
+                                  '该账号有活跃 GPU 运行中，已锁定禁止冻结或删除，请先停机',
+                                  'Account has active running GPUs; stop all runtimes before freezing or removing'
                                 )}
                               >
                                 {pick('🔒 活跃卡锁定', '🔒 Active GPU Lock')}
@@ -1155,7 +1238,8 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
                           </div>
                           <div className="acct-email">
                             {acct.email}
-                            {gpus.length > 0 ? ` · ${gpus.join('/')}` : ''}
+                            {!isFrozen && gpus.length > 0 ? ` · ${gpus.join('/')}` : ''}
+                            {isFrozen ? ` · ${pick('已暂停自动同步、抢卡与 Agent 调用', 'Sync, racing & Agent use paused')}` : ''}
                           </div>
                         </div>
 
@@ -1167,6 +1251,8 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
                             disabled={busy}
                             onClick={() => {
                               setConfirmDeleteId(null);
+                              setForceDeletePrompt(null);
+                              setForceFreezePrompt(null);
                               if (isRenaming) {
                                 setRenamingId(null);
                               } else {
@@ -1179,16 +1265,34 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
                           </button>
                           <button
                             type="button"
+                            className="btn"
+                            style={{ height: 24, padding: '0 8px', fontSize: 11.5 }}
+                            disabled={busy || (!isFrozen && acct.lockedByActiveGpu)}
+                            title={
+                              isFrozen
+                                ? pick(`解冻凭据 ${acct.label}（恢复同步与抢卡）`, `Unfreeze ${acct.label}`)
+                                : acct.lockedByActiveGpu
+                                  ? pick('该账号仍有活跃 GPU 运行中，请先停机再冻结', 'Stop active GPUs before freezing')
+                                  : pick(`冻结凭据 ${acct.label}（保留凭据并暂停使用）`, `Freeze ${acct.label} (keep credentials, pause usage)`)
+                            }
+                            onClick={() => void handleToggleFreeze(acct.id, !isFrozen)}
+                          >
+                            {isFrozen ? pick('☀ 解冻', '☀ Unfreeze') : pick('❄ 冻结', '❄ Freeze')}
+                          </button>
+                          <button
+                            type="button"
                             className="btn btn-danger-outline"
                             style={{ height: 24, padding: '0 8px', fontSize: 11.5 }}
-                            disabled={busy || acct.lockedByActiveGpu}
+                            disabled={busy || (!isFrozen && acct.lockedByActiveGpu)}
                             title={
-                              acct.lockedByActiveGpu
+                              !isFrozen && acct.lockedByActiveGpu
                                 ? pick('该账号仍有活跃 GPU 运行中，请先停机再删除', 'Stop active GPUs before removing this account')
                                 : pick(`删除账号 ${acct.label}`, `Remove account ${acct.label}`)
                             }
                             onClick={() => {
                               setRenamingId(null);
+                              setForceFreezePrompt(null);
+                              setForceDeletePrompt(null);
                               setConfirmDeleteId(isConfirmingDelete ? null : acct.id);
                             }}
                           >
@@ -1234,39 +1338,119 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
                         </div>
                       )}
 
-                      {isConfirmingDelete && !acct.lockedByActiveGpu && (
-                        <div className="acct-delete-confirm" role="alert">
+                      {isForceFreeze && !isFrozen && !acct.lockedByActiveGpu && (
+                        <div className="acct-warn-confirm" role="alert">
                           <span>
                             {isEn ? (
                               <>
-                                Remove account <strong>{acct.label}</strong>? Only local plugin credentials are removed; your Google account is unaffected.
+                                Could not verify active GPUs for <strong>{acct.label}</strong> ({forceFreezePrompt.reason}). Force-freeze this credential anyway?
                               </>
                             ) : (
                               <>
-                                确认移除账号 <strong>{acct.label}</strong>？仅移除本插件凭据，不会影响 Google 云端账户。
+                                无法联机核验 <strong>{acct.label}</strong> 是否有在跑 GPU（{forceFreezePrompt.reason}）。若确认已无活跃卡，可强制冻结：
                               </>
                             )}
                           </span>
                           <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
                             <button
                               type="button"
-                              className="btn btn-danger"
+                              className="btn btn-primary"
                               style={{ height: 24, fontSize: 11.5 }}
                               disabled={busy}
-                              onClick={() => void handleConfirmDeleteAccount(acct.id)}
+                              onClick={() => void handleToggleFreeze(acct.id, true, true)}
                             >
-                              {pick('确认删除', 'Confirm Remove')}
+                              {pick('确认强制冻结', 'Force Freeze')}
                             </button>
                             <button
                               type="button"
                               className="btn"
                               style={{ height: 24, fontSize: 11.5 }}
                               disabled={busy}
-                              onClick={() => setConfirmDeleteId(null)}
+                              onClick={() => setForceFreezePrompt(null)}
                             >
                               {pick('取消', 'Cancel')}
                             </button>
                           </div>
+                        </div>
+                      )}
+
+                      {isConfirmingDelete && (isFrozen || !acct.lockedByActiveGpu) && (
+                        <div className="acct-delete-confirm" role="alert">
+                          {isForceDelete ? (
+                            <>
+                              <span>
+                                {isEn ? (
+                                  <>
+                                    Live GPU check failed for <strong>{acct.label}</strong> ({forceDeletePrompt.reason}). If tokens are expired/revoked and no GPUs are running, force-remove local credentials?
+                                  </>
+                                ) : (
+                                  <>
+                                    无法联机核验 <strong>{acct.label}</strong> 活跃卡（{forceDeletePrompt.reason}）。若凭据已失效且确认无在跑 GPU，可执行强制删除：
+                                  </>
+                                )}
+                              </span>
+                              <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                                <button
+                                  type="button"
+                                  className="btn btn-danger"
+                                  style={{ height: 24, fontSize: 11.5 }}
+                                  disabled={busy}
+                                  onClick={() => void handleConfirmDeleteAccount(acct.id, true)}
+                                >
+                                  {pick('强制删除凭据', 'Force Remove')}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn"
+                                  style={{ height: 24, fontSize: 11.5 }}
+                                  disabled={busy}
+                                  onClick={() => {
+                                    setForceDeletePrompt(null);
+                                    setConfirmDeleteId(null);
+                                  }}
+                                >
+                                  {pick('取消', 'Cancel')}
+                                </button>
+                              </div>
+                            </>
+                          ) : (
+                            <>
+                              <span>
+                                {isEn ? (
+                                  <>
+                                    Remove credentials for <strong>{acct.label}</strong>? Only local plugin credentials are removed; your Google account{acct.hasLegacyLink ? ' and ~/.colab-accounts' : ''} are unaffected.
+                                  </>
+                                ) : (
+                                  <>
+                                    确认删除 <strong>{acct.label}</strong> 的本地凭据？仅移除本插件存储的凭据{acct.hasLegacyLink ? '（不删除 ~/.colab-accounts 原目录）' : ''}，不会影响 Google 云端账户。
+                                  </>
+                                )}
+                              </span>
+                              <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                                <button
+                                  type="button"
+                                  className="btn btn-danger"
+                                  style={{ height: 24, fontSize: 11.5 }}
+                                  disabled={busy}
+                                  onClick={() => void handleConfirmDeleteAccount(acct.id, false)}
+                                >
+                                  {pick('确认删除', 'Confirm Remove')}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn"
+                                  style={{ height: 24, fontSize: 11.5 }}
+                                  disabled={busy}
+                                  onClick={() => {
+                                    setForceDeletePrompt(null);
+                                    setConfirmDeleteId(null);
+                                  }}
+                                >
+                                  {pick('取消', 'Cancel')}
+                                </button>
+                              </div>
+                            </>
+                          )}
                         </div>
                       )}
 

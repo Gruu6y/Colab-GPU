@@ -24,6 +24,7 @@ async function loadModules() {
     storeMod: path.join(repoRoot, 'src', 'server', 'state', 'store.ts'),
     cacheMod: path.join(repoRoot, 'src', 'server', 'state', 'dashboard-cache.ts'),
     dashboardMod: path.join(repoRoot, 'src', 'server', 'tools', 'dashboard.ts'),
+    appToolsMod: path.join(repoRoot, 'src', 'server', 'tools', 'app-tools.ts'),
   };
 
   const outFiles = {};
@@ -357,6 +358,21 @@ test('KeepAliveManager auto-starts non-ghost runtimes, exempts ghost, handles ba
   assert.ok(inflightCall?.aborted(), 'stop() must abort in-flight keepalive requests');
 
   // 9. hydrateFromStore picks up persisted leases on restart without UI open
+  await store.saveAccount(
+    {
+      id: 'acct-p',
+      label: 'Persisted Account',
+      email: 'persisted@example.com',
+      source: 'oauth',
+      createdAt: new Date().toISOString(),
+    },
+    {
+      type: 'authorized_user',
+      client_id: 'cid',
+      client_secret: 'csec',
+      refresh_token: 'rtok',
+    }
+  );
   await store.registerReadyCard({
     endpoint: 'ep-persisted',
     sessionName: 'sess-p1',
@@ -540,4 +556,157 @@ test('buildLiveDashboard integrates defaultKeepAlive, ghost exemption, and fresh
   assert.equal(ghostRt?.isGhost, true);
   assert.equal(ghostRt?.keepAliveEnabled, false);
   assert.equal(ghostRt?.lastHeartbeatSecAgo, null);
+});
+
+test('KeepAliveManager and app-tools exclude frozen and removed accounts', async (t) => {
+  const { keepAliveMod, storeMod, appToolsMod } = await loadModules();
+  const { KeepAliveManager } = keepAliveMod;
+
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-ka-freeze-'));
+  t.after(() => fs.rmSync(tmpData, { recursive: true, force: true }));
+
+  const store = new storeMod.PluginStore(tmpData);
+  await store.ensureInitialized();
+
+  const credTemplate = {
+    type: 'authorized_user',
+    client_id: 'cid',
+    client_secret: 'csec',
+    refresh_token: 'rtok',
+  };
+  await store.saveAccount(
+    {
+      id: 'acct-active',
+      label: 'Active Account',
+      email: 'active@example.com',
+      source: 'oauth',
+      createdAt: new Date().toISOString(),
+    },
+    credTemplate
+  );
+  await store.saveAccount(
+    {
+      id: 'acct-frozen',
+      label: 'Frozen Account',
+      email: 'frozen@example.com',
+      source: 'oauth',
+      frozen: true,
+      frozenAt: new Date().toISOString(),
+      createdAt: new Date().toISOString(),
+    },
+    credTemplate
+  );
+
+  // Seed leases for active, frozen, and orphan/removed accounts
+  await store.registerReadyCard({
+    endpoint: 'ep-active-1',
+    sessionName: 'sess-active-1',
+    accountId: 'acct-active',
+    accelerator: 'L4',
+    machineShape: 'Standard',
+    vramGb: 24,
+  });
+  await store.registerReadyCard({
+    endpoint: 'ep-frozen-1',
+    sessionName: 'sess-frozen-1',
+    accountId: 'acct-frozen',
+    accelerator: 'T4',
+    machineShape: 'Standard',
+    vramGb: 16,
+  });
+  await store.registerReadyCard({
+    endpoint: 'ep-removed-1',
+    sessionName: 'sess-removed-1',
+    accountId: 'acct-removed',
+    accelerator: 'T4',
+    machineShape: 'Standard',
+    vramGb: 16,
+  });
+
+  const pinged = [];
+  const mockApi = {
+    async listAssignments() {
+      return [];
+    },
+    async sendKeepAlive(_accountId, endpoint) {
+      pinged.push(endpoint);
+      return { ok: true, status: 200 };
+    },
+  };
+
+  // 1) hydrateFromStore() skips leases belonging to frozen or removed accounts
+  const keepAlive = new KeepAliveManager(store, mockApi, { tickIntervalMs: 60_000 });
+  await keepAlive.hydrateFromStore();
+  assert.ok(keepAlive.getStatus('ep-active-1'), 'Active account lease must be hydrated');
+  assert.equal(keepAlive.getStatus('ep-frozen-1'), null, 'Frozen account lease must be skipped');
+  assert.equal(keepAlive.getStatus('ep-removed-1'), null, 'Removed account lease must be skipped');
+
+  // 2) untrackAccount(accountId) removes only that account's tracked endpoints
+  keepAlive.syncAccountRuntimes(
+    'acct-other',
+    [{ endpoint: 'ep-other-1', accountId: 'acct-other', isGhost: false }],
+    true
+  );
+  keepAlive.untrackAccount('acct-active');
+  assert.equal(keepAlive.getStatus('ep-active-1'), null);
+  assert.ok(keepAlive.getStatus('ep-other-1'), 'Other accounts remain tracked');
+
+  // Re-track acct-active and test app-tools integration
+  keepAlive.syncAccountRuntimes(
+    'acct-active',
+    [{ endpoint: 'ep-active-1', accountId: 'acct-active', isGhost: false }],
+    true
+  );
+  assert.ok(keepAlive.getStatus('ep-active-1'));
+
+  const tools = new Map();
+  const fakeServer = {
+    registerTool(name, _spec, handler) {
+      tools.set(name, handler);
+    },
+  };
+  const mockAuth = { invalidateToken() {} };
+  appToolsMod.registerAppOnlyTools(
+    fakeServer,
+    'ui://agy-colab/panel.html',
+    store,
+    mockAuth,
+    mockApi,
+    undefined,
+    undefined,
+    'test-build',
+    undefined,
+    keepAlive
+  );
+
+  // 3) app_set_keepalive rejects enabled: true on a frozen account without writing lease/keepalive state
+  const leasesBeforeReject = await store.getLeases();
+  const rejectRes = await tools.get('app_set_keepalive')({
+    endpoint: 'ep-frozen-1',
+    enabled: true,
+    accountId: 'acct-frozen',
+  });
+  assert.equal(rejectRes.isError, true);
+  assert.ok(rejectRes.content[0].text.includes('冻结'));
+  assert.equal(keepAlive.getStatus('ep-frozen-1'), null);
+  const leasesAfterReject = await store.getLeases();
+  assert.equal(leasesAfterReject['ep-frozen-1']?.keepAliveEnabled, leasesBeforeReject['ep-frozen-1']?.keepAliveEnabled);
+
+  // 4) app_account_set_frozen (freezing) untracks active keep-alive entries
+  await tools.get('app_account_set_frozen')({
+    accountId: 'acct-active',
+    frozen: true,
+  });
+  assert.equal(keepAlive.getStatus('ep-active-1'), null);
+
+  // 5) app_account_remove untracks keep-alive entries for deleted account
+  keepAlive.syncAccountRuntimes(
+    'acct-active',
+    [{ endpoint: 'ep-active-ghost', accountId: 'acct-active', isGhost: false }],
+    true
+  );
+  assert.ok(keepAlive.getStatus('ep-active-ghost'));
+  await tools.get('app_account_remove')({ accountId: 'acct-active' });
+  assert.equal(keepAlive.getStatus('ep-active-ghost'), null);
+  assert.equal(pinged.length, 0);
 });

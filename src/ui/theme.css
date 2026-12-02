@@ -404,6 +404,15 @@ button {
   background: var(--st-race-bg);
 }
 
+.acct-card.frozen {
+  border-style: dashed;
+  opacity: 0.78;
+}
+
+.acct-card.frozen:hover {
+  opacity: 0.96;
+}
+
 .acct-main {
   min-width: 0;
   display: flex;
@@ -460,6 +469,8 @@ button {
 .badge.race { border-color: rgba(14, 165, 233, 0.35); background: var(--st-race-bg); color: var(--st-race); }
 .badge.run { border-color: rgba(245, 158, 11, 0.4); background: var(--st-run-bg); color: #d97706; }
 .badge.crit { border-color: rgba(239, 68, 68, 0.4); background: var(--st-crit-bg); color: var(--st-crit); }
+.badge.frozen { border-color: rgba(100, 116, 139, 0.45); background: rgba(148, 163, 184, 0.16); color: #475569; }
+[data-theme='dark'] .badge.frozen { color: #cbd5e1; background: rgba(148, 163, 184, 0.18); border-color: rgba(148, 163, 184, 0.4); }
 
 /* Form Controls */
 .form-grid {
@@ -861,6 +872,47 @@ button {
   color: var(--text-1);
 }
 
+.acct-inline-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.acct-icon-btn {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 11px;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  line-height: 1;
+}
+
+.acct-icon-btn:hover:not(:disabled) {
+  background: var(--bg-2);
+  border-color: var(--border);
+  color: var(--text-1);
+}
+
+.acct-icon-btn.danger:hover:not(:disabled) {
+  background: var(--st-crit-bg);
+  border-color: rgba(239, 68, 68, 0.4);
+  color: var(--st-crit);
+}
+
+.acct-icon-btn:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
 .acct-note-edit {
   display: flex;
   align-items: center;
@@ -899,6 +951,13 @@ button {
   border-color: rgba(245, 158, 11, 0.45);
   background: var(--st-run-bg);
   color: #d97706;
+}
+
+.slot-pill.frozen {
+  border-color: rgba(100, 116, 139, 0.4);
+  border-style: dashed;
+  background: rgba(148, 163, 184, 0.12);
+  color: var(--text-2);
 }
 
 .acct-specs-btn {
@@ -1868,6 +1927,20 @@ button {
   border-radius: var(--radius-sm);
   border: 1px solid rgba(239, 68, 68, 0.4);
   background: var(--st-crit-bg);
+  font-size: 11.5px;
+  color: var(--text-1);
+}
+
+.acct-warn-confirm {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  background: var(--st-run-bg);
   font-size: 11.5px;
   color: var(--text-1);
 }

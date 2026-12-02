@@ -686,6 +686,17 @@ export class RaceManager {
     return active;
   }
 
+  async clearRateLimitedAccount(accountId: string): Promise<void> {
+    const cleanId = accountId.trim();
+    if (!cleanId) return;
+    this.rateLimited412Until.delete(cleanId);
+    await this.mutateRaceState((state) => {
+      if (state.rateLimited412Until) {
+        delete state.rateLimited412Until[cleanId];
+      }
+    });
+  }
+
   isRunning(raceId?: string): boolean {
     const cleanId = raceId?.trim();
     if (cleanId) {
@@ -910,14 +921,23 @@ export class RaceManager {
       this.store.listAccounts(),
     ]);
 
-    const candidateAccounts = input.accountId
+    const matchedAccounts = input.accountId
       ? allAccounts.filter((a) => a.id === input.accountId)
       : allAccounts;
 
-    if (candidateAccounts.length === 0) {
+    if (matchedAccounts.length === 0) {
       throw new Error(
         input.accountId ? `账号不存在: ${input.accountId}` : '账号池为空，请先登录或导入账号'
       );
+    }
+
+    if (input.accountId && matchedAccounts[0].frozen) {
+      throw new Error(`账号「${matchedAccounts[0].label}」凭据已冻结，无法参与抢卡；请先解冻后再试`);
+    }
+
+    const candidateAccounts = matchedAccounts.filter((a) => !a.frozen);
+    if (candidateAccounts.length === 0) {
+      throw new Error('账号池中的所有凭据均已冻结，请先解冻至少一个账号后再抢卡');
     }
 
     const startNowMs = this.nowFn();
