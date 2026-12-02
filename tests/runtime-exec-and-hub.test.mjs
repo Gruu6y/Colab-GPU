@@ -130,7 +130,15 @@ function createMockRuntimeServer() {
   };
 
   const sendJupyterReply = (socket, parentMsg, msgId, stdoutText = '', stderrText = '') => {
-    const sendFrame = (obj) => socket.write(encodeWsTextFrame(JSON.stringify(obj)));
+    const sendFrame = (obj) => {
+      if (!socket.destroyed && socket.writable) {
+        try {
+          socket.write(encodeWsTextFrame(JSON.stringify(obj)));
+        } catch {
+          // Ignore write errors during client teardown
+        }
+      }
+    };
     if (stdoutText) {
       sendFrame({
         channel: 'iopub',
@@ -282,6 +290,8 @@ function createMockRuntimeServer() {
     }
     return { stdout: `py-ok:${code.trim()}\n`, stderr: '' };
   };
+
+  const activeSockets = new Set();
 
   const server = http.createServer((req, res) => {
     const token = req.headers['x-colab-runtime-proxy-token'];
@@ -451,7 +461,25 @@ function createMockRuntimeServer() {
     res.end();
   });
 
+  server.on('connection', (sock) => {
+    activeSockets.add(sock);
+    sock.on('error', () => {});
+    sock.on('close', () => activeSockets.delete(sock));
+  });
+
+  server.on('clientError', (_err, sock) => {
+    try {
+      sock.destroy();
+    } catch {
+      // ignore
+    }
+  });
+
   server.on('upgrade', (req, socket) => {
+    activeSockets.add(socket);
+    socket.on('error', () => {});
+    socket.on('close', () => activeSockets.delete(socket));
+
     const token = req.headers['x-colab-runtime-proxy-token'];
     if (token !== state.validToken) {
       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
@@ -491,12 +519,25 @@ function createMockRuntimeServer() {
         if (!frame) break;
         recvBuf = recvBuf.subarray(frame.consumed);
         if (frame.opcode === 0x8) {
+          if (!socket.destroyed && socket.writable) {
+            try {
+              socket.write(Buffer.from([0x88, 0x00]));
+            } catch {
+              // ignore
+            }
+          }
           socket.end();
           break;
         }
         if (frame.opcode === 0x9) {
           // Pong
-          socket.write(Buffer.from([0x8a, 0x00]));
+          if (!socket.destroyed && socket.writable) {
+            try {
+              socket.write(Buffer.from([0x8a, 0x00]));
+            } catch {
+              // ignore
+            }
+          }
           continue;
         }
         if (frame.opcode === 0x1) {
@@ -519,6 +560,14 @@ function createMockRuntimeServer() {
       return `http://127.0.0.1:${addr.port}`;
     },
     async close() {
+      for (const sock of activeSockets) {
+        try {
+          sock.destroy();
+        } catch {
+          // ignore
+        }
+      }
+      server.closeAllConnections?.();
       await new Promise((resolve) => server.close(resolve));
       fs.rmSync(fsRoot, { recursive: true, force: true });
     },
