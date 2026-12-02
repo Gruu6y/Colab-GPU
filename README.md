@@ -14,7 +14,7 @@ Sub-Second API GPU Racing · Direct Colab API + OAuth2 PKCE · Multi-Exit Proxy 
 
 <p>
   <a href="https://github.com/Gruu6y/Colab-GPU/releases"><img src="https://img.shields.io/github/v/release/Gruu6y/Colab-GPU?style=flat-square&color=3186ff&label=Release" alt="Latest Release" /></a>
-  <img src="https://img.shields.io/badge/Version-1.2.0-0f172a?style=flat-square" alt="Version 1.2.0" />
+  <img src="https://img.shields.io/badge/Version-1.2.1-0f172a?style=flat-square" alt="Version 1.2.1" />
   <img src="https://img.shields.io/badge/Grab%20Speed-Fastest%20on%20GitHub%20(Sub--Second%20API%20Race)-ef4444?style=flat-square" alt="Fastest GPU Grabbing Speed on GitHub" />
   <img src="https://img.shields.io/badge/Protocol-Colab%20API%20%2B%20OAuth2%20PKCE-f59e0b?style=flat-square" alt="Colab API + OAuth2 PKCE" />
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-1e293b?style=flat-square" alt="Platform" />
@@ -23,12 +23,12 @@ Sub-Second API GPU Racing · Direct Colab API + OAuth2 PKCE · Multi-Exit Proxy 
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-2563eb?style=flat-square" alt="License: GPL-3.0" /></a>
   <a href="./NOTICE"><img src="https://img.shields.io/badge/Attribution-Required%20(NOTICE)-8b5cf6?style=flat-square" alt="Attribution Required" /></a>
 </p>
-<p><sub>🟢 <strong>v1.2.0 Stable Release</strong> — Currently supports <strong>Google Antigravity</strong> first. Need another host/harness (Claude Code, Cursor, Codex, Windsurf, Cline, Zed, etc.)? <a href="https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml"><strong>Open an Issue</strong></a> and support for your requested harness will be added right away!</sub></p>
+<p><sub>🟢 <strong>v1.2.1 Stable Release</strong> — Currently supports <strong>Google Antigravity</strong> first. Need another host/harness (Claude Code, Cursor, Codex, Windsurf, Cline, Zed, etc.)? <a href="https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml"><strong>Open an Issue</strong></a> and support for your requested harness will be added right away!</sub></p>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-dark.png" />
   <source media="(prefers-color-scheme: light)" srcset="docs/images/hero-light.png" />
-  <img src="docs/images/hero-dark.png" width="100%" alt="Colab GPU v1.2.0 Bilingual Sidecar Console (Real UI Screenshot)" />
+  <img src="docs/images/hero-dark.png" width="100%" alt="Colab GPU v1.2.1 Bilingual Sidecar Console (Real UI Screenshot)" />
 </picture>
 
 <sub>Real dark &amp; light screenshots captured directly from the compiled <code>dist/ui/index.html</code> bundle using fictional <code>@example.com</code> accounts and sample tasks — zero real credentials, tokens, or user workspaces exposed. Switch <code>EN / 中文</code> anytime from the top-right header toggle.</sub>
@@ -133,7 +133,7 @@ Sub-Second API GPU Racing · Direct Colab API + OAuth2 PKCE · Multi-Exit Proxy 
 
 ### Option A: Portable Release Bundle (Recommended · Zero `npm install`)
 
-1. Download **`agy-colab-v1.2.0.zip`** (Windows) or **`agy-colab-v1.2.0.tar.gz`** (macOS / Linux) from [**GitHub Releases**](https://github.com/Gruu6y/Colab-GPU/releases/latest) (verify checksums against `SHA256SUMS.txt`).
+1. Download **`agy-colab-v1.2.1.zip`** (Windows) or **`agy-colab-v1.2.1.tar.gz`** (macOS / Linux) from [**GitHub Releases**](https://github.com/Gruu6y/Colab-GPU/releases/latest) (verify checksums against `SHA256SUMS.txt`).
 2. Extract the archive and run the bundled installer from the extracted `agy-colab/` folder:
 
 ```bash
@@ -257,7 +257,7 @@ Any fork, modification, port, or redistribution must comply with all three requi
   author       = {Gruu6y},
   title        = {{Colab GPU (agy-colab): Direct Google Colab GPU Orchestrator, Multi-Exit Proxy Pool & Agent Task Cockpit}},
   year         = {2026},
-  version      = {1.2.0},
+  version      = {1.2.1},
   license      = {GPL-3.0-only},
   url          = {https://github.com/Gruu6y/Colab-GPU}
 }

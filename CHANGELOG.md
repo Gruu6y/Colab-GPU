@@ -5,6 +5,23 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 本项目遵循语义化版本（SemVer）规范，记录各正式版本的新增功能、架构变更、安全加固与缺陷修复。
 
+## [1.2.1] - 2026-12-02
+
+### English Summary
+
+#### Fixed
+- **Windows `.zip` Extraction of Linux-Built Release Archives (`src/server/updater/updater.ts`, `scripts/update-plugin.mjs`)**:
+  - Fixed a PowerShell `InvalidCastIConvertible` failure when casting negative signed `Int32` Unix `ExternalAttributes` values (such as `0100644` / `0x81A40000` / `-2119958528` in `ubuntu-latest`-packaged release `.zip` archives) directly to `[uint32]`.
+  - Both the Sidecar updater and standalone CLI updater now convert via `[System.BitConverter]::ToUInt32([System.BitConverter]::GetBytes([int32]$entry.ExternalAttributes), 0)` before masking `(mode -shr 16) -band 0xF000`, preserving strict `0xA000` symbolic-link rejection.
+  - Added cross-platform regression tests in `tests/updater.test.mjs` covering high-bit Unix regular files/directories (`0x81a40000` / `0x41ed0000`) and Unix symlinks (`0xa1ff0000`) across both extractors.
+
+### 中文更新摘要
+
+#### 问题修复
+- **修复 Windows 下解压 Linux 构建 Release `.zip` 安装包报错问题（`src/server/updater/updater.ts`、`scripts/update-plugin.mjs`）**：
+  - GitHub Actions 在 `ubuntu-latest` 上打包的 `.zip` 带有 Unix 权限位（例如常规文件 `0100644` 对应 `0x81A40000`），.NET 将其暴露为负数有符号 `Int32`（`-2119958528`），导致旧版 PowerShell `[uint32]$entry.ExternalAttributes` 强转抛出 `InvalidCastIConvertible`。
+  - Sidecar 面板更新器与独立 CLI 更新器现统一通过 `[System.BitConverter]::ToUInt32([System.BitConverter]::GetBytes([int32]$entry.ExternalAttributes), 0)` 进行无损位转换，完整保留 `0xA000` 符号链接拦截防线，并在 `tests/updater.test.mjs` 补充了高比特位 Unix 常规文件与符号链接的跨平台回归测试。
+
 ## [1.2.0] - 2026-12-02
 
 ### English Summary
