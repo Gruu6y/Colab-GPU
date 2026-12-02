@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { useI18n } from '../lib/i18n';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { getCurrentLocale, useI18n } from '../lib/i18n';
 import { mcpClient } from '../lib/mcp-client';
 import type {
   HfTokenPublicView,
@@ -73,22 +73,36 @@ export const ModelHubPage: React.FC<ModelHubPageProps> = ({
   const [selectedSyncProfile, setSelectedSyncProfile] = useState<string>('');
   const [syncingEndpoint, setSyncingEndpoint] = useState<string | null>(null);
 
-  const applyHubState = useCallback(
-    (hub: HubPublicState) => {
-      setTokens(hub.tokens ?? []);
-      const nextSettings = hub.settings ?? DEFAULT_SETTINGS;
-      setSettings(nextSettings);
-      setSettingsDraft(nextSettings);
-      setRuntimeSyncs(hub.runtimeSyncs ?? []);
-      if (hub.summary) {
-        onHubSummaryChange(hub.summary);
-      }
-    },
-    [onHubSummaryChange]
-  );
+  // Route unstable props through refs so that neither the parent-provided
+  // callback identity nor i18n pick() can invalidate loadHubState and
+  // re-trigger the mount effect in a render loop (button flickers between
+  // "Refreshing..." and "Refresh Vault" non-stop).
+  const onHubSummaryChangeRef = useRef(onHubSummaryChange);
+  useEffect(() => {
+    onHubSummaryChangeRef.current = onHubSummaryChange;
+  }, [onHubSummaryChange]);
 
+  const hostConnectedRef = useRef(hostConnected);
+  useEffect(() => {
+    hostConnectedRef.current = hostConnected;
+  }, [hostConnected]);
+
+  const applyHubState = useCallback((hub: HubPublicState) => {
+    setTokens(hub.tokens ?? []);
+    const nextSettings = hub.settings ?? DEFAULT_SETTINGS;
+    setSettings(nextSettings);
+    setSettingsDraft(nextSettings);
+    setRuntimeSyncs(hub.runtimeSyncs ?? []);
+    if (hub.summary) {
+      onHubSummaryChangeRef.current(hub.summary);
+    }
+  }, []);
+
+  const loadingRef = useRef(false);
   const loadHubState = useCallback(async () => {
-    if (!hostConnected) return;
+    if (!hostConnectedRef.current) return;
+    if (loadingRef.current) return; // de-dupe overlapping refreshes
+    loadingRef.current = true;
     setLoading(true);
     try {
       const hub = await mcpClient.getHubState();
@@ -96,16 +110,22 @@ export const ModelHubPage: React.FC<ModelHubPageProps> = ({
     } catch (err) {
       setNotice({
         kind: 'err',
-        text: err instanceof Error ? err.message : pick('加载模型凭据失败', 'Failed to load Model Hub state'),
+        text:
+          err instanceof Error
+            ? err.message
+            : getCurrentLocale() === 'en'
+              ? 'Failed to load Model Hub state'
+              : '加载模型凭据失败',
       });
     } finally {
+      loadingRef.current = false;
       setLoading(false);
     }
-  }, [applyHubState, hostConnected, pick]);
+  }, [applyHubState]);
 
   useEffect(() => {
     void loadHubState();
-  }, [loadHubState]);
+  }, [loadHubState, hostConnected]);
 
   const openCreateForm = () => {
     setEditingId(null);

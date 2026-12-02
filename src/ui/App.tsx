@@ -230,6 +230,16 @@ export const App: React.FC = () => {
   const pendingNotesRef = useRef<Record<string, string>>(readPendingNotes());
   const flushingPendingRef = useRef(false);
 
+  const handleHubSummaryChange = useCallback(
+    (summary: HubPublicSummary) => {
+      setDashboard((prev) => {
+        if (prev.hubSummary === summary) return prev;
+        return { ...prev, hubSummary: summary };
+      });
+    },
+    []
+  );
+
   const showToast = useCallback((msg: string) => {
     setToast(msg);
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
@@ -1769,9 +1779,7 @@ export const App: React.FC = () => {
           runtimes={dashboard.runtimes}
           hostConnected={hostConnected}
           onNavigatePools={() => setActivePage('pools')}
-          onHubSummaryChange={(summary: HubPublicSummary) =>
-            setDashboard((prev) => ({ ...prev, hubSummary: summary }))
-          }
+          onHubSummaryChange={handleHubSummaryChange}
         />
       )}
 
