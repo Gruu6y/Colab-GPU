@@ -2041,3 +2041,142 @@ test('colab_refresh_card_token syncs sessions.json preserving kernel state and n
     fs.rmSync(tmpData, { recursive: true, force: true });
   }
 });
+
+test('colab_release_card supports action="ready", legacy alias "release_to_ready", and "stop", aligned with SKILL.md', async () => {
+  const { storeMod, cacheMod, agentToolsMod } = await loadModules();
+  const { PluginStore } = storeMod;
+  const { DashboardCache } = cacheMod;
+  const { registerAgentTools } = agentToolsMod;
+
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-release-action-'));
+  try {
+    const store = new PluginStore(tmpData);
+    await store.ensureInitialized();
+    const sessionsDir = path.join(tmpData, 'legacy-release');
+    fs.mkdirSync(sessionsDir, { recursive: true });
+    const sessionsPath = path.join(sessionsDir, 'sessions.json');
+    const endpoint = 'ep-release-action';
+    fs.writeFileSync(
+      sessionsPath,
+      JSON.stringify(
+        {
+          'sess-rel': {
+            name: 'sess-rel',
+            endpoint,
+            token: 'tok-rel',
+            url: 'https://rel.example',
+          },
+        },
+        null,
+        2
+      ),
+      'utf8'
+    );
+
+    await store.saveAccount(
+      {
+        id: 'acct-rel',
+        label: 'Release Acct',
+        email: 'rel@example.com',
+        source: 'imported',
+        legacySessionsPath: sessionsPath,
+        createdAt: new Date().toISOString(),
+      },
+      { refreshToken: 'rt-rel', clientId: 'cid', clientSecret: 'csec' }
+    );
+    await store.registerReadyCard({
+      endpoint,
+      sessionName: 'sess-rel',
+      accountId: 'acct-rel',
+      accelerator: 'A100',
+      machineShape: 'High-RAM',
+      vramGb: 80,
+    });
+    await store.claimReadyCard(endpoint, 'agent-ready');
+
+    const stopCalls = [];
+    const leaseUpdatedCalls = [];
+    const untrackCalls = [];
+    const mockApi = {
+      async stopAndVerify(accountId, ep) {
+        stopCalls.push({ accountId, endpoint: ep });
+        return { endpoint: ep, accountId, stopped: true, remainingCount: 0 };
+      },
+    };
+    const mockKeepAlive = {
+      async onLeaseUpdated(info) {
+        leaseUpdatedCalls.push(info);
+      },
+      untrackEndpoint(ep) {
+        untrackCalls.push(ep);
+      },
+    };
+
+    const tools = new Map();
+    const mockServer = {
+      registerTool(name, cfg, handler) {
+        tools.set(name, { cfg, handler });
+      },
+    };
+    registerAgentTools(
+      mockServer,
+      'ui://agy-colab/panel.html',
+      store,
+      { invalidateToken() {} },
+      mockApi,
+      new DashboardCache(),
+      undefined,
+      'build-rel',
+      undefined,
+      mockKeepAlive
+    );
+
+    const releaseTool = tools.get('colab_release_card');
+    assert.ok(releaseTool, 'colab_release_card must be registered');
+    const actionSchema = releaseTool.cfg.inputSchema.action;
+    assert.equal(actionSchema.safeParse('ready').success, true);
+    assert.equal(actionSchema.safeParse('release_to_ready').success, true);
+    assert.equal(actionSchema.safeParse('stop').success, true);
+    assert.equal(actionSchema.safeParse(undefined).success, true);
+    assert.equal(actionSchema.safeParse('invalid_action').success, false);
+
+    // 1. action: "ready"
+    const readyRes = await releaseTool.handler({ endpoint, action: 'ready' });
+    assert.equal(readyRes.structuredContent.lease.state, 'ready');
+    let leases = await store.getLeases();
+    assert.equal(leases[endpoint]?.state, 'ready');
+    assert.equal(leases[endpoint]?.owner, '待用 · 等待 Agent 认领');
+    assert.equal(leaseUpdatedCalls.length, 1);
+
+    // 2. action: "release_to_ready" (legacy alias)
+    await store.claimReadyCard(endpoint, 'agent-legacy');
+    const legacyRes = await releaseTool.handler({ endpoint, action: 'release_to_ready' });
+    assert.equal(legacyRes.structuredContent.lease.state, 'ready');
+    leases = await store.getLeases();
+    assert.equal(leases[endpoint]?.state, 'ready');
+    assert.equal(leases[endpoint]?.owner, '待用 · 等待 Agent 认领');
+    assert.equal(leaseUpdatedCalls.length, 2);
+
+    // 3. action: "stop"
+    await store.claimReadyCard(endpoint, 'agent-stop');
+    const stopRes = await releaseTool.handler({ endpoint, action: 'stop' });
+    assert.equal(stopRes.structuredContent.stopped, true);
+    assert.deepEqual(stopCalls, [{ accountId: 'acct-rel', endpoint }]);
+    assert.deepEqual(untrackCalls, [endpoint]);
+    leases = await store.getLeases();
+    assert.equal(leases[endpoint], undefined);
+    const sessionsAfterStop = JSON.parse(fs.readFileSync(sessionsPath, 'utf8'));
+    assert.equal(sessionsAfterStop['sess-rel'], undefined);
+
+    // 4. SKILL.md alignment
+    const skillContent = fs.readFileSync(
+      path.join(repoRoot, 'skills', 'colab-agent-workflow', 'SKILL.md'),
+      'utf8'
+    );
+    assert.ok(skillContent.includes('`action: "ready"`'), 'SKILL.md must document action: "ready"');
+    assert.ok(skillContent.includes('`action: "stop"`'), 'SKILL.md must document action: "stop"');
+    assert.ok(!skillContent.includes('release_to_ready'), 'SKILL.md must not reference release_to_ready');
+  } finally {
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});
