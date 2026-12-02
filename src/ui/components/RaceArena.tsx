@@ -16,13 +16,13 @@ export interface StartRaceInput {
 
 interface RaceArenaProps {
   accounts: AccountView[];
-  race: ActiveRaceState | null;
+  races: ActiveRaceState[];
   expanded: boolean;
   busy?: boolean;
   onClose: () => void;
   onStartRace: (input: StartRaceInput) => void;
-  onStopRace: () => void;
-  onDismissRace: () => void;
+  onStopRace: (raceId: string) => void;
+  onDismissRace: (raceId: string) => void;
 }
 
 const GPU_OPTIONS: Array<{
@@ -122,7 +122,7 @@ function evaluateAccountForSpecs(
 
 export const RaceArena: React.FC<RaceArenaProps> = ({
   accounts,
-  race,
+  races,
   expanded,
   busy = false,
   onClose,
@@ -173,160 +173,44 @@ export const RaceArena: React.FC<RaceArenaProps> = ({
     [accounts, accountEvalMap]
   );
 
-  const autoEligibleCount = hasAnyEligibilityInfo ? qualifiedAccounts.length : accounts.length;
+  const runningRaces = useMemo(
+    () => races.filter((r) => r.status === 'running' || r.status === 'cleaning'),
+    [races]
+  );
+  const runningRaceKey = runningRaces.map((r) => `${r.id}:${r.status}`).join('|');
+
+  const busyAccountIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const r of runningRaces) {
+      for (const accId of r.accountIds ?? []) {
+        if (accId) ids.add(accId);
+      }
+    }
+    return ids;
+  }, [runningRaces]);
+
+  const freeAccounts = useMemo(
+    () => accounts.filter((a) => !busyAccountIds.has(a.id)),
+    [accounts, busyAccountIds]
+  );
+
+  const freeQualifiedAccounts = useMemo(
+    () => qualifiedAccounts.filter((a) => !busyAccountIds.has(a.id)),
+    [qualifiedAccounts, busyAccountIds]
+  );
+
+  const autoEligibleCount = hasAnyEligibilityInfo
+    ? freeQualifiedAccounts.length
+    : freeAccounts.length;
 
   useEffect(() => {
-    if (!race || (race.status !== 'running' && race.status !== 'cleaning')) return;
+    if (runningRaces.length === 0) return;
     setNowMs(Date.now());
     const t = window.setInterval(() => setNowMs(Date.now()), 500);
     return () => window.clearInterval(t);
-  }, [race?.id, race?.status]);
+  }, [runningRaceKey, runningRaces.length]);
 
-  const isRunning = Boolean(race && (race.status === 'running' || race.status === 'cleaning'));
-  if (!race && !expanded) return null;
-
-  if (race) {
-    const elapsedSec = Math.max(0, Math.floor((nowMs - Date.parse(race.startedAt)) / 1000));
-    const elapsedStr = `${Math.floor(elapsedSec / 60)}:${String(elapsedSec % 60).padStart(2, '0')}`;
-    const stateIcon =
-      race.status === 'completed'
-        ? '✓'
-        : race.status === 'failed'
-          ? '!'
-          : race.status === 'stopped'
-            ? '■'
-            : '⚡';
-    const badgeCls =
-      race.status === 'completed'
-        ? 'ok'
-        : race.status === 'failed'
-          ? 'crit'
-          : race.status === 'stopped'
-            ? ''
-            : 'race';
-
-    const retrySpecs =
-      race.selectedSpecs && race.selectedSpecs.length > 0 ? race.selectedSpecs : selectedSpecs;
-
-    const retryAccountId =
-      lastTargetAccountId && accounts.some((a) => a.id === lastTargetAccountId)
-        ? lastTargetAccountId
-        : accountId !== '__auto__' && accounts.some((a) => a.id === accountId)
-          ? accountId
-          : null;
-
-    const cleanupWarnings = Array.isArray(race.cleanupWarnings)
-      ? race.cleanupWarnings.filter((w) => typeof w === 'string' && w.trim().length > 0)
-      : [];
-
-    return (
-      <div className="quick-race-wrap">
-        <section className={`panel quick-race-card ${isRunning ? 'active' : ''}`}>
-          <div className="race-live-strip">
-            <div className="race-live-left">
-              {isRunning ? (
-                <span className="status-dot race" />
-              ) : (
-                <span className={`badge ${badgeCls}`}>{stateIcon}</span>
-              )}
-              <strong style={{ fontSize: 13 }}>
-                {isRunning
-                  ? isEn
-                    ? `Racing · ${race.tierLabel}`
-                    : `并发抢卡中 · ${race.tierLabel}`
-                  : isEn
-                    ? `Race Finished · ${race.tierLabel}`
-                    : `抢卡结束 · ${race.tierLabel}`}
-              </strong>
-              <span className={`badge ${badgeCls} tabular`}>
-                {isEn
-                  ? `Kept ${race.wonCount}/${race.targetCount}`
-                  : `已留 ${race.wonCount}/${race.targetCount}`}
-              </span>
-              {race.activeAccountCount > 0 && (
-                <span className="badge tabular">
-                  {isEn ? `${race.activeAccountCount} Accounts Parallel` : `${race.activeAccountCount} 账号并发`}
-                </span>
-              )}
-              {race.totalAttempts > 0 && (
-                <span className="badge tabular">
-                  {isEn ? `${race.totalAttempts} Attempts` : `已试 ${race.totalAttempts} 次`}
-                </span>
-              )}
-              {isRunning && <span className="badge tabular">{elapsedStr}</span>}
-              <span className="race-live-msg">{race.statusMessage}</span>
-            </div>
-
-            <div className="race-live-actions">
-              {isRunning ? (
-                <button
-                  type="button"
-                  className="btn btn-danger"
-                  disabled={race.status === 'cleaning'}
-                  onClick={onStopRace}
-                >
-                  {race.status === 'cleaning'
-                    ? pick('清尾中…', 'Cleaning…')
-                    : pick('■ 停抢', '■ Stop')}
-                </button>
-              ) : (
-                <>
-                  {(race.status === 'stopped' || race.status === 'failed') && (
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      disabled={busy || retrySpecs.length === 0}
-                      onClick={() => {
-                        setLastTargetAccountId(retryAccountId);
-                        onStartRace({
-                          specs: retrySpecs,
-                          minVramGb: race.minVramGb,
-                          count: race.targetCount,
-                          accountId: retryAccountId,
-                        });
-                      }}
-                    >
-                      {pick('↻ 重新抢', '↻ Retry')}
-                    </button>
-                  )}
-                  <button type="button" className="btn" onClick={onDismissRace}>
-                    {pick('关闭', 'Close')}
-                  </button>
-                </>
-              )}
-            </div>
-          </div>
-
-          {race.wonCards.length > 0 && (
-            <div className="won-card-chips">
-              {race.wonCards.map((card) => (
-                <span key={card.endpoint} className="badge ok tabular" title={card.endpoint}>
-                  ✓ {card.accelerator}
-                  {card.vramGb ? ` ${card.vramGb}G` : ''} · {card.accountLabel} · {pick('待用', 'Ready')} ({card.sessionName})
-                </span>
-              ))}
-            </div>
-          )}
-
-          {cleanupWarnings.length > 0 && (
-            <div className="race-cleanup-warnings" role="alert">
-              <div className="race-cleanup-warnings-title">
-                {pick(
-                  '⚠️ 尾卡清理 / 预检告警（请核查卡池中是否有额外 GPU 仍在计费）',
-                  '⚠️ Tail Cleanup / Preflight Warning (verify no extra GPUs remain billing)'
-                )}
-              </div>
-              <ul className="race-cleanup-warnings-list">
-                {cleanupWarnings.map((warn, idx) => (
-                  <li key={idx}>{warn}</li>
-                ))}
-              </ul>
-            </div>
-          )}
-        </section>
-      </div>
-    );
-  }
+  if (races.length === 0 && !expanded) return null;
 
   const toggleSpec = (id: GpuCandidateId) => {
     setSelectedSpecs((prev) =>
@@ -334,25 +218,218 @@ export const RaceArena: React.FC<RaceArenaProps> = ({
     );
   };
 
-  const canStart = !busy && selectedSpecs.length > 0 && accounts.length > 0;
-
   const selectedAccount =
     accountId !== '__auto__' ? accounts.find((a) => a.id === accountId) ?? null : null;
   const selectedAccountEval = selectedAccount ? accountEvalMap.get(selectedAccount.id) : null;
+  const selectedAccountBusy = Boolean(selectedAccount && busyAccountIds.has(selectedAccount.id));
+
+  const canStart =
+    !busy &&
+    selectedSpecs.length > 0 &&
+    accounts.length > 0 &&
+    !selectedAccountBusy &&
+    (accountId !== '__auto__' || freeAccounts.length > 0);
 
   const showZeroQualifiedWarn =
     accounts.length > 0 &&
     selectedSpecs.length > 0 &&
     accountId === '__auto__' &&
+    freeAccounts.length > 0 &&
     hasAnyEligibilityInfo &&
-    qualifiedAccounts.length === 0;
+    freeQualifiedAccounts.length === 0;
 
-  const showSelectedAccountWarn =
-    Boolean(selectedAccount && selectedAccountEval && selectedAccountEval.hasInfo && !selectedAccountEval.qualifies);
+  const showSelectedAccountWarn = Boolean(
+    selectedAccount &&
+      !selectedAccountBusy &&
+      selectedAccountEval &&
+      selectedAccountEval.hasInfo &&
+      !selectedAccountEval.qualifies
+  );
 
   return (
     <div className="quick-race-wrap">
-      <section className="panel quick-race-card">
+      {races.map((raceItem) => {
+        const isItemRunning = raceItem.status === 'running' || raceItem.status === 'cleaning';
+        const elapsedSec = Math.max(
+          0,
+          Math.floor((nowMs - Date.parse(raceItem.startedAt)) / 1000)
+        );
+        const elapsedStr = `${Math.floor(elapsedSec / 60)}:${String(elapsedSec % 60).padStart(2, '0')}`;
+        const stateIcon =
+          raceItem.status === 'completed'
+            ? '✓'
+            : raceItem.status === 'failed'
+              ? '!'
+              : raceItem.status === 'stopped'
+                ? '■'
+                : '⚡';
+        const badgeCls =
+          raceItem.status === 'completed'
+            ? 'ok'
+            : raceItem.status === 'failed'
+              ? 'crit'
+              : raceItem.status === 'stopped'
+                ? ''
+                : 'race';
+
+        const retrySpecs =
+          raceItem.selectedSpecs && raceItem.selectedSpecs.length > 0
+            ? raceItem.selectedSpecs
+            : selectedSpecs;
+
+        const itemSingleAccountId =
+          raceItem.accountIds && raceItem.accountIds.length === 1 ? raceItem.accountIds[0] : null;
+        const retryAccountId =
+          itemSingleAccountId && accounts.some((a) => a.id === itemSingleAccountId)
+            ? itemSingleAccountId
+            : lastTargetAccountId && accounts.some((a) => a.id === lastTargetAccountId)
+              ? lastTargetAccountId
+              : accountId !== '__auto__' && accounts.some((a) => a.id === accountId)
+                ? accountId
+                : null;
+        const retryAccountBusy = Boolean(
+          retryAccountId ? busyAccountIds.has(retryAccountId) : freeAccounts.length === 0
+        );
+
+        const cleanupWarnings = Array.isArray(raceItem.cleanupWarnings)
+          ? raceItem.cleanupWarnings.filter((w) => typeof w === 'string' && w.trim().length > 0)
+          : [];
+
+        const accountSummary =
+          raceItem.accountLabels && raceItem.accountLabels.length > 0
+            ? raceItem.accountLabels.join(', ')
+            : raceItem.activeAccountCount > 0
+              ? isEn
+                ? `${raceItem.activeAccountCount} Accounts Parallel`
+                : `${raceItem.activeAccountCount} 账号并发`
+              : null;
+
+        return (
+          <section
+            key={raceItem.id}
+            className={`panel quick-race-card ${isItemRunning ? 'active' : ''}`}
+          >
+            <div className="race-live-strip">
+              <div className="race-live-left">
+                {isItemRunning ? (
+                  <span className="status-dot race" />
+                ) : (
+                  <span className={`badge ${badgeCls}`}>{stateIcon}</span>
+                )}
+                <strong style={{ fontSize: 13 }}>
+                  {isItemRunning
+                    ? isEn
+                      ? `Racing · ${raceItem.tierLabel}`
+                      : `并发抢卡中 · ${raceItem.tierLabel}`
+                    : isEn
+                      ? `Race Finished · ${raceItem.tierLabel}`
+                      : `抢卡结束 · ${raceItem.tierLabel}`}
+                </strong>
+                <span className={`badge ${badgeCls} tabular`}>
+                  {isEn
+                    ? `Kept ${raceItem.wonCount}/${raceItem.targetCount}`
+                    : `已留 ${raceItem.wonCount}/${raceItem.targetCount}`}
+                </span>
+                {raceItem.owner && (
+                  <span className="badge tabular" title={`Race ID: ${raceItem.id}`}>
+                    {raceItem.owner === 'ui-panel' ? pick('面板', 'UI') : raceItem.owner}
+                  </span>
+                )}
+                {raceItem.remote && (
+                  <span className="badge" title={pick('由其他 MCP 会话或进程发起', 'Started by another session or process')}>
+                    {pick('跨会话', 'Cross-session')}
+                  </span>
+                )}
+                {accountSummary && (
+                  <span className="badge tabular">{accountSummary}</span>
+                )}
+                {raceItem.totalAttempts > 0 && (
+                  <span className="badge tabular">
+                    {isEn ? `${raceItem.totalAttempts} Attempts` : `已试 ${raceItem.totalAttempts} 次`}
+                  </span>
+                )}
+                {isItemRunning && <span className="badge tabular">{elapsedStr}</span>}
+                <span className="race-live-msg">{raceItem.statusMessage}</span>
+              </div>
+
+              <div className="race-live-actions">
+                {isItemRunning ? (
+                  <button
+                    type="button"
+                    className="btn btn-danger"
+                    disabled={raceItem.status === 'cleaning'}
+                    onClick={() => onStopRace(raceItem.id)}
+                  >
+                    {raceItem.status === 'cleaning'
+                      ? pick('清尾中…', 'Cleaning…')
+                      : pick('■ 停抢', '■ Stop')}
+                  </button>
+                ) : (
+                  <>
+                    {(raceItem.status === 'stopped' || raceItem.status === 'failed') && (
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        disabled={busy || retrySpecs.length === 0 || retryAccountBusy}
+                        onClick={() => {
+                          setLastTargetAccountId(retryAccountId);
+                          onStartRace({
+                            specs: retrySpecs,
+                            minVramGb: raceItem.minVramGb,
+                            count: raceItem.targetCount,
+                            accountId: retryAccountId,
+                          });
+                        }}
+                      >
+                        {pick('↻ 重新抢', '↻ Retry')}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => onDismissRace(raceItem.id)}
+                    >
+                      {pick('关闭', 'Close')}
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {raceItem.wonCards.length > 0 && (
+              <div className="won-card-chips">
+                {raceItem.wonCards.map((card) => (
+                  <span key={card.endpoint} className="badge ok tabular" title={card.endpoint}>
+                    ✓ {card.accelerator}
+                    {card.vramGb ? ` ${card.vramGb}G` : ''} · {card.accountLabel} ·{' '}
+                    {pick('待用', 'Ready')} ({card.sessionName})
+                    {card.reservedFor ? ` · ${pick('预留给', 'Reserved:')} ${card.reservedFor}` : ''}
+                  </span>
+                ))}
+              </div>
+            )}
+
+            {cleanupWarnings.length > 0 && (
+              <div className="race-cleanup-warnings" role="alert">
+                <div className="race-cleanup-warnings-title">
+                  {pick(
+                    '⚠️ 尾卡清理 / 预检告警（请核查卡池中是否有额外 GPU 仍在计费）',
+                    '⚠️ Tail Cleanup / Preflight Warning (verify no extra GPUs remain billing)'
+                  )}
+                </div>
+                <ul className="race-cleanup-warnings-list">
+                  {cleanupWarnings.map((warn, idx) => (
+                    <li key={idx}>{warn}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </section>
+        );
+      })}
+
+      {expanded && (
+        <section className="panel quick-race-card">
         <div className="panel-head" style={{ marginBottom: 8 }}>
           <div className="panel-title">
             <span>{pick('⚡ 手动并发抢卡', '⚡ Concurrent GPU Racer')}</span>
@@ -428,19 +505,21 @@ export const RaceArena: React.FC<RaceArenaProps> = ({
             >
               <option value="__auto__">
                 {isEn
-                  ? `All Eligible Accounts (${autoEligibleCount})`
-                  : `全部可用账号并发 (${autoEligibleCount})`}
+                  ? `All Idle Eligible Accounts (${autoEligibleCount})`
+                  : `全部空闲可用账号并发 (${autoEligibleCount})`}
               </option>
               {accounts.map((a) => {
                 const evalInfo = accountEvalMap.get(a.id);
+                const isBusyAcct = busyAccountIds.has(a.id);
                 const balLabel =
                   a.ccu !== null
                     ? `${Number(a.ccu.currentBalance ?? 0).toFixed(0)} CU`
                     : pick('余额待同步', 'Balance pending');
+                const busySuffix = isBusyAcct ? ` · ${pick('正在抢卡中', 'Racing')}` : '';
                 const suffix = evalInfo?.reason ? ` · ${evalInfo.reason}` : '';
                 return (
-                  <option key={a.id} value={a.id}>
-                    {a.label} · {balLabel}{suffix}
+                  <option key={a.id} value={a.id} disabled={isBusyAcct}>
+                    {a.label} · {balLabel}{busySuffix}{suffix}
                   </option>
                 );
               })}
@@ -466,11 +545,35 @@ export const RaceArena: React.FC<RaceArenaProps> = ({
           </button>
         </div>
 
+        {busyAccountIds.size > 0 && accountId === '__auto__' && freeAccounts.length === 0 && (
+          <div className="race-qualify-warn" role="alert">
+            {isEn
+              ? '⚠️ All configured accounts are currently racing in another job. Wait or stop an active race first.'
+              : '⚠️ 当前所有账号都在其他抢卡任务中占用，暂无空闲账号可发起新任务。'}
+          </div>
+        )}
+
+        {busyAccountIds.size > 0 && accountId === '__auto__' && freeAccounts.length > 0 && (
+          <div className="race-qualify-warn" role="status">
+            {isEn
+              ? `ℹ️ ${busyAccountIds.size} account(s) are busy in active races and will be skipped automatically; this race will use the remaining ${freeAccounts.length} idle account(s).`
+              : `ℹ️ 已有 ${busyAccountIds.size} 个账号正在并发抢卡，本次将自动避开并仅使用剩余 ${freeAccounts.length} 个空闲账号。`}
+          </div>
+        )}
+
+        {selectedAccountBusy && selectedAccount && (
+          <div className="race-qualify-warn" role="alert">
+            {isEn
+              ? `⚠️ Account "${selectedAccount.label}" is already racing in another job. Switch to another idle account.`
+              : `⚠️ 所选账号「${selectedAccount.label}」正在另一组抢卡任务中运行，请改选其他空闲账号。`}
+          </div>
+        )}
+
         {showZeroQualifiedWarn && (
           <div className="race-qualify-warn" role="alert">
             {isEn
-              ? `⚠️ 0/${accounts.length} accounts qualify (balance & GPU eligibility). Broaden GPU selection or check account balances.`
-              : `⚠️ 当前所选卡型暂无符合权限且有余额的可用账号（0/${accounts.length}），请放宽卡型选择或检查账号余额与可用卡型。`}
+              ? `⚠️ 0/${freeAccounts.length} idle accounts qualify (balance & GPU eligibility). Broaden GPU selection or check account balances.`
+              : `⚠️ 当前空闲账号中暂无符合权限且有余额的可用账号（0/${freeAccounts.length}），请放宽卡型选择或检查账号余额与可用卡型。`}
           </div>
         )}
 
@@ -482,6 +585,7 @@ export const RaceArena: React.FC<RaceArenaProps> = ({
           </div>
         )}
       </section>
+      )}
     </div>
   );
 };

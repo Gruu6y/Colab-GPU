@@ -24,6 +24,26 @@ function isRaceActive(race: RaceJobSnapshot | null): boolean {
   return Boolean(race && (race.status === 'running' || race.status === 'cleaning'));
 }
 
+function getActiveRacesSafe(racer?: RaceManager): RaceJobSnapshot[] {
+  if (!racer) return [];
+  const ext = racer as Partial<RaceManager>;
+  if (typeof ext.getActiveSnapshots === 'function') {
+    return ext.getActiveSnapshots();
+  }
+  const snap = racer.getSnapshot();
+  return snap && isRaceActive(snap) ? [snap] : [];
+}
+
+function getVisibleRacesSafe(racer?: RaceManager): RaceJobSnapshot[] {
+  if (!racer) return [];
+  const ext = racer as Partial<RaceManager>;
+  if (typeof ext.getVisibleSnapshots === 'function') {
+    return ext.getVisibleSnapshots();
+  }
+  const snap = racer.getSnapshot();
+  return snap ? [snap] : [];
+}
+
 function sanitizeRaceSnapshot(race: RaceJobSnapshot | null): RaceJobSnapshot | null {
   if (!race) return null;
   return {
@@ -32,6 +52,9 @@ function sanitizeRaceSnapshot(race: RaceJobSnapshot | null): RaceJobSnapshot | n
     wonCards: race.wonCards.map((c) => ({ ...c })),
     statusMessage: scrubProxyCredentialsFromText(race.statusMessage),
     cleanupWarnings: (race.cleanupWarnings ?? []).map((w) => scrubProxyCredentialsFromText(w)),
+    ...(race.owner ? { owner: scrubProxyCredentialsFromText(race.owner) } : {}),
+    ...(race.accountIds ? { accountIds: [...race.accountIds] } : {}),
+    ...(race.accountLabels ? { accountLabels: [...race.accountLabels] } : {}),
   };
 }
 
@@ -39,15 +62,27 @@ function formatRaceSummary(race: RaceJobSnapshot | null): string {
   if (!race) {
     return '当前没有正在运行或最近完成的抢卡任务。';
   }
+  const ownerPart = race.owner ? ` | 发起方=${race.owner}` : '';
+  const acctPart =
+    race.accountLabels && race.accountLabels.length > 0
+      ? ` | 账号=${race.accountLabels.join('/')}`
+      : '';
+  const remotePart = race.remote ? ' [跨进程]' : '';
   const lines: string[] = [
-    `[${race.id}] 状态=${race.status} | 目标=${race.tierLabel} | 已留=${race.wonCount}/${race.targetCount} | 活跃账号=${race.activeAccountCount} | 尝试=${race.totalAttempts} | ${race.statusMessage}`,
+    `[${race.id}]${remotePart} 状态=${race.status}${ownerPart}${acctPart} | 目标=${race.tierLabel} | 已留=${race.wonCount}/${race.targetCount} | 活跃账号=${race.activeAccountCount} | 尝试=${race.totalAttempts} | ${race.statusMessage}`,
   ];
   if (race.wonCards.length > 0) {
     lines.push('已到位待用卡 (READY):');
+    const nowMs = Date.now();
     for (const c of race.wonCards) {
       const vramPart = c.vramGb != null ? ` ${c.vramGb}G` : '';
+      const resUntilMs = c.reservedUntil ? Date.parse(c.reservedUntil) : NaN;
+      const resPart =
+        c.reservedFor && Number.isFinite(resUntilMs) && resUntilMs > nowMs
+          ? ` [预留给 ${c.reservedFor}]`
+          : '';
       lines.push(
-        `  * [${c.sessionName}] ${c.accelerator}${vramPart} (${c.machineShape}) | account=${c.accountLabel} | endpoint=${c.endpoint}`
+        `  * [${c.sessionName}] ${c.accelerator}${vramPart} (${c.machineShape}) | account=${c.accountLabel} | endpoint=${c.endpoint}${resPart}`
       );
     }
     lines.push('请调用 colab_claim_card 原子认领上述待用卡后再运行任务。');
@@ -59,8 +94,11 @@ function formatRaceSummary(race: RaceJobSnapshot | null): string {
     }
   }
   if (isRaceActive(race)) {
+    const stopArgs = race.owner
+      ? `raceId: "${race.id}", owner: "${race.owner}"`
+      : `raceId: "${race.id}"`;
     lines.push(
-      '抢卡正在后台异步运行，请稍后调用 colab_race_status 查询进展，或调用 colab_race_stop 立即中止并清尾。'
+      `抢卡正在后台异步运行，请稍后调用 colab_race_status({ raceId: "${race.id}" }) 查询进展，或调用 colab_race_stop({ ${stopArgs} }) 立即中止并清尾。`
     );
   }
   return lines.join('\n');
@@ -115,11 +153,15 @@ export function registerAgentTools(
         data.accounts.length === 0
           ? 'Colab GPU 面板已打开（当前尚未导入或登录账号，可在面板中一键登录 Google 账号或导入本机账号）。'
           : `Colab GPU：${data.accounts.length} 个账号，总余额 ${data.totals.totalBalance.toFixed(2)} CU，活跃 GPU ${data.totals.activeRuntimeCount} 张（${data.totals.totalHourlyBurn.toFixed(2)} CU/hr）${data.totals.ghostCount > 0 ? `，⚠️ 发现 ${data.totals.ghostCount} 张幽灵卡！` : ''}。`;
+      const visibleRaces = getVisibleRacesSafe(racer)
+        .map((r) => sanitizeRaceSnapshot(r))
+        .filter((r): r is RaceJobSnapshot => Boolean(r));
       return {
         content: [{ type: 'text', text: summary }],
         structuredContent: {
           ...data,
           activeRace: sanitizeRaceSnapshot(racer?.getSnapshot() ?? null),
+          activeRaces: visibleRaces,
         } as unknown as Record<string, unknown>,
       };
     }
@@ -224,10 +266,16 @@ export function registerAgentTools(
         }
       }
 
-      const activeRace = sanitizeRaceSnapshot(racer?.getSnapshot() ?? null);
-      if (activeRace && isRaceActive(activeRace)) {
+      const activeRaces = getActiveRacesSafe(racer)
+        .map((r) => sanitizeRaceSnapshot(r))
+        .filter((r): r is RaceJobSnapshot => Boolean(r));
+      const activeRace = activeRaces[0] ?? sanitizeRaceSnapshot(racer?.getSnapshot() ?? null);
+      for (const ar of activeRaces) {
+        const ownerPart = ar.owner ? ` owner=${ar.owner}` : '';
+        const acctPart =
+          ar.accountLabels && ar.accountLabels.length > 0 ? ` [${ar.accountLabels.join(',')}]` : '';
         lines.push(
-          `Active GPU race: [${activeRace.id}] ${activeRace.tierLabel} (${activeRace.wonCount}/${activeRace.targetCount}, ${activeRace.status}) — poll colab_race_status or abort via colab_race_stop.`
+          `Active GPU race: [${ar.id}] ${ar.tierLabel}${ownerPart}${acctPart} (${ar.wonCount}/${ar.targetCount}, ${ar.status}) — poll colab_race_status or abort via colab_race_stop.`
         );
       }
 
@@ -239,6 +287,7 @@ export function registerAgentTools(
           alerts: filteredAlerts,
           totals,
           activeRace,
+          activeRaces,
           fetchedAt: data.fetchedAt,
         } as unknown as Record<string, unknown>,
       };
@@ -254,6 +303,7 @@ export function registerAgentTools(
       inputSchema: {
         minVramGb: z.number().optional(),
         accountId: z.string().optional(),
+        owner: z.string().min(1).optional(),
       },
     },
     async (args) => {
@@ -264,6 +314,8 @@ export function registerAgentTools(
       });
       const [metas, leases] = await Promise.all([store.listAccounts(), store.getLeases()]);
       const metaById = new Map(metas.map((m) => [m.id, m]));
+      const callerOwner = args.owner?.trim() || undefined;
+      const nowMs = Date.now();
 
       const readyCards = data.runtimes
         .filter((r) => {
@@ -276,8 +328,18 @@ export function registerAgentTools(
         .map((r) => {
           const meta = metaById.get(r.accountId);
           const legacyConfigDir = meta?.legacySessionsPath ? path.dirname(meta.legacySessionsPath) : null;
+          const lease = leases[r.endpoint];
           const vramTotalGb =
-            r.resources?.vramTotalGb ?? leases[r.endpoint]?.vramGb ?? inferVramGb(r.accelerator, r.machineShape);
+            r.resources?.vramTotalGb ?? lease?.vramGb ?? inferVramGb(r.accelerator, r.machineShape);
+          const resUntilMs = lease?.reservedUntil ? Date.parse(lease.reservedUntil) : NaN;
+          const hasActiveReservation = Boolean(
+            lease?.reservedFor && Number.isFinite(resUntilMs) && resUntilMs > nowMs
+          );
+          const reservedFor = hasActiveReservation ? lease!.reservedFor! : null;
+          const reservedUntil = hasActiveReservation ? lease!.reservedUntil! : null;
+          const reservedByOther = Boolean(
+            hasActiveReservation && callerOwner && reservedFor !== callerOwner
+          );
           return {
             endpoint: r.endpoint,
             sessionName: r.sessionName,
@@ -290,6 +352,9 @@ export function registerAgentTools(
             region: r.region,
             proxyUrl: r.proxyUrl,
             tokenExpiresInSeconds: r.tokenExpiresInSeconds,
+            reservedFor,
+            reservedUntil,
+            reservedByOther,
             legacyConfigDir,
             cliHint: legacyConfigDir
               ? `COLAB_CLI_CONFIG_DIR="${legacyConfigDir}" colab run -s ${r.sessionName} ...`
@@ -304,7 +369,7 @@ export function registerAgentTools(
             ]
           : readyCards.map(
               (c) =>
-                `- [${c.sessionName}] ${c.accelerator} (${c.vramTotalGb}GB, ${c.region}) | account=${c.accountLabel} | endpoint=${c.endpoint}${c.legacyConfigDir ? ` | COLAB_CLI_CONFIG_DIR=${c.legacyConfigDir}` : ''}`
+                `- [${c.sessionName}] ${c.accelerator} (${c.vramTotalGb}GB, ${c.region}) | account=${c.accountLabel} | endpoint=${c.endpoint}${c.reservedFor ? ` | reservedFor=${c.reservedFor}` : ''}${c.legacyConfigDir ? ` | COLAB_CLI_CONFIG_DIR=${c.legacyConfigDir}` : ''}`
             );
 
       return {
@@ -350,16 +415,46 @@ export function registerAgentTools(
 
       if (!isExplicitTarget) {
         const minVram = typeof args.minVramGb === 'number' ? args.minVramGb : 0;
-        candidates = readyRuntimes
-          .map((r) => ({
-            runtime: r,
-            vram:
-              r.resources?.vramTotalGb ??
-              leases[r.endpoint]?.vramGb ??
-              inferVramGb(r.accelerator, r.machineShape),
-          }))
-          .filter((x) => x.vram >= minVram)
-          .sort((a, b) => a.vram - b.vram)
+        const cleanOwner = args.owner.trim() || 'agent';
+        const nowMs = Date.now();
+        const vramMatched = readyRuntimes
+          .map((r) => {
+            const lease = leases[r.endpoint];
+            const resUntilMs = lease?.reservedUntil ? Date.parse(lease.reservedUntil) : NaN;
+            const activeReservedFor =
+              lease?.reservedFor && Number.isFinite(resUntilMs) && resUntilMs > nowMs
+                ? lease.reservedFor
+                : null;
+            return {
+              runtime: r,
+              vram:
+                r.resources?.vramTotalGb ??
+                lease?.vramGb ??
+                inferVramGb(r.accelerator, r.machineShape),
+              activeReservedFor,
+            };
+          })
+          .filter((x) => x.vram >= minVram);
+
+        const available = vramMatched.filter(
+          (x) => !x.activeReservedFor || x.activeReservedFor === cleanOwner
+        );
+        if (available.length === 0 && vramMatched.length > 0) {
+          const owners = Array.from(
+            new Set(vramMatched.map((x) => x.activeReservedFor).filter(Boolean))
+          ).join('、');
+          throw new Error(
+            `符合显存要求的待用 (READY) 卡正为「${owners}」预留中，暂不可自动认领，请等待预留过期或新抢卡。`
+          );
+        }
+
+        candidates = available
+          .sort((a, b) => {
+            const aMine = a.activeReservedFor === cleanOwner ? 0 : 1;
+            const bMine = b.activeReservedFor === cleanOwner ? 0 : 1;
+            if (aMine !== bMine) return aMine - bMine;
+            return a.vram - b.vram;
+          })
           .map((x) => x.runtime);
       }
 
@@ -585,7 +680,7 @@ export function registerAgentTools(
     {
       title: 'Start Async Colab GPU Race',
       description:
-        `Start an asynchronous, risk-controlled concurrent GPU race across eligible funded Colab accounts. Won GPUs enter the READY standby pool (claim them atomically via colab_claim_card). GUARDRAILS: (1) Always check colab_status and colab_discover_ready_cards first; (2) You MUST obtain explicit user confirmation for target GPU specs, count, and CU billing impact before passing userConfirmed=true; (3) Specify specs or minVramGb explicitly; (4) Enforced Agent caps: max ${AGENT_RACE_MAX_COUNT} cards per race (default 1) and ${AGENT_RACE_MIN_DURATION_SEC}-${AGENT_RACE_MAX_DURATION_SEC}s wall-clock timeout (default ${AGENT_RACE_DEFAULT_DURATION_SEC}s). Pure async: returns immediately; poll progress via colab_race_status or abort via colab_race_stop.`,
+        `Start an asynchronous, risk-controlled concurrent GPU race across eligible funded Colab accounts. Won GPUs enter the READY standby pool (claim them atomically via colab_claim_card). Multiple sessions can race concurrently ONLY on disjoint accounts (via accountId or auto-avoidance of busy accounts). GUARDRAILS: (1) Always check colab_status and colab_discover_ready_cards first; (2) You MUST obtain explicit user confirmation for target GPU specs, count, and CU billing impact before passing userConfirmed=true; (3) Specify specs or minVramGb explicitly; (4) Enforced Agent caps: max ${AGENT_RACE_MAX_COUNT} cards per race (default 1) and ${AGENT_RACE_MIN_DURATION_SEC}-${AGENT_RACE_MAX_DURATION_SEC}s wall-clock timeout (default ${AGENT_RACE_DEFAULT_DURATION_SEC}s). Pure async: returns immediately; pass owner for stop isolation & 120s anti-hijack reservation; poll progress via colab_race_status or abort via colab_race_stop.`,
       inputSchema: {
         specs: z
           .array(raceGpuSpecSchema)
@@ -614,7 +709,7 @@ export function registerAgentTools(
           .string()
           .min(1)
           .optional()
-          .describe('Optional specific account ID; omit to race across all eligible funded accounts.'),
+          .describe('Optional specific account ID; omit to race across available non-busy funded accounts.'),
         maxDurationSec: z
           .number()
           .int()
@@ -623,6 +718,13 @@ export function registerAgentTools(
           .optional()
           .describe(
             `Maximum async race timeout in seconds (default ${AGENT_RACE_DEFAULT_DURATION_SEC}, min ${AGENT_RACE_MIN_DURATION_SEC}, max ${AGENT_RACE_MAX_DURATION_SEC}).`
+          ),
+        owner: z
+          .string()
+          .min(1)
+          .optional()
+          .describe(
+            'Optional Agent/session owner identifier (recommended). Protects this race from accidental stops by other sessions and reserves won READY cards for 120s for this owner.'
           ),
         userConfirmed: z
           .boolean()
@@ -665,6 +767,7 @@ export function registerAgentTools(
       }
 
       const accountId = args.accountId?.trim() || undefined;
+      const owner = args.owner?.trim() || undefined;
       let race: RaceJobSnapshot;
       try {
         race = await racer.start({
@@ -673,6 +776,7 @@ export function registerAgentTools(
           count,
           accountId,
           maxDurationMs: maxDurationSec * 1000,
+          ...(owner ? { owner, reserveForOwner: true } : {}),
         });
       } catch (err) {
         const safeMsg = scrubProxyCredentialsFromText(
@@ -682,6 +786,9 @@ export function registerAgentTools(
       }
 
       const sanitized = sanitizeRaceSnapshot(race);
+      const activeRaces = getActiveRacesSafe(racer)
+        .map((r) => sanitizeRaceSnapshot(r))
+        .filter((r): r is RaceJobSnapshot => Boolean(r));
       return {
         content: [{ type: 'text', text: formatRaceSummary(sanitized) }],
         structuredContent: {
@@ -693,6 +800,7 @@ export function registerAgentTools(
             appliedDurationSec: maxDurationSec,
           },
           race: sanitized,
+          activeRaces,
         } as unknown as Record<string, unknown>,
       };
     }
@@ -703,16 +811,31 @@ export function registerAgentTools(
     {
       title: 'Get Colab GPU Race Status',
       description:
-        'Poll the current or most recent asynchronous Colab GPU race snapshot (status, attempts, won READY cards, and any cleanup warnings).',
-      inputSchema: {},
+        'Poll the specified raceId (or current/most recent asynchronous Colab GPU race snapshots) including status, attempts, won READY cards, and any cleanup warnings.',
+      inputSchema: {
+        raceId: z
+          .string()
+          .min(1)
+          .optional()
+          .describe('Optional race job ID returned by colab_race_start to query a specific session race.'),
+      },
     },
-    async () => {
-      const race = sanitizeRaceSnapshot(racer?.getSnapshot() ?? null);
+    async (args) => {
+      const targetRaceId = args.raceId?.trim() || undefined;
+      const race = sanitizeRaceSnapshot(racer?.getSnapshot(targetRaceId) ?? null);
+      const activeRaces = getActiveRacesSafe(racer)
+        .map((r) => sanitizeRaceSnapshot(r))
+        .filter((r): r is RaceJobSnapshot => Boolean(r));
+      const text =
+        !targetRaceId && activeRaces.length > 1
+          ? activeRaces.map((r) => formatRaceSummary(r)).join('\n\n')
+          : formatRaceSummary(race);
       return {
-        content: [{ type: 'text', text: formatRaceSummary(race) }],
+        content: [{ type: 'text', text }],
         structuredContent: {
           active: isRaceActive(race),
           race,
+          activeRaces,
         } as unknown as Record<string, unknown>,
       };
     }
@@ -723,14 +846,49 @@ export function registerAgentTools(
     {
       title: 'Stop Colab GPU Race',
       description:
-        'Abort the currently running asynchronous GPU race and run double-pass orphan cleanup while preserving any already-won READY cards.',
-      inputSchema: {},
+        'Abort a running asynchronous GPU race and run double-pass orphan cleanup while preserving any already-won READY cards. Pass raceId (or matching owner) to avoid stopping another session’s race.',
+      inputSchema: {
+        raceId: z
+          .string()
+          .min(1)
+          .optional()
+          .describe('Specific race job ID to abort.'),
+        owner: z
+          .string()
+          .min(1)
+          .optional()
+          .describe('Session owner identifier matching the race to stop.'),
+        force: z
+          .boolean()
+          .optional()
+          .describe('Set true only when explicitly instructed by the user to stop another session’s or multiple concurrent races.'),
+      },
     },
-    async () => {
+    async (args) => {
       if (!racer) {
         throw new Error('抢卡引擎尚未初始化');
       }
-      if (!racer.isRunning()) {
+      const raceId = args.raceId?.trim() || undefined;
+      const owner = args.owner?.trim() || undefined;
+      const force = Boolean(args.force);
+
+      const existingById = raceId ? sanitizeRaceSnapshot(racer.getSnapshot(raceId)) : null;
+      if (raceId && existingById && !isRaceActive(existingById)) {
+        const activeRaces = getActiveRacesSafe(racer)
+          .map((r) => sanitizeRaceSnapshot(r))
+          .filter((r): r is RaceJobSnapshot => Boolean(r));
+        return {
+          content: [{ type: 'text', text: `抢卡任务 [${raceId}] 已结束，未中断其他任务。\n${formatRaceSummary(existingById)}` }],
+          structuredContent: {
+            active: false,
+            stopped: false,
+            race: existingById,
+            activeRaces,
+          } as unknown as Record<string, unknown>,
+        };
+      }
+
+      if (!raceId && !racer.isRunning()) {
         const existing = sanitizeRaceSnapshot(racer.getSnapshot());
         const text = existing
           ? `当前没有运行中的抢卡任务。\n${formatRaceSummary(existing)}`
@@ -741,13 +899,14 @@ export function registerAgentTools(
             active: false,
             stopped: false,
             race: existing,
+            activeRaces: [],
           } as unknown as Record<string, unknown>,
         };
       }
 
       let race: RaceJobSnapshot | null;
       try {
-        race = await racer.stop();
+        race = await racer.stop({ raceId, owner, force });
       } catch (err) {
         const safeMsg = scrubProxyCredentialsFromText(
           err instanceof Error ? err.message : String(err || '停止抢卡失败')
@@ -756,12 +915,16 @@ export function registerAgentTools(
       }
 
       const sanitized = sanitizeRaceSnapshot(race);
+      const activeRaces = getActiveRacesSafe(racer)
+        .map((r) => sanitizeRaceSnapshot(r))
+        .filter((r): r is RaceJobSnapshot => Boolean(r));
       return {
         content: [{ type: 'text', text: formatRaceSummary(sanitized) }],
         structuredContent: {
           active: isRaceActive(sanitized),
           stopped: true,
           race: sanitized,
+          activeRaces,
         } as unknown as Record<string, unknown>,
       };
     }

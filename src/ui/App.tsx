@@ -145,7 +145,7 @@ export const App: React.FC = () => {
   const [hostConnected, setHostConnected] = useState(false);
   const [activePage, setActivePage] = useState<AppPage>('pools');
   const [dashboard, setDashboard] = useState<DashboardSnapshot>(EMPTY_LIVE_SNAPSHOT);
-  const [race, setRace] = useState<ActiveRaceState | null>(null);
+  const [races, setRaces] = useState<ActiveRaceState[]>([]);
   const [racerExpanded, setRacerExpanded] = useState(false);
   const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -270,7 +270,11 @@ export const App: React.FC = () => {
         setLastPollError(null);
         setHostConnectError(null);
         setDashboard(finalSnap);
-        if (rawSnap.activeRace !== undefined) setRace(rawSnap.activeRace);
+        if (rawSnap.activeRaces !== undefined) {
+          setRaces(rawSnap.activeRaces);
+        } else if (rawSnap.activeRace !== undefined) {
+          setRaces(rawSnap.activeRace ? [rawSnap.activeRace] : []);
+        }
         return true;
       } catch (err) {
         if (seq !== fetchSeqRef.current) return false;
@@ -323,7 +327,11 @@ export const App: React.FC = () => {
               pollBackoffRef.current = 0;
               setLastPollError(null);
               setDashboard(finalSnap);
-              if (rawSnap.activeRace !== undefined) setRace(rawSnap.activeRace);
+              if (rawSnap.activeRaces !== undefined) {
+                setRaces(rawSnap.activeRaces);
+              } else if (rawSnap.activeRace !== undefined) {
+                setRaces(rawSnap.activeRace ? [rawSnap.activeRace] : []);
+              }
               setHostConnectError(null);
               setConnectingHost(false);
             })
@@ -369,7 +377,11 @@ export const App: React.FC = () => {
         pollBackoffRef.current = 0;
         setLastPollError(null);
         setDashboard(finalSnap);
-        if (rawSnap.activeRace !== undefined) setRace(rawSnap.activeRace);
+        if (rawSnap.activeRaces !== undefined) {
+          setRaces(rawSnap.activeRaces);
+        } else if (rawSnap.activeRace !== undefined) {
+          setRaces(rawSnap.activeRace ? [rawSnap.activeRace] : []);
+        }
       },
     });
   }, [applyPendingNotesAndDetectStale, applyHostLocaleHint, showToast]);
@@ -432,34 +444,54 @@ export const App: React.FC = () => {
   }, [hostConnected, dashboard.config?.pollIntervalSec, fetchLive]);
 
   // Live backend race job polling while active
-  const isLiveRaceRunning = Boolean(
-    hostConnected && race && (race.status === 'running' || race.status === 'cleaning')
+  const runningRaces = races.filter((r) => r.status === 'running' || r.status === 'cleaning');
+  const isLiveRaceRunning = Boolean(hostConnected && runningRaces.length > 0);
+  const raceProgressRef = useRef<Map<string, { wonCount: number; status: ActiveRaceState['status'] }>>(
+    new Map()
   );
-  const raceWonCountRef = useRef(0);
   useEffect(() => {
-    raceWonCountRef.current = race?.wonCount ?? 0;
-  }, [race?.wonCount]);
+    const nextMap = new Map<string, { wonCount: number; status: ActiveRaceState['status'] }>();
+    for (const r of races) {
+      nextMap.set(r.id, { wonCount: r.wonCount, status: r.status });
+    }
+    raceProgressRef.current = nextMap;
+  }, [races]);
 
   useEffect(() => {
     if (!isLiveRaceRunning) return;
     let cancelled = false;
     const poll = async () => {
       try {
-        const res = await mcpClient.callTool<{ race: ActiveRaceState | null }>(
-          'app_race_status',
-          {}
-        );
+        const res = await mcpClient.callTool<{
+          race: ActiveRaceState | null;
+          races?: ActiveRaceState[];
+        }>('app_race_status', {});
         if (cancelled) return;
-        const nextRace = res?.race ?? null;
-        if (nextRace) {
-          const gained = nextRace.wonCount > raceWonCountRef.current;
-          const finished = nextRace.status !== 'running' && nextRace.status !== 'cleaning';
-          setRace(nextRace);
-          if (gained || finished) {
-            void fetchLive({ silent: true });
+        const nextRaces = Array.isArray(res?.races)
+          ? res.races
+          : res?.race
+            ? [res.race]
+            : null;
+        if (nextRaces) {
+          let gained = false;
+          let finishedAny = false;
+          for (const nextRace of nextRaces) {
+            const prev = raceProgressRef.current.get(nextRace.id);
+            const prevWon = prev?.wonCount ?? 0;
+            const wasActive =
+              prev ? prev.status === 'running' || prev.status === 'cleaning' : true;
+            const finished = nextRace.status !== 'running' && nextRace.status !== 'cleaning';
+            if (nextRace.wonCount > prevWon) gained = true;
+            if (finished && wasActive) {
+              finishedAny = true;
+              if (nextRace.status === 'completed') {
+                showToast(nextRace.statusMessage);
+              }
+            }
           }
-          if (finished && nextRace.status === 'completed') {
-            showToast(nextRace.statusMessage);
+          setRaces(nextRaces);
+          if (gained || finishedAny) {
+            void fetchLive({ silent: true });
           }
         }
       } catch {
@@ -903,14 +935,20 @@ export const App: React.FC = () => {
 
     setRaceBusy(true);
     try {
-      const res = await mcpClient.callTool<{ race: ActiveRaceState }>('app_race_start', {
+      const res = await mcpClient.callTool<{
+        race: ActiveRaceState;
+        races?: ActiveRaceState[];
+      }>('app_race_start', {
         specs,
         minVramGb,
         count: input.count,
         ...(input.accountId ? { accountId: input.accountId } : {}),
       });
-      if (res?.race) {
-        setRace(res.race);
+      if (Array.isArray(res?.races)) {
+        setRaces(res.races);
+        setRacerExpanded(false);
+      } else if (res?.race) {
+        setRaces((prev) => [...prev.filter((r) => r.id !== res.race.id), res.race]);
         setRacerExpanded(false);
       }
     } catch (err) {
@@ -925,7 +963,7 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleStopRace = async () => {
+  const handleStopRace = async (raceId?: string) => {
     if (!hostConnected) {
       showToast(
         pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
@@ -933,8 +971,15 @@ export const App: React.FC = () => {
       return;
     }
     try {
-      const res = await mcpClient.callTool<{ race: ActiveRaceState | null }>('app_race_stop', {});
-      setRace(res?.race ?? null);
+      const res = await mcpClient.callTool<{
+        race: ActiveRaceState | null;
+        races?: ActiveRaceState[];
+      }>('app_race_stop', raceId ? { raceId } : {});
+      if (Array.isArray(res?.races)) {
+        setRaces(res.races);
+      } else if (res?.race) {
+        setRaces((prev) => prev.map((r) => (r.id === res.race!.id ? res.race! : r)));
+      }
       void fetchLive({ silent: true });
     } catch (err) {
       showToast(
@@ -946,11 +991,20 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleDismissRace = async () => {
+  const handleDismissRace = async (raceId?: string) => {
     if (hostConnected) {
-      await mcpClient.callTool('app_race_dismiss', {}).catch(() => {});
+      const res = await mcpClient
+        .callTool<{ races?: ActiveRaceState[] }>(
+          'app_race_dismiss',
+          raceId ? { raceId } : {}
+        )
+        .catch(() => null);
+      if (Array.isArray(res?.races)) {
+        setRaces(res.races);
+        return;
+      }
     }
-    setRace(null);
+    setRaces((prev) => (raceId ? prev.filter((r) => r.id !== raceId) : []));
   };
 
   const handleConfirmStop = async (rt: RuntimeView) => {
@@ -1136,20 +1190,13 @@ export const App: React.FC = () => {
         runningTaskCount={runningTaskCount}
         queuedTaskCount={queuedTaskCount}
         totalTaskCount={tasks.length}
-        race={race}
+        race={races[0] ?? null}
+        races={races}
         racerOpen={racerExpanded}
         alerts={dashboard.alerts}
         onChangePage={setActivePage}
         onRefresh={() => void handleRefresh()}
         onToggleRacer={() => {
-          const isFinishedRace = Boolean(
-            race && race.status !== 'running' && race.status !== 'cleaning'
-          );
-          if (isFinishedRace) {
-            void handleDismissRace();
-            setRacerExpanded(true);
-            return;
-          }
           setRacerExpanded((v) => !v);
         }}
         onOpenSettings={() =>
@@ -1219,13 +1266,13 @@ export const App: React.FC = () => {
 
       <RaceArena
         accounts={dashboard.accounts}
-        race={race}
+        races={races}
         expanded={racerExpanded}
         busy={raceBusy}
         onClose={() => setRacerExpanded(false)}
         onStartRace={(input) => void handleStartRace(input)}
-        onStopRace={() => void handleStopRace()}
-        onDismissRace={() => void handleDismissRace()}
+        onStopRace={(raceId) => void handleStopRace(raceId)}
+        onDismissRace={(raceId) => void handleDismissRace(raceId)}
       />
 
       {activePage === 'pools' ? (

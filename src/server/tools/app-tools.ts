@@ -4,7 +4,7 @@ import { z } from 'zod';
 import type { ColabApiClient, ListedAssignment } from '../colab/api.js';
 import type { AuthManager } from '../colab/auth.js';
 import type { KeepAliveManager } from '../colab/keepalive.js';
-import type { RaceManager } from '../colab/racer.js';
+import type { RaceJobSnapshot, RaceManager } from '../colab/racer.js';
 import { testProxyConnectivity } from '../net/http.js';
 import {
   globalProxyPool,
@@ -31,6 +31,16 @@ const proxyNodeInputSchema = z.object({
 });
 
 const proxyPoolStrategySchema = z.enum(['per_account', 'fastest', 'round_robin']);
+
+function getVisibleRacesSafe(racer?: RaceManager): RaceJobSnapshot[] {
+  if (!racer) return [];
+  const ext = racer as Partial<RaceManager>;
+  if (typeof ext.getVisibleSnapshots === 'function') {
+    return ext.getVisibleSnapshots();
+  }
+  const snap = racer.getSnapshot();
+  return snap ? [snap] : [];
+}
 
 function proxyPoolsMatch(
   incoming: Array<{ id?: string; name?: string; url: string; enabled?: boolean }>,
@@ -89,6 +99,7 @@ export function registerAppOnlyTools(
         structuredContent: {
           ...data,
           activeRace: racer?.getSnapshot() ?? null,
+          activeRaces: getVisibleRacesSafe(racer),
         } as unknown as Record<string, unknown>,
       };
     }
@@ -121,6 +132,7 @@ export function registerAppOnlyTools(
         structuredContent: {
           ...data,
           activeRace: racer?.getSnapshot() ?? null,
+          activeRaces: getVisibleRacesSafe(racer),
         } as unknown as Record<string, unknown>,
       };
     }
@@ -660,10 +672,15 @@ export function registerAppOnlyTools(
         minVramGb: args.minVramGb,
         count: args.count,
         accountId: args.accountId,
+        owner: 'ui-panel',
+        reserveForOwner: false,
       });
       return {
         content: [{ type: 'text', text: race.statusMessage }],
-        structuredContent: { race } as unknown as Record<string, unknown>,
+        structuredContent: {
+          race,
+          races: getVisibleRacesSafe(racer),
+        } as unknown as Record<string, unknown>,
       };
     }
   );
@@ -674,14 +691,20 @@ export function registerAppOnlyTools(
     {
       title: 'Get Emergency GPU Race Status',
       description: 'Poll the current backend GPU grab job snapshot.',
-      inputSchema: {},
+      inputSchema: {
+        raceId: z.string().optional(),
+      },
       _meta: appMeta,
     },
-    async () => {
-      const race = racer?.getSnapshot() ?? null;
+    async (args) => {
+      const raceId = args.raceId?.trim() || undefined;
+      const race = racer?.getSnapshot(raceId) ?? null;
       return {
         content: [{ type: 'text', text: race ? race.statusMessage : 'idle' }],
-        structuredContent: { race } as unknown as Record<string, unknown>,
+        structuredContent: {
+          race,
+          races: getVisibleRacesSafe(racer),
+        } as unknown as Record<string, unknown>,
       };
     }
   );
@@ -692,14 +715,20 @@ export function registerAppOnlyTools(
     {
       title: 'Stop Emergency GPU Race',
       description: 'Abort the running GPU grab job and run double-pass orphan cleanup.',
-      inputSchema: {},
+      inputSchema: {
+        raceId: z.string().optional(),
+      },
       _meta: appMeta,
     },
-    async () => {
-      const race = racer ? await racer.stop() : null;
+    async (args) => {
+      const raceId = args.raceId?.trim() || undefined;
+      const race = racer ? await racer.stop({ raceId, force: true }) : null;
       return {
         content: [{ type: 'text', text: race ? race.statusMessage : '已停止' }],
-        structuredContent: { race } as unknown as Record<string, unknown>,
+        structuredContent: {
+          race,
+          races: getVisibleRacesSafe(racer),
+        } as unknown as Record<string, unknown>,
       };
     }
   );
@@ -710,14 +739,20 @@ export function registerAppOnlyTools(
     {
       title: 'Dismiss Finished Race Banner',
       description: 'Clear finished race snapshot when idle.',
-      inputSchema: {},
+      inputSchema: {
+        raceId: z.string().optional(),
+      },
       _meta: appMeta,
     },
-    async () => {
-      const race = racer ? racer.dismiss() : null;
+    async (args) => {
+      const raceId = args.raceId?.trim() || undefined;
+      const race = racer ? racer.dismiss(raceId) : null;
       return {
         content: [{ type: 'text', text: 'dismissed' }],
-        structuredContent: { race } as unknown as Record<string, unknown>,
+        structuredContent: {
+          race,
+          races: getVisibleRacesSafe(racer),
+        } as unknown as Record<string, unknown>,
       };
     }
   );
