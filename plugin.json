@@ -1,7 +1,7 @@
 {
   "name": "agy-colab",
   "displayName": "Colab GPU",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "description": "Direct Google Colab API multi-spec GPU racer, multi-exit proxy pool, live VRAM/CU visualizer, isolated multi-account OAuth, idle-burn watchdog, and read-only Agent Task Pool.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

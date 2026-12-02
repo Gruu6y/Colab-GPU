@@ -43,6 +43,7 @@ export interface RuntimeIdleContext {
   accelerator?: string;
   machineShape?: 'High-RAM' | 'Standard';
   activeTaskUpdatedAt?: string | null;
+  activeTaskEstimatedFinishAt?: string | null;
 }
 
 interface ResourceBaseline {
@@ -300,6 +301,10 @@ export class DashboardCache {
     const kernelBusy = Boolean(kernelSummary && kernelSummary.busyKernelCount > 0);
     const taskTs = parsePastTimestampMs(context?.activeTaskUpdatedAt, now);
     const taskRecentlyUpdated = taskTs !== null && now - taskTs < 10 * 60_000;
+    const finishTs = context?.activeTaskEstimatedFinishAt
+      ? Date.parse(context.activeTaskEstimatedFinishAt)
+      : NaN;
+    const taskWithinEta = Number.isFinite(finishTs) && finishTs > now;
     const isReady = context?.leaseState === 'ready';
     const accUpper = (context?.accelerator || '').toUpperCase();
     const isHighCostGpu =
@@ -322,7 +327,7 @@ export class DashboardCache {
       (util !== null && util >= 5) ||
       hardwareMoving ||
       taskRecentlyUpdated ||
-      (kernelBusy && !isBareVram);
+      (kernelBusy && (!isBareVram || taskWithinEta));
 
     if (isActive) {
       entry.idleSinceMs = null;
@@ -363,7 +368,7 @@ export class DashboardCache {
       effectiveThreshold = baseThreshold >= 5 ? Math.min(baseThreshold, 10) : baseThreshold;
     } else {
       candidateReason = 'vram_resident';
-      effectiveThreshold = baseThreshold;
+      effectiveThreshold = taskWithinEta ? Math.max(baseThreshold * 2, 30) : baseThreshold;
     }
 
     const idleMinutes =

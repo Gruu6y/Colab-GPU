@@ -85,7 +85,7 @@ async function main(): Promise<void> {
   const racer = new RaceManager(store, api, cache, { keepAlive });
   const updater = new PluginUpdater({
     pluginRoot: PLUGIN_ROOT,
-    currentVersion: resolveBootVersion('1.3.0'),
+    currentVersion: resolveBootVersion('1.3.1'),
     store,
     racer,
   });
@@ -125,7 +125,7 @@ async function main(): Promise<void> {
   const server = new McpServer(
     {
       name: 'agy-colab',
-      version: '1.3.0',
+      version: '1.3.1',
     },
     {
       capabilities: {
@@ -158,7 +158,9 @@ async function main(): Promise<void> {
     })
   );
 
-  registerAgentTools(server, APP_URI, store, auth, api, cache, racer, SERVER_BOOT_BUILD_ID, updater, keepAlive);
+  registerAgentTools(server, APP_URI, store, auth, api, cache, racer, SERVER_BOOT_BUILD_ID, updater, keepAlive, {
+    taskPingScriptPath: path.join(__dirname, 'task-ping.mjs'),
+  });
   registerAppOnlyTools(server, APP_URI, store, auth, api, cache, racer, SERVER_BOOT_BUILD_ID, updater, keepAlive);
 
   keepAlive.start();

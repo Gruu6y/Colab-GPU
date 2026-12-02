@@ -99,6 +99,13 @@ export interface RaceStopOptions {
   timeoutMs?: number;
 }
 
+export interface WaitForRaceUpdateOptions {
+  waitMs: number;
+  baselineWonCount?: number;
+  signal?: AbortSignal;
+  remotePollIntervalMs?: number;
+}
+
 export interface RaceManagerOptions {
   fetchResourcesFn?: typeof fetchRuntimeResources;
   sleepFn?: (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -421,6 +428,7 @@ export class RaceManager {
   private readonly seenActiveIds = new Set<string>();
   private readonly dismissedJobIds = new Set<string>();
   private readonly rateLimited412Until = new Map<string, number>();
+  private readonly changeListeners = new Set<(raceId: string) => void>();
   private pruneInFlight = false;
 
   constructor(
@@ -706,6 +714,92 @@ export class RaceManager {
       return this.getActiveSnapshots().some((j) => j.id === cleanId);
     }
     return this.getActiveSnapshots().length > 0;
+  }
+
+  private notifyJobChanged(raceId: string): void {
+    for (const listener of this.changeListeners) {
+      try {
+        listener(raceId);
+      } catch {
+        // ignore listener errors
+      }
+    }
+  }
+
+  async waitForUpdate(
+    raceId: string,
+    options: WaitForRaceUpdateOptions
+  ): Promise<RaceJobSnapshot | null> {
+    const cleanId = raceId.trim();
+    const waitMs = Math.max(0, Math.round(options.waitMs));
+    const initial = this.getSnapshot(cleanId);
+    const isActive = (snap: RaceJobSnapshot | null): boolean =>
+      Boolean(snap && (snap.status === 'running' || snap.status === 'cleaning'));
+
+    if (!cleanId || waitMs <= 0 || !isActive(initial)) {
+      return initial;
+    }
+
+    const baselineWonCount = options.baselineWonCount ?? initial!.wonCount;
+    if (initial!.wonCount > baselineWonCount || options.signal?.aborted) {
+      return initial;
+    }
+
+    const remotePollMs = Math.max(50, Math.round(options.remotePollIntervalMs ?? 500));
+
+    return await new Promise<RaceJobSnapshot | null>((resolve) => {
+      let settled = false;
+      let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+      let pollHandle: ReturnType<typeof setInterval> | null = null;
+
+      const finish = (snap: RaceJobSnapshot | null) => {
+        if (settled) return;
+        settled = true;
+        this.changeListeners.delete(onChanged);
+        if (timeoutHandle !== null) {
+          clearTimeout(timeoutHandle);
+          timeoutHandle = null;
+        }
+        if (pollHandle !== null) {
+          clearInterval(pollHandle);
+          pollHandle = null;
+        }
+        options.signal?.removeEventListener('abort', onAbort);
+        resolve(snap);
+      };
+
+      const checkNow = () => {
+        if (settled) return;
+        const current = this.getSnapshot(cleanId);
+        if (!isActive(current) || (current && current.wonCount > baselineWonCount)) {
+          finish(current);
+        }
+      };
+
+      const onChanged = (changedId: string) => {
+        if (changedId === cleanId) {
+          checkNow();
+        }
+      };
+
+      const onAbort = () => {
+        finish(this.getSnapshot(cleanId));
+      };
+
+      this.changeListeners.add(onChanged);
+      options.signal?.addEventListener('abort', onAbort, { once: true });
+
+      timeoutHandle = setTimeout(() => {
+        finish(this.getSnapshot(cleanId));
+      }, waitMs);
+      timeoutHandle.unref?.();
+
+      pollHandle = setInterval(checkNow, remotePollMs);
+      pollHandle.unref?.();
+
+      // Re-check immediately in case state transitioned before listener registration.
+      checkNow();
+    });
   }
 
   dismiss(raceId?: string): RaceJobSnapshot | null {
@@ -1301,6 +1395,7 @@ export class RaceManager {
         await this.mutateRaceState((state) => {
           delete state.activeJobs[jobId];
         }).catch(() => {});
+        this.notifyJobChanged(jobId);
       }
       throw err;
     } finally {
@@ -1391,6 +1486,7 @@ export class RaceManager {
       delete state.activeJobs[job.id];
       this.prependRecentJob(state, job.snapshot);
     });
+    this.notifyJobChanged(job.id);
   }
 
   private async pushJobSnapshotMilestone(job: LocalRaceJob): Promise<void> {
@@ -1403,6 +1499,7 @@ export class RaceManager {
       rec.heartbeatAt = nowIso;
       rec.leaseExpiresAt = new Date(nowMs + this.leaseTtlMs).toISOString();
     }).catch(() => {});
+    this.notifyJobChanged(job.id);
   }
 
   private jittered(minMs: number, maxMs: number): number {
@@ -1909,6 +2006,7 @@ export class RaceManager {
               endpoint: result.endpoint,
               accountId,
               isGhost: false,
+              tokenExpiresInSeconds: result.runtimeProxyInfo.tokenExpiresInSeconds,
             });
           } else {
             const errMsg = lastLeaseErr instanceof Error ? lastLeaseErr.message : String(lastLeaseErr || '未知错误');

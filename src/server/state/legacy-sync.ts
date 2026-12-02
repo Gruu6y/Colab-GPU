@@ -35,6 +35,16 @@ export interface UpsertLegacySessionInput {
   machineShape: 'High-RAM' | 'Standard';
 }
 
+export interface RefreshLegacySessionTokenInput {
+  endpoint: string;
+  token: string;
+  url: string;
+  tokenExpiresInSeconds?: number;
+  sessionName?: string;
+  accelerator?: string;
+  machineShape?: 'High-RAM' | 'Standard';
+}
+
 const RETRYABLE_WIN_FS_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
 
 function sleepSyncMs(ms: number): void {
@@ -133,6 +143,43 @@ function applyLegacyRemoveByEndpoint(sessionsPath: string, endpoint: string): vo
   }
 }
 
+function applyLegacyRefreshToken(
+  sessionsPath: string,
+  input: RefreshLegacySessionTokenInput
+): boolean {
+  const existing = readLegacyRawObjectWithRetry(sessionsPath) ?? {};
+  for (const [key, entry] of Object.entries(existing)) {
+    if (entry && entry.endpoint === input.endpoint) {
+      const nextExpiresAt = input.tokenExpiresInSeconds
+        ? new Date(Date.now() + input.tokenExpiresInSeconds * 1000).toISOString()
+        : (entry.token_expires_at ?? null);
+      existing[key] = {
+        ...entry,
+        token: input.token,
+        url: input.url,
+        token_expires_at: nextExpiresAt,
+      };
+      writeLegacySessionsAtomic(sessionsPath, existing);
+      return true;
+    }
+  }
+
+  if (!input.sessionName) {
+    return false;
+  }
+
+  applyLegacyUpsert(sessionsPath, {
+    name: input.sessionName,
+    token: input.token,
+    url: input.url,
+    endpoint: input.endpoint,
+    tokenExpiresInSeconds: input.tokenExpiresInSeconds,
+    accelerator: input.accelerator ?? 'GPU',
+    machineShape: input.machineShape ?? 'High-RAM',
+  });
+  return true;
+}
+
 export function upsertLegacySession(
   sessionsPath: string | null | undefined,
   session: UpsertLegacySessionInput
@@ -150,6 +197,20 @@ export async function upsertLegacySessionAsync(
   if (!sessionsPath) return;
   await withFileLock(getSessionsLockPath(sessionsPath), 'legacy-sessions', async () => {
     applyLegacyUpsert(sessionsPath, session);
+  });
+}
+
+/**
+ * Refresh runtime proxy token/url/expiry in legacy sessions.json while
+ * strictly preserving active kernel_id, session_id, running, and metadata.
+ */
+export async function refreshLegacySessionTokenAsync(
+  sessionsPath: string | null | undefined,
+  input: RefreshLegacySessionTokenInput
+): Promise<boolean> {
+  if (!sessionsPath) return false;
+  return await withFileLock(getSessionsLockPath(sessionsPath), 'legacy-sessions', async () => {
+    return applyLegacyRefreshToken(sessionsPath, input);
   });
 }
 

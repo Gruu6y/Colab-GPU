@@ -217,11 +217,19 @@ export async function buildLiveDashboard(
     );
 
     const activeTaskUpdatedByEndpoint = new Map<string, string>();
+    const activeTaskEstimatedFinishByEndpoint = new Map<string, string>();
     for (const t of runningTasks) {
+      const finishMs = t.estimatedFinishAt ? Date.parse(t.estimatedFinishAt) : NaN;
       for (const ep of getActiveTaskBoundEndpoints(t)) {
         const prevAt = activeTaskUpdatedByEndpoint.get(ep);
         if (!prevAt || Date.parse(t.updatedAt) > Date.parse(prevAt)) {
           activeTaskUpdatedByEndpoint.set(ep, t.updatedAt);
+        }
+        if (Number.isFinite(finishMs) && t.estimatedFinishAt) {
+          const prevFinish = activeTaskEstimatedFinishByEndpoint.get(ep);
+          if (!prevFinish || finishMs > Date.parse(prevFinish)) {
+            activeTaskEstimatedFinishByEndpoint.set(ep, t.estimatedFinishAt);
+          }
         }
       }
     }
@@ -307,6 +315,7 @@ export async function buildLiveDashboard(
                 accelerator: String(a.accelerator || 'GPU'),
                 machineShape: formatShapeLabel(a.machineShape),
                 activeTaskUpdatedAt: activeTaskUpdatedByEndpoint.get(a.endpoint) ?? null,
+                activeTaskEstimatedFinishAt: activeTaskEstimatedFinishByEndpoint.get(a.endpoint) ?? null,
               }
             );
 
@@ -373,6 +382,7 @@ export async function buildLiveDashboard(
           accountId: rt.accountId,
           isGhost: rt.isGhost,
           leaseKeepAlive: postPruneLeases[rt.endpoint]?.keepAliveEnabled,
+          tokenExpiresInSeconds: rt.tokenExpiresInSeconds,
         }));
         options?.keepAlive?.syncAccountRuntimes(meta.id, observedForAccount, config.defaultKeepAlive);
       }
