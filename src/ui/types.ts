@@ -183,6 +183,7 @@ export interface DashboardSnapshot {
     errorCount: number;
   };
   activeRace?: ActiveRaceState | null;
+  activeRaces?: ActiveRaceState[];
   fetchedAt: string;
 }
 
@@ -227,6 +228,8 @@ export interface WonCardSummary {
   accelerator: string;
   machineShape: 'High-RAM' | 'Standard';
   vramGb: number | null;
+  reservedFor?: string;
+  reservedUntil?: string;
 }
 
 export interface ActiveRaceState {
@@ -239,9 +242,15 @@ export interface ActiveRaceState {
   wonCount: number;
   wonCards: WonCardSummary[];
   startedAt: string;
+  updatedAt?: string;
   finishedAt?: string;
   totalAttempts: number;
   activeAccountCount: number;
+  accountIds?: string[];
+  accountLabels?: string[];
+  owner?: string;
+  ownerPid?: number;
+  remote?: boolean;
   statusMessage: string;
   cleanupWarnings?: string[];
   stepId?: string;

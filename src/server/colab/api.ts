@@ -38,6 +38,7 @@ export type AssignResult =
       status: number;
       message: string;
       retryAfterMs?: number | null;
+      ambiguousPost?: boolean;
     };
 
 export function uuidToWebSafeBase64(uuid: string): string {
@@ -247,6 +248,7 @@ export class ColabApiClient {
     const useHm = resolveHighMemParam(opts.accelerator, opts.highMem);
     const machineShape: 'High-RAM' | 'Standard' = useHm ? 'High-RAM' : 'Standard';
     const assignPath = `${TUN_ENDPOINT}/assign?nbh=${encodeURIComponent(nbh)}&variant=GPU&accelerator=${encodeURIComponent(opts.accelerator)}${useHm ? '&shape=hm' : ''}`;
+    let postStarted = false;
 
     try {
       const getRes = await this.requestAssignRaw(accountId, assignPath, {
@@ -297,6 +299,7 @@ export class ColabApiClient {
       }
 
       // Intentionally do NOT forward opts.signal to POST so any in-flight allocation returns its endpoint for deterministic unassign
+      postStarted = true;
       const postRes = await this.requestAssignRaw(accountId, assignPath, {
         method: 'POST',
         headers: { 'X-Goog-Colab-Token': xsrfToken },
@@ -372,6 +375,7 @@ export class ColabApiClient {
         code: 'NETWORK_ERROR',
         status: 0,
         message: msg,
+        ambiguousPost: postStarted,
       };
     }
   }

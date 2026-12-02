@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -13,6 +14,7 @@ let sharedBuildDir = '';
 let storeMod = null;
 let ledgerMod = null;
 let legacyMod = null;
+let fileLockMod = null;
 
 test.before(async () => {
   sharedBuildDir = fs.mkdtempSync(path.join(__dirname, '.tmp-store-conc-build-'));
@@ -20,6 +22,7 @@ test.before(async () => {
     { src: 'src/server/state/store.ts', out: 'store.mjs' },
     { src: 'src/server/state/balance-ledger.ts', out: 'balance-ledger.mjs' },
     { src: 'src/server/state/legacy-sync.ts', out: 'legacy-sync.mjs' },
+    { src: 'src/server/state/file-lock.ts', out: 'file-lock.mjs' },
   ];
   for (const spec of specs) {
     const outfile = path.join(sharedBuildDir, spec.out);
@@ -35,6 +38,7 @@ test.before(async () => {
   storeMod = await import(pathToFileURL(path.join(sharedBuildDir, 'store.mjs')).href);
   ledgerMod = await import(pathToFileURL(path.join(sharedBuildDir, 'balance-ledger.mjs')).href);
   legacyMod = await import(pathToFileURL(path.join(sharedBuildDir, 'legacy-sync.mjs')).href);
+  fileLockMod = await import(pathToFileURL(path.join(sharedBuildDir, 'file-lock.mjs')).href);
 });
 
 test.after(() => {
@@ -474,6 +478,261 @@ test('importLegacyAccount preserves existing tierTag and note on re-import', asy
     assert.equal(reimported.label, 'Cinema Main');
     assert.equal(reimported.note, '主力号');
     assert.equal(reimported.tierTag, 'Pro+');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('file-lock recovers stale dead-PID, expired-TTL, and aged empty lockfiles cleanly', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'colab-filelock-'));
+  try {
+    const lockPath = path.join(tmpDir, 'locks', 'leases.lock');
+    fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+
+    // 1. Dead PID lockfile (even with far-future expiresAt)
+    fs.writeFileSync(
+      lockPath,
+      JSON.stringify({
+        pid: 99999999,
+        token: 'dead-token',
+        domain: 'leases',
+        acquiredAt: new Date().toISOString(),
+        expiresAt: Date.now() + 600_000,
+      })
+    );
+    const deadResult = await fileLockMod.withFileLock(lockPath, 'leases', () => 'acquired-dead', {
+      isPidAliveFn: () => false,
+    });
+    assert.equal(deadResult, 'acquired-dead');
+    assert.equal(fs.existsSync(lockPath), false);
+
+    // 2. Live PID but expired TTL
+    fs.writeFileSync(
+      lockPath,
+      JSON.stringify({
+        pid: process.pid,
+        token: 'expired-token',
+        domain: 'leases',
+        acquiredAt: new Date(Date.now() - 30_000).toISOString(),
+        expiresAt: Date.now() - 1_000,
+      })
+    );
+    const expiredResult = fileLockMod.withFileLockSync(lockPath, 'leases', () => 'acquired-expired', {
+      isPidAliveFn: () => true,
+    });
+    assert.equal(expiredResult, 'acquired-expired');
+    assert.equal(fs.existsSync(lockPath), false);
+
+    // 3. Empty partial lockfile past emptyGraceMs
+    fs.writeFileSync(lockPath, '');
+    const past = new Date(Date.now() - 5_000);
+    fs.utimesSync(lockPath, past, past);
+    const emptyResult = await fileLockMod.withFileLock(lockPath, 'leases', () => 'acquired-empty', {
+      emptyGraceMs: 100,
+    });
+    assert.equal(emptyResult, 'acquired-empty');
+    assert.equal(fs.existsSync(lockPath), false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('claimReadyCard enforces 120s reservation by owner and allows claim after expiry', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'colab-reserve-'));
+  try {
+    const store = new storeMod.PluginStore(tmpDir);
+    const now = Date.now();
+    await store.registerReadyCard({
+      endpoint: 'm-s-reserved-1',
+      sessionName: 'colab-res-1',
+      accountId: 'acc-1',
+      accelerator: 'NVIDIA_H100',
+      machineShape: 'Standard',
+      vramGb: 80,
+      reservedFor: 'session-alpha',
+      reservedUntil: new Date(now + 120_000).toISOString(),
+    });
+
+    // Competing session cannot hijack within reservation window
+    await assert.rejects(
+      () => store.claimReadyCard('m-s-reserved-1', 'session-beta', 'hijack', undefined, now + 10_000),
+      /预留中|reserved/i
+    );
+
+    // Original owner can claim cleanly and reservation metadata is cleared
+    const claimed = await store.claimReadyCard(
+      'm-s-reserved-1',
+      'session-alpha',
+      'owner claim',
+      undefined,
+      now + 10_000
+    );
+    assert.equal(claimed.state, 'in_use');
+    assert.equal(claimed.owner, 'session-alpha');
+    assert.equal(claimed.reservedFor, undefined);
+    assert.equal(claimed.reservedUntil, undefined);
+
+    // Another card whose reservation expired can be claimed by anyone
+    await store.registerReadyCard({
+      endpoint: 'm-s-reserved-2',
+      sessionName: 'colab-res-2',
+      accountId: 'acc-1',
+      accelerator: 'NVIDIA_A100',
+      machineShape: 'High-RAM',
+      vramGb: 80,
+      reservedFor: 'session-alpha',
+      reservedUntil: new Date(now + 10_000).toISOString(),
+    });
+    const expiredClaim = await store.claimReadyCard(
+      'm-s-reserved-2',
+      'session-beta',
+      'post-expiry',
+      undefined,
+      now + 20_000
+    );
+    assert.equal(expiredClaim.state, 'in_use');
+    assert.equal(expiredClaim.owner, 'session-beta');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+function runWorkerProcess(script, env) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
+      env: { ...process.env, ...env },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => { stdout += d.toString(); });
+    child.stderr.on('data', (d) => { stderr += d.toString(); });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      resolve({ code, stdout: stdout.trim(), stderr: stderr.trim() });
+    });
+  });
+}
+
+test('Real multi-process contention on claimReadyCard allows exactly one winner', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'colab-multiproc-claim-'));
+  try {
+    const store = new storeMod.PluginStore(tmpDir);
+    await store.registerReadyCard({
+      endpoint: 'm-s-proc-race',
+      sessionName: 'colab-proc-race',
+      accountId: 'acc-1',
+      accelerator: 'NVIDIA_A100',
+      machineShape: 'High-RAM',
+      vramGb: 80,
+    });
+
+    const storeUrl = pathToFileURL(path.join(sharedBuildDir, 'store.mjs')).href;
+    const workerScript = `
+      import { PluginStore } from ${JSON.stringify(storeUrl)};
+      const store = new PluginStore(process.env.TEST_DATA_DIR);
+      try {
+        const entry = await store.claimReadyCard('m-s-proc-race', process.env.TEST_OWNER, 'proc-test');
+        console.log(JSON.stringify({ won: true, owner: entry.owner }));
+      } catch (err) {
+        console.log(JSON.stringify({ won: false, error: err instanceof Error ? err.message : String(err) }));
+      }
+    `;
+
+    const workers = Array.from({ length: 6 }, (_, idx) =>
+      runWorkerProcess(workerScript, {
+        TEST_DATA_DIR: tmpDir,
+        TEST_OWNER: `proc-worker-${idx}`,
+      })
+    );
+    const results = await Promise.all(workers);
+    for (const r of results) {
+      assert.equal(r.code, 0, `Worker failed unexpectedly: ${r.stderr}`);
+    }
+    const parsed = results.map((r) => JSON.parse(r.stdout));
+    const winners = parsed.filter((p) => p.won);
+    const losers = parsed.filter((p) => !p.won);
+    assert.equal(winners.length, 1, `Expected 1 winner, got ${JSON.stringify(parsed)}`);
+    assert.equal(losers.length, 5);
+    assert.ok(losers.every((l) => /已被/.test(l.error)));
+
+    const leases = await store.getLeases();
+    assert.equal(leases['m-s-proc-race'].state, 'in_use');
+    assert.equal(leases['m-s-proc-race'].owner, winners[0].owner);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Real multi-process parallel mutations on tasks, leases, and legacy sessions.json lose zero updates', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'colab-multiproc-write-'));
+  const legacyDir = path.join(tmpDir, 'legacy');
+  const sessionsPath = path.join(legacyDir, 'sessions.json');
+  fs.mkdirSync(legacyDir, { recursive: true });
+  try {
+    const storeUrl = pathToFileURL(path.join(sharedBuildDir, 'store.mjs')).href;
+    const legacyUrl = pathToFileURL(path.join(sharedBuildDir, 'legacy-sync.mjs')).href;
+    const workerScript = `
+      import { PluginStore } from ${JSON.stringify(storeUrl)};
+      import { upsertLegacySession } from ${JSON.stringify(legacyUrl)};
+      const store = new PluginStore(process.env.TEST_DATA_DIR);
+      const id = process.env.WORKER_ID;
+      await Promise.all([
+        store.upsertTask({
+          id: 'task-' + id,
+          title: 'Task ' + id,
+          sourceAgent: 'agent-' + id,
+          summary: 'multi-proc test',
+          status: 'running',
+          statusText: 'step 1',
+          estimatedMinutes: 15,
+        }),
+        store.registerReadyCard({
+          endpoint: 'm-s-mp-' + id,
+          sessionName: 'colab-mp-' + id,
+          accountId: 'acc-' + id,
+          accelerator: 'NVIDIA_L4',
+          machineShape: 'Standard',
+          vramGb: 24,
+        }),
+        Promise.resolve().then(() =>
+          upsertLegacySession(process.env.TEST_SESSIONS_PATH, {
+            name: 'colab-mp-' + id,
+            token: 'tok-' + id,
+            url: 'https://proxy.example/' + id,
+            endpoint: 'm-s-mp-' + id,
+            accelerator: 'NVIDIA_L4',
+            machineShape: 'Standard',
+          })
+        ),
+      ]);
+      console.log('ok-' + id);
+    `;
+
+    const workers = Array.from({ length: 4 }, (_, idx) =>
+      runWorkerProcess(workerScript, {
+        TEST_DATA_DIR: tmpDir,
+        TEST_SESSIONS_PATH: sessionsPath,
+        WORKER_ID: String(idx),
+      })
+    );
+    const results = await Promise.all(workers);
+    for (const r of results) {
+      assert.equal(r.code, 0, `Worker stderr: ${r.stderr}`);
+    }
+
+    const store = new storeMod.PluginStore(tmpDir);
+    const tasks = await store.listTasks();
+    const leases = await store.getLeases();
+    const legacyMap = legacyMod.readLegacySessionMap(sessionsPath);
+    assert.equal(tasks.length, 4);
+    assert.equal(Object.keys(leases).length, 4);
+    assert.equal(Object.keys(legacyMap).length, 4);
+    for (let i = 0; i < 4; i += 1) {
+      assert.ok(tasks.some((t) => t.id === `task-${i}`));
+      assert.equal(leases[`m-s-mp-${i}`].sessionName, `colab-mp-${i}`);
+      assert.equal(legacyMap[`m-s-mp-${i}`].name, `colab-mp-${i}`);
+    }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

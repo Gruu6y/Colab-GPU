@@ -1662,3 +1662,574 @@ test('Built dist/server.mjs exposes app_race_* (app-only) and colab_race_* (mode
     fs.rmSync(tempDataDir, { recursive: true, force: true });
   }
 });
+
+async function seedTestAccount(store, id, label, legacySessionsPath) {
+  const meta = {
+    id,
+    label,
+    email: `${id}@example.com`,
+    note: '',
+    source: 'imported',
+    ...(legacySessionsPath ? { legacySessionsPath } : {}),
+    createdAt: new Date().toISOString(),
+  };
+  await store.saveAccount(meta, {
+    type: 'authorized_user',
+    client_id: 'cid',
+    client_secret: 'csec',
+    refresh_token: `rt-${id}`,
+  });
+  return meta;
+}
+
+function fastRaceOpts(extra = {}) {
+  return {
+    noCapacityDelayRangeMs: [5, 10],
+    networkErrorDelayRangeMs: [5, 10],
+    rateLimitCooldownsMs: [10, 20],
+    rateLimitWaveWindowMs: 5,
+    account429BreatherMs: 5,
+    downgradeCooldownMs: 10,
+    verifyPollIntervalMs: 5,
+    cleanupSecondPassDelayMs: 5,
+    launchStaggerMaxMs: 0,
+    heartbeatIntervalMs: 60,
+    leaseTtlMs: 2500,
+    stopPollIntervalMs: 30,
+    reservationTtlMs: 120_000,
+    fetchResourcesFn: async () => null,
+    ...extra,
+  };
+}
+
+test('Option B: Disjoint accounts race concurrently with owner reservations', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'colab-optb-disjoint-'));
+  try {
+    const store = new mods.store.PluginStore(tmpDir);
+    await seedTestAccount(store, 'acc-a', 'Account A');
+    await seedTestAccount(store, 'acc-b', 'Account B');
+
+    let seqA = 0;
+    let seqB = 0;
+    const activeByAcct = { 'acc-a': [], 'acc-b': [] };
+    const api = {
+      async getCcuInfo() {
+        return {
+          currentBalance: 100,
+          consumptionRateHourly: 0,
+          assignmentsCount: 0,
+          eligibleGpus: ['L4'],
+          balanceKnown: true,
+        };
+      },
+      async listAssignments(accountId) {
+        return [...(activeByAcct[accountId] ?? [])];
+      },
+      async assignGpu(accountId, opts) {
+        await new Promise((r) => setTimeout(r, 25));
+        if (accountId === 'acc-a') {
+          seqA += 1;
+          const ep = `m-s-a-${seqA}`;
+          if (seqA === 1) {
+            const item = {
+              endpoint: ep,
+              accelerator: opts.accelerator,
+              machineShape: 'Standard',
+              variant: 'GPU',
+              runtimeProxyInfo: { url: `https://proxy-a/${ep}`, token: 'tok-a', tokenExpiresInSeconds: 3600 },
+            };
+            activeByAcct['acc-a'].push(item);
+            return { ok: true, endpoint: ep, accelerator: opts.accelerator, machineShape: 'Standard', runtimeProxyInfo: item.runtimeProxyInfo };
+          }
+          return { ok: false, code: 'NO_CAPACITY', status: 503, message: '503' };
+        }
+        seqB += 1;
+        const ep = `m-s-b-${seqB}`;
+        if (seqB === 1) {
+          const item = {
+            endpoint: ep,
+            accelerator: opts.accelerator,
+            machineShape: 'Standard',
+            variant: 'GPU',
+            runtimeProxyInfo: { url: `https://proxy-b/${ep}`, token: 'tok-b', tokenExpiresInSeconds: 3600 },
+          };
+          activeByAcct['acc-b'].push(item);
+          return { ok: true, endpoint: ep, accelerator: opts.accelerator, machineShape: 'Standard', runtimeProxyInfo: item.runtimeProxyInfo };
+        }
+        return { ok: false, code: 'NO_CAPACITY', status: 503, message: '503' };
+      },
+      async stopAndVerify(accountId, endpoint) {
+        activeByAcct[accountId] = (activeByAcct[accountId] ?? []).filter((a) => a.endpoint !== endpoint);
+        return { stopped: true, remainingCount: activeByAcct[accountId].length };
+      },
+    };
+
+    const racer = new mods.racer.RaceManager(store, api, undefined, fastRaceOpts());
+    const [snapA, snapB] = await Promise.all([
+      racer.start({ specs: ['L4'], count: 1, accountId: 'acc-a', owner: 'session-A', reserveForOwner: true }),
+      racer.start({ specs: ['L4'], count: 1, accountId: 'acc-b', owner: 'session-B', reserveForOwner: true }),
+    ]);
+
+    assert.notEqual(snapA.id, snapB.id);
+    const activeBoth = racer.getActiveSnapshots();
+    assert.equal(activeBoth.length, 2, `Expected 2 concurrent active races, got ${activeBoth.length}`);
+
+    const deadline = Date.now() + 5000;
+    while (racer.isRunning() && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    const doneA = racer.getSnapshot(snapA.id);
+    const doneB = racer.getSnapshot(snapB.id);
+    assert.equal(doneA.status, 'completed');
+    assert.equal(doneB.status, 'completed');
+    assert.equal(doneA.wonCards[0].accountId, 'acc-a');
+    assert.equal(doneA.wonCards[0].reservedFor, 'session-A');
+    assert.equal(doneB.wonCards[0].accountId, 'acc-b');
+    assert.equal(doneB.wonCards[0].reservedFor, 'session-B');
+
+    const leases = await store.getLeases();
+    assert.equal(leases[doneA.wonCards[0].endpoint].reservedFor, 'session-A');
+    assert.equal(leases[doneB.wonCards[0].endpoint].reservedFor, 'session-B');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Option B: Overlapping account is rejected and omitted accountId auto-skips busy accounts', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'colab-optb-overlap-'));
+  try {
+    const store = new mods.store.PluginStore(tmpDir);
+    await seedTestAccount(store, 'acc-a', 'Account Alpha');
+    await seedTestAccount(store, 'acc-b', 'Account Beta');
+
+    const api = {
+      async getCcuInfo() {
+        return { currentBalance: 50, consumptionRateHourly: 0, assignmentsCount: 0, eligibleGpus: ['L4'], balanceKnown: true };
+      },
+      async listAssignments() {
+        return [];
+      },
+      async assignGpu(_accountId, _opts) {
+        await new Promise((r) => setTimeout(r, 30));
+        return { ok: false, code: 'NO_CAPACITY', status: 503, message: 'busy' };
+      },
+      async stopAndVerify() {
+        return { stopped: true, remainingCount: 0 };
+      },
+    };
+
+    const racer = new mods.racer.RaceManager(store, api, undefined, fastRaceOpts());
+    const snapA = await racer.start({ specs: ['L4'], accountId: 'acc-a', owner: 'session-A' });
+
+    await assert.rejects(
+      () => racer.start({ specs: ['L4'], accountId: 'acc-a', owner: 'session-B' }),
+      /Account Alpha|已被占用/
+    );
+
+    const snapB = await racer.start({ specs: ['L4'], owner: 'session-B' });
+    assert.deepEqual(snapB.accountIds, ['acc-b']);
+    assert.ok(snapB.cleanupWarnings.some((w) => w.includes('Account Alpha')));
+
+    await assert.rejects(
+      () => racer.start({ specs: ['L4'], owner: 'session-C' }),
+      /可用账号均被占用/
+    );
+
+    await racer.stopAndWait();
+    assert.equal(racer.isRunning(snapA.id), false);
+    assert.equal(racer.isRunning(snapB.id), false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Option B: Cross-instance visibility, cooperative stop, ownership protection, and dead-PID recovery', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'colab-optb-xproc-'));
+  try {
+    const store1 = new mods.store.PluginStore(tmpDir);
+    const store2 = new mods.store.PluginStore(tmpDir);
+    await seedTestAccount(store1, 'acc-a', 'Account Alpha');
+
+    const api = {
+      async getCcuInfo() {
+        return { currentBalance: 50, consumptionRateHourly: 0, assignmentsCount: 0, eligibleGpus: ['L4'], balanceKnown: true };
+      },
+      async listAssignments() {
+        return [];
+      },
+      async assignGpu() {
+        await new Promise((r) => setTimeout(r, 25));
+        return { ok: false, code: 'NO_CAPACITY', status: 503, message: '503' };
+      },
+      async stopAndVerify() {
+        return { stopped: true, remainingCount: 0 };
+      },
+    };
+
+    const racer1 = new mods.racer.RaceManager(store1, api, undefined, fastRaceOpts());
+    const racer2 = new mods.racer.RaceManager(store2, api, undefined, fastRaceOpts());
+
+    const snap1 = await racer1.start({ specs: ['L4'], accountId: 'acc-a', owner: 'session-A' });
+
+    const seenFrom2 = racer2.getActiveSnapshots();
+    assert.equal(seenFrom2.length, 1);
+    assert.equal(seenFrom2[0].id, snap1.id);
+    assert.equal(seenFrom2[0].remote, true);
+
+    await assert.rejects(
+      () => racer2.start({ specs: ['L4'], accountId: 'acc-a', owner: 'session-B' }),
+      /已被占用/
+    );
+
+    // stopAndWait only stops local jobs of racer2, leaving racer1 untouched
+    await racer2.stopAndWait();
+    assert.equal(racer1.isRunning(snap1.id), true);
+
+    // Tightened ownership enforcement when stopping by raceId
+    await assert.rejects(
+      () => racer2.stop({ raceId: snap1.id, owner: 'session-B' }),
+      /归属于「session-A」/
+    );
+    await assert.rejects(
+      () => racer2.stop({ raceId: snap1.id }),
+      /归属于「session-A」/
+    );
+
+    // Matching owner from racer2 cooperatively stops racer1
+    const stoppedSnap = await racer2.stop({ raceId: snap1.id, owner: 'session-A', timeoutMs: 4000 });
+    assert.equal(stoppedSnap.status, 'stopped');
+    assert.equal(racer1.isRunning(snap1.id), false);
+
+    // Dead-PID stale lock recovery in race-state.json
+    const staleId = 'race-dead-999';
+    store1.writeRaceState({
+      activeJobs: {
+        [staleId]: {
+          snapshot: {
+            id: staleId,
+            status: 'running',
+            minVramGb: 24,
+            selectedSpecs: ['L4'],
+            tierLabel: 'L4',
+            targetCount: 1,
+            wonCount: 0,
+            wonCards: [],
+            startedAt: new Date(Date.now() - 20_000).toISOString(),
+            totalAttempts: 3,
+            activeAccountCount: 1,
+            statusMessage: 'racing before crash',
+            cleanupWarnings: [],
+            accountIds: ['acc-a'],
+            accountLabels: ['Account Alpha'],
+          },
+          ownerPid: 99999999,
+          instanceId: 'dead-instance',
+          lockedAccountIds: ['acc-a'],
+          heartbeatAt: new Date(Date.now() - 20_000).toISOString(),
+          leaseExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+        },
+      },
+      recentJobs: [],
+      rateLimited412Until: {},
+    });
+
+    const racerRecover = new mods.racer.RaceManager(
+      store2,
+      api,
+      undefined,
+      fastRaceOpts({ isPidAliveFn: () => false })
+    );
+    const recoveredStart = await racerRecover.start({ specs: ['L4'], accountId: 'acc-a' });
+    assert.equal(recoveredStart.status, 'running');
+    const staleFinished = racerRecover.getSnapshot(staleId);
+    assert.equal(staleFinished.status, 'failed');
+    assert.ok(staleFinished.cleanupWarnings.some((w) => w.includes('PID 99999999')));
+
+    await racerRecover.stopAndWait();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Option B: Anti-friendly-fire double-pass cleanup preserves baseline, won, leases, legacy sessions, and external unknowns unless ambiguousPost', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'colab-optb-cleanup-'));
+  const sessionsPath = path.join(tmpDir, 'legacy', 'sessions.json');
+  fs.mkdirSync(path.dirname(sessionsPath), { recursive: true });
+  try {
+    const store = new mods.store.PluginStore(tmpDir);
+    await seedTestAccount(store, 'acc-a', 'Account Alpha', sessionsPath);
+
+    // Seed leases.json and legacy sessions.json entries written concurrently by another process
+    await store.registerReadyCard({
+      endpoint: 'm-s-lease-ext',
+      sessionName: 'colab-lease-ext',
+      accountId: 'acc-a',
+      accelerator: 'L4',
+      machineShape: 'Standard',
+      vramGb: 24,
+    });
+    mods['legacy-sync'].upsertLegacySession(sessionsPath, {
+      name: 'colab-legacy-ext',
+      token: 'tok-leg',
+      url: 'https://proxy.example/leg',
+      endpoint: 'm-s-legacy-ext',
+      accelerator: 'L4',
+      machineShape: 'Standard',
+    });
+
+    // Scenario A: no ambiguousPost -> keeps baseline, won, lease-ext, legacy-ext, and protects unknown-ext; kills ONLY discarded!
+    const stoppedA = [];
+    let attemptA = 0;
+    const apiA = {
+      async getCcuInfo() {
+        return { currentBalance: 50, consumptionRateHourly: 0, assignmentsCount: 1, eligibleGpus: ['A100'], balanceKnown: true };
+      },
+      async listAssignments() {
+        if (attemptA === 0) {
+          return [{ endpoint: 'm-s-baseline', accelerator: 'L4', machineShape: 'Standard', variant: 'GPU' }];
+        }
+        return [
+          { endpoint: 'm-s-baseline', accelerator: 'L4', machineShape: 'Standard', variant: 'GPU' },
+          { endpoint: 'm-s-won', accelerator: 'A100', machineShape: 'High-RAM', variant: 'GPU' },
+          { endpoint: 'm-s-lease-ext', accelerator: 'L4', machineShape: 'Standard', variant: 'GPU' },
+          { endpoint: 'm-s-legacy-ext', accelerator: 'L4', machineShape: 'Standard', variant: 'GPU' },
+          { endpoint: 'm-s-unknown-ext', accelerator: 'L4', machineShape: 'Standard', variant: 'GPU' },
+          { endpoint: 'm-s-discarded', accelerator: 'A100', machineShape: 'Standard', variant: 'GPU' },
+        ];
+      },
+      async assignGpu() {
+        attemptA += 1;
+        if (attemptA === 1) {
+          return {
+            ok: true,
+            endpoint: 'm-s-discarded',
+            accelerator: 'A100',
+            machineShape: 'High-RAM',
+            runtimeProxyInfo: { url: 'https://p/d', token: 't', tokenExpiresInSeconds: 3600 },
+          };
+        }
+        if (attemptA === 2) {
+          return {
+            ok: true,
+            endpoint: 'm-s-won',
+            accelerator: 'A100',
+            machineShape: 'High-RAM',
+            runtimeProxyInfo: { url: 'https://p/w', token: 't', tokenExpiresInSeconds: 3600 },
+          };
+        }
+        return { ok: false, code: 'NO_CAPACITY', status: 503, message: '503' };
+      },
+      async stopAndVerify(_accountId, endpoint) {
+        stoppedA.push(endpoint);
+        return { stopped: true, remainingCount: 0 };
+      },
+    };
+
+    let fetchSeq = 0;
+    const racerA = new mods.racer.RaceManager(
+      store,
+      apiA,
+      undefined,
+      fastRaceOpts({
+        fetchResourcesFn: async (url) => {
+          fetchSeq += 1;
+          // m-s-discarded downgrades to 40G and is discarded by this race; m-s-won is 80G
+          return url.endsWith('/d') ? { vramTotalGb: 40 } : { vramTotalGb: 80 };
+        },
+      })
+    );
+
+    const jobA = await racerA.start({ specs: ['A100_80'], count: 1, accountId: 'acc-a' });
+    while (racerA.isRunning(jobA.id)) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const doneA = racerA.getSnapshot(jobA.id);
+    assert.equal(doneA.status, 'completed');
+    assert.equal(doneA.wonCards[0].endpoint, 'm-s-won');
+    assert.ok(stoppedA.includes('m-s-discarded'));
+    for (const protectedEp of ['m-s-baseline', 'm-s-won', 'm-s-lease-ext', 'm-s-legacy-ext', 'm-s-unknown-ext']) {
+      assert.equal(stoppedA.includes(protectedEp), false, `${protectedEp} should NOT be stopped`);
+    }
+    assert.ok(doneA.cleanupWarnings.some((w) => w.includes('m-s-unknown-ext') && w.includes('已保护')));
+
+    // Scenario B: ambiguousPost NETWORK_ERROR -> cleans up untracked orphan, still protects leases & legacy
+    const stoppedB = [];
+    let attemptB = 0;
+    const apiB = {
+      async getCcuInfo() {
+        return { currentBalance: 50, consumptionRateHourly: 0, assignmentsCount: 0, eligibleGpus: ['L4'], balanceKnown: true };
+      },
+      async listAssignments() {
+        if (attemptB === 0) return [];
+        return [
+          { endpoint: 'm-s-lease-ext', accelerator: 'L4', machineShape: 'Standard', variant: 'GPU' },
+          { endpoint: 'm-s-legacy-ext', accelerator: 'L4', machineShape: 'Standard', variant: 'GPU' },
+          { endpoint: 'm-s-ambiguous-orphan', accelerator: 'L4', machineShape: 'Standard', variant: 'GPU' },
+        ];
+      },
+      async assignGpu() {
+        attemptB += 1;
+        if (attemptB === 1) {
+          return {
+            ok: false,
+            code: 'NETWORK_ERROR',
+            status: 0,
+            message: 'socket closed after POST',
+            ambiguousPost: true,
+          };
+        }
+        return { ok: false, code: 'TOO_MANY_ASSIGNMENTS', status: 412, message: '412' };
+      },
+      async stopAndVerify(_accountId, endpoint) {
+        stoppedB.push(endpoint);
+        return { stopped: true, remainingCount: 0 };
+      },
+    };
+
+    const racerB = new mods.racer.RaceManager(store, apiB, undefined, fastRaceOpts());
+    const jobB = await racerB.start({ specs: ['L4'], count: 1, accountId: 'acc-a' });
+    while (racerB.isRunning(jobB.id)) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.ok(stoppedB.includes('m-s-ambiguous-orphan'));
+    assert.equal(stoppedB.includes('m-s-lease-ext'), false);
+    assert.equal(stoppedB.includes('m-s-legacy-ext'), false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Option B: agent-tools enforce owner reservations, discover flags, and raceId/owner stop isolation', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'colab-optb-tools-'));
+  try {
+    const store = new mods.store.PluginStore(tmpDir);
+    await seedTestAccount(store, 'acc-a', 'Account Alpha');
+
+    let seq = 0;
+    let slowMode = false;
+    const activeAssignments = [];
+    const api = {
+      async getCcuInfo() {
+        return {
+          currentBalance: 100,
+          consumptionRateHourly: 0,
+          assignmentsCount: activeAssignments.length,
+          eligibleGpus: ['L4'],
+          balanceKnown: true,
+        };
+      },
+      async listAssignments() {
+        return [...activeAssignments];
+      },
+      async assignGpu(_accountId, opts) {
+        if (slowMode) {
+          await new Promise((r) => setTimeout(r, 30));
+          return { ok: false, code: 'NO_CAPACITY', status: 503, message: '503' };
+        }
+        seq += 1;
+        const ep = `m-s-tool-${seq}`;
+        const item = {
+          endpoint: ep,
+          accelerator: opts.accelerator,
+          machineShape: 'Standard',
+          variant: 'GPU',
+          runtimeProxyInfo: { url: `https://proxy.example/${ep}`, token: 'tok-live', tokenExpiresInSeconds: 3600 },
+        };
+        activeAssignments.push(item);
+        return { ok: true, endpoint: ep, accelerator: opts.accelerator, machineShape: 'Standard', runtimeProxyInfo: item.runtimeProxyInfo };
+      },
+      async stopAndVerify(_accountId, endpoint) {
+        const idx = activeAssignments.findIndex((a) => a.endpoint === endpoint);
+        if (idx >= 0) activeAssignments.splice(idx, 1);
+        return { stopped: true, remainingCount: activeAssignments.length };
+      },
+    };
+    const fakeAuth = {
+      getAccessToken: async () => 'fake-access-token',
+      fetchUserEmail: async () => 'acc-a@example.com',
+    };
+    const racer = new mods.racer.RaceManager(store, api, undefined, fastRaceOpts());
+
+    const handlers = new Map();
+    const fakeServer = {
+      registerTool(name, _def, handler) {
+        handlers.set(name, handler);
+      },
+    };
+    mods['agent-tools'].registerAgentTools(
+      fakeServer,
+      'ui://agy-colab/panel.html',
+      store,
+      fakeAuth,
+      api,
+      undefined,
+      racer,
+      'test-build'
+    );
+
+    // 1. Session A races and wins a reserved card
+    const startRes = await handlers.get('colab_race_start')({
+      specs: ['L4'],
+      count: 1,
+      accountId: 'acc-a',
+      owner: 'session-A',
+      userConfirmed: true,
+    });
+    const wonRaceId = startRes.structuredContent.race.id;
+    while (racer.isRunning(wonRaceId)) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    const statusRes = await handlers.get('colab_race_status')({ raceId: wonRaceId });
+    assert.equal(statusRes.structuredContent.race.status, 'completed');
+    const wonEp = statusRes.structuredContent.race.wonCards[0].endpoint;
+    assert.equal(statusRes.structuredContent.race.wonCards[0].reservedFor, 'session-A');
+
+    // 2. Session B discovers card -> reservedByOther = true, and cannot hijack
+    const discoverB = await handlers.get('colab_discover_ready_cards')({ owner: 'session-B' });
+    assert.equal(discoverB.structuredContent.readyCards.length, 1);
+    assert.equal(discoverB.structuredContent.readyCards[0].reservedFor, 'session-A');
+    assert.equal(discoverB.structuredContent.readyCards[0].reservedByOther, true);
+
+    await assert.rejects(
+      () => handlers.get('colab_claim_card')({ owner: 'session-B' }),
+      /预留中/
+    );
+    await assert.rejects(
+      () => handlers.get('colab_claim_card')({ owner: 'session-B', endpoint: wonEp }),
+      /预留中/
+    );
+
+    // 3. Session A claims its reserved card cleanly
+    const claimA = await handlers.get('colab_claim_card')({ owner: 'session-A', note: 'my card' });
+    assert.equal(claimA.structuredContent.card.endpoint, wonEp);
+    assert.equal(claimA.structuredContent.card.owner, 'session-A');
+
+    // 4. Slow race stop isolation via colab_race_stop
+    slowMode = true;
+    const slowStart = await handlers.get('colab_race_start')({
+      specs: ['L4'],
+      count: 1,
+      accountId: 'acc-a',
+      owner: 'session-A',
+      userConfirmed: true,
+    });
+    const slowRaceId = slowStart.structuredContent.race.id;
+
+    await assert.rejects(
+      () => handlers.get('colab_race_stop')({ raceId: slowRaceId, owner: 'session-B' }),
+      /归属于「session-A」/
+    );
+    await assert.rejects(
+      () => handlers.get('colab_race_stop')({ raceId: slowRaceId }),
+      /归属于「session-A」/
+    );
+
+    const stopOk = await handlers.get('colab_race_stop')({ raceId: slowRaceId, owner: 'session-A' });
+    assert.equal(stopOk.structuredContent.stopped, true);
+    assert.equal(stopOk.structuredContent.race.status, 'stopped');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

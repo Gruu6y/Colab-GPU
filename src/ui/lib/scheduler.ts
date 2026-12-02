@@ -229,6 +229,21 @@ function normalizeActiveRace(raw: ActiveRaceState | null | undefined): ActiveRac
   };
 }
 
+function normalizeActiveRaces(
+  raw: ActiveRaceState[] | undefined,
+  fallbackSingle?: ActiveRaceState | null
+): ActiveRaceState[] | undefined {
+  if (Array.isArray(raw)) {
+    return raw
+      .map((item) => normalizeActiveRace(item))
+      .filter((item): item is ActiveRaceState => Boolean(item));
+  }
+  if (fallbackSingle !== undefined) {
+    return fallbackSingle ? [fallbackSingle] : [];
+  }
+  return undefined;
+}
+
 export function normalizeDashboardSnapshot(
   raw: Partial<DashboardSnapshot> | null | undefined,
   fallbackConfig: PluginConfig
@@ -444,6 +459,7 @@ export function normalizeDashboardSnapshot(
 
   const proxyPoolStatus = normalizeProxyPoolStatus(raw?.proxyPoolStatus);
   const activeRace = normalizeActiveRace(raw?.activeRace);
+  const activeRaces = normalizeActiveRaces(raw?.activeRaces, activeRace);
   const hasRawReadyCount =
     typeof raw?.totals?.readyCount === 'number' && Number.isFinite(raw.totals.readyCount);
 
@@ -482,6 +498,7 @@ export function normalizeDashboardSnapshot(
     },
     syncSummary,
     ...(activeRace !== undefined ? { activeRace } : {}),
+    ...(activeRaces !== undefined ? { activeRaces } : {}),
     fetchedAt: raw?.fetchedAt || new Date().toISOString(),
   };
 }

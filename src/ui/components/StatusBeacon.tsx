@@ -38,6 +38,7 @@ interface StatusBeaconProps {
   queuedTaskCount: number;
   totalTaskCount: number;
   race: ActiveRaceState | null;
+  races?: ActiveRaceState[];
   racerOpen?: boolean;
   alerts: DashboardAlert[];
   onChangePage: (page: AppPage) => void;
@@ -87,6 +88,7 @@ export const StatusBeacon: React.FC<StatusBeaconProps> = ({
   queuedTaskCount,
   totalTaskCount,
   race,
+  races,
   racerOpen = false,
   alerts,
   onChangePage,
@@ -98,7 +100,12 @@ export const StatusBeacon: React.FC<StatusBeaconProps> = ({
 }) => {
   const { isEn, toggleLocale, pick } = useI18n();
   const hasCritical = alerts.some((a) => a.severity === 'critical');
-  const isRacing = Boolean(race && (race.status === 'running' || race.status === 'cleaning'));
+  const effectiveRaces = races ?? (race ? [race] : []);
+  const runningRaces = effectiveRaces.filter(
+    (r) => r.status === 'running' || r.status === 'cleaning'
+  );
+  const isRacing = runningRaces.length > 0;
+  const primaryRace = runningRaces[0] ?? race;
 
   const readyCount = Math.max(0, totals.readyCount ?? 0);
   const inUseCount = Math.max(0, totals.inUseCount ?? 0);
@@ -117,16 +124,30 @@ export const StatusBeacon: React.FC<StatusBeaconProps> = ({
         : isEn
           ? `ALERT · ${burnText} CU/hr`
           : `异常告警 · ${burnText} CU/hr`;
-  } else if (isRacing && race && totals.activeRuntimeCount > 0) {
+  } else if (runningRaces.length > 1 && totals.activeRuntimeCount > 0) {
+    const totalWon = runningRaces.reduce((s, r) => s + r.wonCount, 0);
+    const totalTarget = runningRaces.reduce((s, r) => s + r.targetCount, 0);
     dotClass = 'run';
     statusText = isEn
-      ? `Burning ${totals.activeRuntimeCount} GPUs · ${burnText} CU/hr · Racing ${race.tierLabel} (${race.wonCount}/${race.targetCount})`
-      : `烧费中 ${totals.activeRuntimeCount} 卡 · ${burnText} CU/hr · 抢卡 ${race.tierLabel} (${race.wonCount}/${race.targetCount})`;
-  } else if (isRacing && race) {
+      ? `Burning ${totals.activeRuntimeCount} GPUs · ${burnText} CU/hr · ${runningRaces.length} Parallel Races (${totalWon}/${totalTarget})`
+      : `烧费中 ${totals.activeRuntimeCount} 卡 · ${burnText} CU/hr · ${runningRaces.length} 组并行抢卡 (${totalWon}/${totalTarget})`;
+  } else if (runningRaces.length > 1) {
+    const totalWon = runningRaces.reduce((s, r) => s + r.wonCount, 0);
+    const totalTarget = runningRaces.reduce((s, r) => s + r.targetCount, 0);
     dotClass = 'race';
     statusText = isEn
-      ? `Racing ${race.tierLabel} · Won ${race.wonCount}/${race.targetCount}`
-      : `抢卡中 ${race.tierLabel} · 已到位 ${race.wonCount}/${race.targetCount}`;
+      ? `${runningRaces.length} Parallel Races · Won ${totalWon}/${totalTarget}`
+      : `${runningRaces.length} 组并行抢卡 · 已到位 ${totalWon}/${totalTarget}`;
+  } else if (isRacing && primaryRace && totals.activeRuntimeCount > 0) {
+    dotClass = 'run';
+    statusText = isEn
+      ? `Burning ${totals.activeRuntimeCount} GPUs · ${burnText} CU/hr · Racing ${primaryRace.tierLabel} (${primaryRace.wonCount}/${primaryRace.targetCount})`
+      : `烧费中 ${totals.activeRuntimeCount} 卡 · ${burnText} CU/hr · 抢卡 ${primaryRace.tierLabel} (${primaryRace.wonCount}/${primaryRace.targetCount})`;
+  } else if (isRacing && primaryRace) {
+    dotClass = 'race';
+    statusText = isEn
+      ? `Racing ${primaryRace.tierLabel} · Won ${primaryRace.wonCount}/${primaryRace.targetCount}`
+      : `抢卡中 ${primaryRace.tierLabel} · 已到位 ${primaryRace.wonCount}/${primaryRace.targetCount}`;
   } else if (totals.idleBurnCount > 0) {
     dotClass = 'run';
     statusText = isEn
@@ -329,7 +350,11 @@ export const StatusBeacon: React.FC<StatusBeaconProps> = ({
             className={`btn ${isRacing ? 'btn-primary' : racerOpen ? 'active' : 'btn-primary'}`}
             onClick={onToggleRacer}
           >
-            {isRacing ? pick('⚡ 抢卡中', '⚡ Racing') : pick('⚡ 抢卡', '⚡ Race')}
+            {runningRaces.length > 1
+              ? pick(`⚡ 抢卡中 (${runningRaces.length})`, `⚡ Racing (${runningRaces.length})`)
+              : isRacing
+                ? pick('⚡ 抢卡中', '⚡ Racing')
+                : pick('⚡ 抢卡', '⚡ Race')}
           </button>
 
           <button
