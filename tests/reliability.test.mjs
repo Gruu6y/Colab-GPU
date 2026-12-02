@@ -1811,3 +1811,233 @@ test('buildLiveDashboard protects multiple endpoints bound by a single running t
     fs.rmSync(tmpData, { recursive: true, force: true });
   }
 });
+
+test('ETA-aware idle watchdog protects busy kernels & extends vram_resident grace while keeping bare_idle strict', async () => {
+  const { cacheMod } = await loadModules();
+  const { DashboardCache } = cacheMod;
+  const cache = new DashboardCache();
+
+  let now = Date.UTC(2026, 11, 2, 14, 0, 0);
+  const etaIso = new Date(now + 45 * 60_000).toISOString();
+  const bareRes = {
+    vramUsedGb: 0.2,
+    vramTotalGb: 24,
+    ramUsedGb: 8,
+    ramTotalGb: 51,
+    diskUsedGb: 20,
+    diskTotalGb: 200,
+    gpuUtilPct: 0,
+    fetchedAt: new Date(now).toISOString(),
+  };
+  const loadedRes = { ...bareRes, vramUsedGb: 18.5 };
+  const busyKernel = { kernelCount: 1, busyKernelCount: 1, lastActivityAt: new Date(now).toISOString() };
+  const idleKernel = { kernelCount: 1, busyKernelCount: 0, lastActivityAt: new Date(now).toISOString() };
+
+  // 1. kernelBusy + bare VRAM + within task ETA (task updated 25m ago) -> no keepalive_idle!
+  const k0 = cache.reconcileRuntimeTelemetry('ep-eta-busy', bareRes, busyKernel, 15, now, {
+    leaseState: 'in_use',
+    activeTaskUpdatedAt: new Date(now - 25 * 60_000).toISOString(),
+    activeTaskEstimatedFinishAt: etaIso,
+  });
+  assert.equal(k0.isSustainedIdle, false);
+  assert.equal(k0.idleReason, null);
+
+  now += 25 * 60_000;
+  const k25 = cache.reconcileRuntimeTelemetry(
+    'ep-eta-busy',
+    { ...bareRes, fetchedAt: new Date(now).toISOString() },
+    busyKernel,
+    15,
+    now,
+    {
+      leaseState: 'in_use',
+      activeTaskUpdatedAt: new Date(now - 50 * 60_000).toISOString(),
+      activeTaskEstimatedFinishAt: etaIso,
+    }
+  );
+  assert.equal(k25.isSustainedIdle, false);
+  assert.equal(k25.idleReason, null, 'busy kernel within task ETA must not trigger keepalive_idle');
+
+  // 2. Loaded VRAM (gpuUtil=0) + within task ETA -> vram_resident grace extended from 15m to >=30m
+  const v0 = cache.reconcileRuntimeTelemetry(
+    'ep-eta-vram',
+    { ...loadedRes, fetchedAt: new Date(now).toISOString() },
+    idleKernel,
+    15,
+    now,
+    {
+      leaseState: 'in_use',
+      activeTaskUpdatedAt: new Date(now - 20 * 60_000).toISOString(),
+      activeTaskEstimatedFinishAt: new Date(now + 60 * 60_000).toISOString(),
+    }
+  );
+  assert.equal(v0.idleThresholdMinutes, 30);
+  const v20 = cache.reconcileRuntimeTelemetry(
+    'ep-eta-vram',
+    { ...loadedRes, fetchedAt: new Date(now + 20 * 60_000).toISOString() },
+    idleKernel,
+    15,
+    now + 20 * 60_000,
+    {
+      leaseState: 'in_use',
+      activeTaskUpdatedAt: new Date(now - 20 * 60_000).toISOString(),
+      activeTaskEstimatedFinishAt: new Date(now + 60 * 60_000).toISOString(),
+    }
+  );
+  assert.equal(v20.isSustainedIdle, false, 'vram_resident must stay silent at 20m when ETA grace is 30m');
+  const v30 = cache.reconcileRuntimeTelemetry(
+    'ep-eta-vram',
+    { ...loadedRes, fetchedAt: new Date(now + 30 * 60_000).toISOString() },
+    idleKernel,
+    15,
+    now + 30 * 60_000,
+    {
+      leaseState: 'in_use',
+      activeTaskUpdatedAt: new Date(now - 20 * 60_000).toISOString(),
+      activeTaskEstimatedFinishAt: new Date(now + 60 * 60_000).toISOString(),
+    }
+  );
+  assert.equal(v30.isSustainedIdle, true);
+  assert.equal(v30.idleReason, 'vram_resident');
+
+  // 3. Safety invariant: dead/idle kernel (!kernelBusy) with bare VRAM STILL fires bare_idle at 10m even with future ETA
+  cache.reconcileRuntimeTelemetry(
+    'ep-eta-dead',
+    { ...bareRes, fetchedAt: new Date(now).toISOString() },
+    idleKernel,
+    15,
+    now,
+    {
+      leaseState: 'in_use',
+      activeTaskUpdatedAt: new Date(now - 12 * 60_000).toISOString(),
+      activeTaskEstimatedFinishAt: new Date(now + 60 * 60_000).toISOString(),
+    }
+  );
+  const dead10 = cache.reconcileRuntimeTelemetry(
+    'ep-eta-dead',
+    { ...bareRes, fetchedAt: new Date(now + 10 * 60_000).toISOString() },
+    idleKernel,
+    15,
+    now + 10 * 60_000,
+    {
+      leaseState: 'in_use',
+      activeTaskUpdatedAt: new Date(now - 22 * 60_000).toISOString(),
+      activeTaskEstimatedFinishAt: new Date(now + 60 * 60_000).toISOString(),
+    }
+  );
+  assert.equal(dead10.isSustainedIdle, true);
+  assert.equal(dead10.idleReason, 'bare_idle');
+});
+
+test('colab_refresh_card_token syncs sessions.json preserving kernel state and notifies KeepAliveManager', async () => {
+  const { storeMod, cacheMod, agentToolsMod } = await loadModules();
+  const { PluginStore } = storeMod;
+  const { DashboardCache } = cacheMod;
+  const { registerAgentTools } = agentToolsMod;
+
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-refresh-sync-'));
+  try {
+    const store = new PluginStore(tmpData);
+    await store.ensureInitialized();
+    const sessionsDir = path.join(tmpData, 'legacy-acct');
+    fs.mkdirSync(sessionsDir, { recursive: true });
+    const sessionsPath = path.join(sessionsDir, 'sessions.json');
+    fs.writeFileSync(
+      sessionsPath,
+      JSON.stringify(
+        {
+          'sess-ref': {
+            name: 'sess-ref',
+            endpoint: 'ep-refresh-sync',
+            token: 'old-tok',
+            url: 'https://old.example',
+            token_expires_at: '2026-01-01T00:00:00.000Z',
+            kernel_id: 'kernel-keep-me',
+            session_id: 'session-keep-me',
+            running: true,
+            last_execution: ['2026-12-02', 'ok', '14:00:00'],
+          },
+        },
+        null,
+        2
+      ),
+      'utf8'
+    );
+
+    await store.saveAccount(
+      {
+        id: 'acct-ref',
+        label: 'Refresh Acct',
+        email: 'ref@example.com',
+        source: 'imported',
+        legacySessionsPath: sessionsPath,
+        createdAt: new Date().toISOString(),
+      },
+      { refreshToken: 'rt-ref', clientId: 'cid', clientSecret: 'csec' }
+    );
+    await store.registerReadyCard({
+      endpoint: 'ep-refresh-sync',
+      sessionName: 'sess-ref',
+      accountId: 'acct-ref',
+      accelerator: 'L4',
+      machineShape: 'High-RAM',
+      vramGb: 24,
+    });
+    await store.claimReadyCard('ep-refresh-sync', 'agent-ref');
+
+    const freshnessCalls = [];
+    const mockKeepAlive = {
+      recordTokenFreshness(endpoint, ttl) {
+        freshnessCalls.push({ endpoint, ttl });
+      },
+    };
+    const mockApi = {
+      async refreshRuntimeProxyToken(_accountId, endpoint) {
+        return {
+          endpoint,
+          accountId: 'acct-ref',
+          accelerator: 'L4',
+          machineShape: 1,
+          proxyUrl: 'https://8080-new.us-central1.prod.r.colab.dev',
+          proxyToken: 'fresh-proxy-token-123',
+          tokenExpiresInSeconds: 3550,
+          refreshedAt: new Date().toISOString(),
+        };
+      },
+    };
+
+    const tools = new Map();
+    const mockServer = {
+      registerTool(name, _cfg, handler) {
+        tools.set(name, handler);
+      },
+    };
+    registerAgentTools(
+      mockServer,
+      'ui://agy-colab/panel.html',
+      store,
+      { invalidateToken() {} },
+      mockApi,
+      new DashboardCache(),
+      undefined,
+      'build-ref',
+      undefined,
+      mockKeepAlive
+    );
+
+    const res = await tools.get('colab_refresh_card_token')({ endpoint: 'ep-refresh-sync' });
+    assert.equal(res.structuredContent.proxyToken, 'fresh-proxy-token-123');
+    assert.equal(res.structuredContent.legacySynced, true);
+    assert.deepEqual(freshnessCalls, [{ endpoint: 'ep-refresh-sync', ttl: 3550 }]);
+
+    const updatedSessions = JSON.parse(fs.readFileSync(sessionsPath, 'utf8'));
+    assert.equal(updatedSessions['sess-ref'].token, 'fresh-proxy-token-123');
+    assert.equal(updatedSessions['sess-ref'].url, 'https://8080-new.us-central1.prod.r.colab.dev');
+    assert.equal(updatedSessions['sess-ref'].kernel_id, 'kernel-keep-me');
+    assert.equal(updatedSessions['sess-ref'].session_id, 'session-keep-me');
+    assert.equal(updatedSessions['sess-ref'].running, true);
+    assert.deepEqual(updatedSessions['sess-ref'].last_execution, ['2026-12-02', 'ok', '14:00:00']);
+  } finally {
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});

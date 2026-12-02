@@ -510,3 +510,122 @@ test('Multi-card Task Pool: store canonicalizes assignedEndpoints + step endpoin
     fs.rmSync(tmpMcpData, { recursive: true, force: true });
   }
 });
+
+test('dist/task-ping.mjs updates Task Pool with 0 LLM tokens, scrubs secrets, and colab_task_create returns taskPingCommand', async () => {
+  const taskPingEntry = path.join(repoRoot, 'dist', 'task-ping.mjs');
+  if (!fs.existsSync(taskPingEntry) || !fs.existsSync(serverEntry)) {
+    return;
+  }
+
+  const runTaskPingCli = (cliArgs) =>
+    new Promise((resolve) => {
+      const child = spawn(process.execPath, [taskPingEntry, ...cliArgs], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (d) => (stdout += d.toString()));
+      child.stderr.on('data', (d) => (stderr += d.toString()));
+      child.on('close', (code) => resolve({ code, stdout, stderr }));
+    });
+
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-taskping-'));
+  const proc = spawn(process.execPath, [serverEntry], {
+    env: { ...process.env, AGY_COLAB_DATA_DIR: tmpData },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const client = new StdioMcpClient(proc);
+  try {
+    await client.request('initialize', {
+      protocolVersion: '2025-03-26',
+      capabilities: {},
+      clientInfo: { name: 'taskping-test', version: '1.0.0' },
+    });
+    client.notify('notifications/initialized', {});
+
+    const createRes = await client.request('tools/call', {
+      name: 'colab_task_create',
+      arguments: {
+        id: 'cli-ping-job',
+        title: 'CLI Ping Training',
+        status: 'running',
+        progress: 10,
+        assignedEndpoint: 'ep-cli-1',
+        estimatedMinutes: 30,
+        steps: [
+          { id: 'prep', name: 'Prepare', status: 'done' },
+          { id: 'train', name: 'Train', status: 'running', assignedEndpoint: 'ep-cli-1' },
+        ],
+      },
+    });
+    assert.ok(String(createRes.structuredContent.taskPingScript).endsWith('task-ping.mjs'));
+    const pingCmd = String(createRes.structuredContent.taskPingCommand || '');
+    assert.ok(pingCmd.includes('cli-ping-job'), `taskPingCommand must reference taskId: ${pingCmd}`);
+    assert.ok(pingCmd.includes('--data-dir'), `custom dataDir must be included in taskPingCommand: ${pingCmd}`);
+
+    // 1. Update progress, text with secret credential, eta, and step note via CLI
+    const res1 = await runTaskPingCli([
+      'cli-ping-job',
+      '--data-dir',
+      tmpData,
+      '--progress',
+      '42',
+      '--text',
+      'Downloading weights via http://myuser:supersecret@proxy.example.com:8080',
+      '--eta',
+      '20',
+      '--step',
+      'train',
+      '--step-status',
+      'running',
+      '--step-note',
+      'step via https://u2:p2@p.example:3128',
+      '--json',
+    ]);
+    assert.equal(res1.code, 0, `task-ping failed: ${res1.stderr}`);
+    const task1 = JSON.parse(res1.stdout);
+    assert.equal(task1.progress, 42);
+    assert.equal(task1.estimatedMinutes, 20);
+    assert.ok(!task1.statusText.includes('supersecret'), 'proxy secret in --text must be scrubbed');
+    assert.ok(!task1.statusText.includes('myuser'), 'proxy user in --text must be scrubbed');
+    assert.ok(!task1.steps[1].note.includes('p2'), 'proxy secret in --step-note must be scrubbed');
+
+    // 2. Heartbeat-only invocation (no flags) refreshes updatedAt without clobbering progress
+    await new Promise((r) => setTimeout(r, 15));
+    const resTouch = await runTaskPingCli(['cli-ping-job', '--data-dir', tmpData, '--json']);
+    assert.equal(resTouch.code, 0);
+    const taskTouched = JSON.parse(resTouch.stdout);
+    assert.equal(taskTouched.progress, 42);
+    assert.notEqual(taskTouched.updatedAt, task1.updatedAt);
+
+    // 3. Finalize with --status done --progress 100 --clear-gpu
+    const resDone = await runTaskPingCli([
+      'cli-ping-job',
+      '--data-dir',
+      tmpData,
+      '--status',
+      'done',
+      '--progress',
+      '100',
+      '--step',
+      'train',
+      '--step-status',
+      'done',
+      '--clear-gpu',
+      '--json',
+    ]);
+    assert.equal(resDone.code, 0);
+    const taskDone = JSON.parse(resDone.stdout);
+    assert.equal(taskDone.status, 'done');
+    assert.equal(taskDone.progress, 100);
+    assert.equal(taskDone.assignedEndpoint, undefined);
+    assert.equal(taskDone.assignedEndpoints, undefined);
+
+    // 4. Missing/unknown task ID exits non-zero
+    const resMissing = await runTaskPingCli(['nonexistent-task', '--data-dir', tmpData]);
+    assert.notEqual(resMissing.code, 0);
+  } finally {
+    proc.kill();
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});

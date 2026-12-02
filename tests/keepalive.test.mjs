@@ -22,6 +22,7 @@ async function loadModules() {
     apiMod: path.join(repoRoot, 'src', 'server', 'colab', 'api.ts'),
     keepAliveMod: path.join(repoRoot, 'src', 'server', 'colab', 'keepalive.ts'),
     storeMod: path.join(repoRoot, 'src', 'server', 'state', 'store.ts'),
+    legacySyncMod: path.join(repoRoot, 'src', 'server', 'state', 'legacy-sync.ts'),
     cacheMod: path.join(repoRoot, 'src', 'server', 'state', 'dashboard-cache.ts'),
     dashboardMod: path.join(repoRoot, 'src', 'server', 'tools', 'dashboard.ts'),
     appToolsMod: path.join(repoRoot, 'src', 'server', 'tools', 'app-tools.ts'),
@@ -709,4 +710,188 @@ test('KeepAliveManager and app-tools exclude frozen and removed accounts', async
   await tools.get('app_account_remove')({ accountId: 'acct-active' });
   assert.equal(keepAlive.getStatus('ep-active-ghost'), null);
   assert.equal(pinged.length, 0);
+});
+
+test('refreshLegacySessionTokenAsync preserves kernel_id/session_id/running and KeepAliveManager auto-renews proxyToken with backoff', async () => {
+  const { keepAliveMod, storeMod, legacySyncMod } = await loadModules();
+  const { KeepAliveManager } = keepAliveMod;
+  const { PluginStore } = storeMod;
+  const { refreshLegacySessionTokenAsync } = legacySyncMod;
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-ka-token-refresh-'));
+  try {
+    const store = new PluginStore(tmpRoot);
+    await store.ensureInitialized();
+    await store.updateConfig({ defaultKeepAlive: true });
+
+    const sessDir = path.join(tmpRoot, 'acct-legacy');
+    fs.mkdirSync(sessDir, { recursive: true });
+    const sessPath = path.join(sessDir, 'sessions.json');
+    const writeInitialSession = () => {
+      fs.writeFileSync(
+        sessPath,
+        JSON.stringify(
+          {
+            's-main': {
+              name: 's-main',
+              endpoint: 'ep-renew-1',
+              token: 'tok-initial',
+              url: 'https://initial.colab.dev',
+              token_expires_at: new Date(Date.UTC(2026, 11, 2, 11, 0, 0)).toISOString(),
+              kernel_id: 'kern-abc-123',
+              session_id: 'sess-xyz-789',
+              running: true,
+              last_execution: ['2026-12-02', 'train', '10:55:00'],
+              customField: 'keep-intact',
+            },
+          },
+          null,
+          2
+        ),
+        'utf8'
+      );
+    };
+    writeInitialSession();
+
+    // 1. Direct refreshLegacySessionTokenAsync preserves kernel_id/session_id/running/customField
+    const directUpdated = await refreshLegacySessionTokenAsync(sessPath, {
+      endpoint: 'ep-renew-1',
+      url: 'https://refreshed-1.colab.dev',
+      token: 'tok-direct-2',
+      tokenExpiresInSeconds: 3600,
+    });
+    assert.equal(directUpdated, true);
+    const afterDirect = JSON.parse(fs.readFileSync(sessPath, 'utf8'));
+    assert.equal(afterDirect['s-main'].token, 'tok-direct-2');
+    assert.equal(afterDirect['s-main'].url, 'https://refreshed-1.colab.dev');
+    assert.equal(afterDirect['s-main'].kernel_id, 'kern-abc-123');
+    assert.equal(afterDirect['s-main'].session_id, 'sess-xyz-789');
+    assert.equal(afterDirect['s-main'].running, true);
+    assert.equal(afterDirect['s-main'].customField, 'keep-intact');
+
+    // 2. KeepAliveManager auto-renewal test
+    await store.saveAccount(
+      {
+        id: 'acct-renew',
+        label: 'Renew Acct',
+        email: 'renew@example.com',
+        source: 'imported',
+        legacySessionsPath: sessPath,
+        createdAt: new Date().toISOString(),
+      },
+      { refreshToken: 'rt-renew', clientId: 'cid', clientSecret: 'csec' }
+    );
+    await store.registerReadyCard({
+      endpoint: 'ep-renew-1',
+      sessionName: 's-main',
+      accountId: 'acct-renew',
+      accelerator: 'L4',
+      machineShape: 'High-RAM',
+      vramGb: 24,
+    });
+    await store.claimReadyCard('ep-renew-1', 'agent-renew');
+
+    let fakeNow = Date.UTC(2026, 11, 2, 12, 0, 0);
+    let failRefresh = false;
+    const refreshCalls = [];
+
+    const mockApi = {
+      async sendKeepAlive() {
+        return { ok: true, status: 200 };
+      },
+      async refreshRuntimeProxyToken(accountId, endpoint) {
+        refreshCalls.push({ accountId, endpoint, at: fakeNow });
+        if (failRefresh) {
+          throw new Error('upstream 503 temporary');
+        }
+        return {
+          endpoint,
+          accountId,
+          accelerator: 'L4',
+          machineShape: 1,
+          proxyUrl: `https://renewed-${refreshCalls.length}.colab.dev`,
+          proxyToken: `tok-bg-${refreshCalls.length}`,
+          tokenExpiresInSeconds: 3600,
+          refreshedAt: new Date(fakeNow).toISOString(),
+        };
+      },
+    };
+
+    const mgr = new KeepAliveManager(store, mockApi, {
+      tickIntervalMs: 60_000,
+      intervalMs: 60_000,
+      tokenRefreshLeadMs: 15 * 60_000,
+      tokenRefreshMinRetryMs: 5 * 60_000,
+      now: () => fakeNow,
+    });
+
+    // Track with 60m TTL, plus a ghost that must be exempt
+    mgr.syncAccountRuntimes(
+      'acct-renew',
+      [
+        {
+          endpoint: 'ep-renew-1',
+          accountId: 'acct-renew',
+          isGhost: false,
+          tokenExpiresInSeconds: 3600,
+        },
+        {
+          endpoint: 'ep-ghost-exempt',
+          accountId: 'acct-renew',
+          isGhost: true,
+          tokenExpiresInSeconds: 600,
+        },
+      ],
+      true
+    );
+
+    await mgr.tick();
+    assert.equal(refreshCalls.length, 0, 'must NOT refresh when >15m remains and must skip ghost');
+
+    // Regression check: repeated syncAccountRuntimes (30s dashboard polls reporting fresh 3600s) MUST NOT reset existing tokenExpiresAtMs
+    fakeNow += 46 * 60_000; // +46m -> only 14m remaining from initial 60m TTL
+    mgr.syncAccountRuntimes(
+      'acct-renew',
+      [
+        {
+          endpoint: 'ep-renew-1',
+          accountId: 'acct-renew',
+          isGhost: false,
+          tokenExpiresInSeconds: 3600,
+        },
+      ],
+      true
+    );
+    await mgr.tick();
+    assert.equal(
+      refreshCalls.length,
+      1,
+      'must refresh inside 15m lead window even after repeated syncAccountRuntimes poll calls'
+    );
+    assert.ok(mgr.getStatus('ep-renew-1')?.lastTokenRefreshAt, 'lastTokenRefreshAt must be set after refresh');
+
+    const afterBg = JSON.parse(fs.readFileSync(sessPath, 'utf8'));
+    assert.equal(afterBg['s-main'].token, 'tok-bg-1');
+    assert.equal(afterBg['s-main'].url, 'https://renewed-1.colab.dev');
+    assert.equal(afterBg['s-main'].kernel_id, 'kern-abc-123');
+    assert.equal(afterBg['s-main'].session_id, 'sess-xyz-789');
+    assert.equal(afterBg['s-main'].running, true);
+
+    // Next refresh failure triggers 5m retry backoff
+    failRefresh = true;
+    fakeNow += 46 * 60_000;
+    await mgr.tick();
+    assert.equal(refreshCalls.length, 2);
+
+    fakeNow += 2 * 60_000; // < 5m min retry backoff
+    await mgr.tick();
+    assert.equal(refreshCalls.length, 2, 'must wait tokenRefreshMinRetryMs (5m) before retrying');
+
+    failRefresh = false;
+    fakeNow += 3 * 60_000; // 5m elapsed -> retries and succeeds
+    await mgr.tick();
+    assert.equal(refreshCalls.length, 3);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });

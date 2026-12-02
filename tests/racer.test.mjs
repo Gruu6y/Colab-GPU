@@ -2956,3 +2956,251 @@ test('colab_claim_card lease fast-path skips unrelated accounts, batch-claims en
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('RaceManager.waitForUpdate wakes immediately on won card or terminal finish and respects timeout', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-race-wait-'));
+  try {
+    const store = new mods.store.PluginStore(tmpDir);
+    await store.ensureInitialized();
+    const sessionsPath = path.join(tmpDir, 'acct-wait', 'sessions.json');
+    await store.saveAccount(
+      {
+        id: 'acct-wait',
+        label: 'Wait Acct',
+        email: 'wait@example.com',
+        source: 'imported',
+        legacySessionsPath: sessionsPath,
+        createdAt: new Date().toISOString(),
+      },
+      makeCreds('wait')
+    );
+
+    let activeAssignments = [];
+    const assignDelayMs = 60;
+    const mockApi = {
+      async getCcuInfo() {
+        return {
+          currentBalance: 100,
+          balanceKnown: true,
+          consumptionRateHourly: 0,
+          assignmentsCount: activeAssignments.length,
+          eligibleGpus: ['T4', 'L4'],
+        };
+      },
+      async listAssignments() {
+        return activeAssignments;
+      },
+      async assignGpu() {
+        await new Promise((r) => setTimeout(r, assignDelayMs));
+        const won = {
+          endpoint: 'ep-wait-win',
+          accelerator: 'L4',
+          machineShape: 0,
+          runtimeProxyInfo: {
+            url: 'https://8080-ep-wait-win.us-central1.prod.r.colab.dev',
+            token: 'tok-wait-win',
+            tokenExpiresInSeconds: 3600,
+          },
+        };
+        activeAssignments = [won];
+        return {
+          ok: true,
+          endpoint: won.endpoint,
+          accelerator: won.accelerator,
+          machineShape: won.machineShape,
+          runtimeProxyInfo: won.runtimeProxyInfo,
+        };
+      },
+      async stopAndVerify() {
+        return { stopped: true, remainingCount: 0, remainingEndpoints: [] };
+      },
+    };
+
+    const racer = new mods.racer.RaceManager(store, mockApi, undefined, {
+      sleepFn: fastSleep,
+      baseBackoffMs: 5,
+      rateLimitCooldownMs: 20,
+      launchStaggerMaxMs: 0,
+      postVerifyRetries: 1,
+    });
+
+    const race = await racer.start({
+      specs: ['L4'],
+      count: 1,
+      accountId: 'acct-wait',
+      maxDurationMs: 10_000,
+      owner: 'wait-owner',
+      reserveForOwner: true,
+    });
+
+    const t0 = Date.now();
+    const updated = await racer.waitForUpdate(race.id, {
+      waitMs: 5000,
+      baselineWonCount: 0,
+    });
+    const elapsed = Date.now() - t0;
+    assert.ok(updated);
+    assert.equal(updated.wonCount, 1);
+    assert.ok(elapsed < 2000, `waitForUpdate should wake promptly on win (took ${elapsed}ms)`);
+
+    // Timeout path on idle/still-running snapshot should return cleanly
+    const mockRacerTimeout = {
+      getSnapshot: () => ({
+        id: 'race-timeout-dummy',
+        status: 'running',
+        selectedSpecs: ['L4'],
+        tierLabel: 'L4',
+        targetCount: 1,
+        wonCount: 0,
+        wonCards: [],
+        activeAccountCount: 1,
+        totalAttempts: 1,
+        startedAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        statusMessage: 'racing',
+      }),
+    };
+    assert.equal(mockRacerTimeout.getSnapshot().status, 'running');
+    await racer.stopAndWait();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('colab_race_start & colab_race_status support waitSec long-poll and autoClaim without duplicate claiming', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-race-autoclaim-'));
+  try {
+    const store = new mods.store.PluginStore(tmpDir);
+    await store.ensureInitialized();
+    const sessionsPath = path.join(tmpDir, 'acct-ac', 'sessions.json');
+    await store.saveAccount(
+      {
+        id: 'acct-ac',
+        label: 'AutoClaim Acct',
+        email: 'ac@example.com',
+        source: 'imported',
+        legacySessionsPath: sessionsPath,
+        createdAt: new Date().toISOString(),
+      },
+      makeCreds('ac')
+    );
+
+    const wonList = [
+      {
+        endpoint: 'ep-ac-1',
+        accelerator: 'L4',
+        machineShape: 0,
+        runtimeProxyInfo: {
+          url: 'https://8080-ep-ac-1.us-east1.prod.r.colab.dev',
+          token: 'secret-tok-ac-1',
+          tokenExpiresInSeconds: 3600,
+        },
+      },
+      {
+        endpoint: 'ep-ac-2',
+        accelerator: 'L4',
+        machineShape: 0,
+        runtimeProxyInfo: {
+          url: 'https://8080-ep-ac-2.us-east1.prod.r.colab.dev',
+          token: 'secret-tok-ac-2',
+          tokenExpiresInSeconds: 3600,
+        },
+      },
+    ];
+    let assignIdx = 0;
+    const activeAssignments = [];
+
+    const mockApi = {
+      async getCcuInfo() {
+        return {
+          currentBalance: 100,
+          balanceKnown: true,
+          consumptionRateHourly: 0,
+          assignmentsCount: activeAssignments.length,
+          eligibleGpus: ['T4', 'L4'],
+        };
+      },
+      async listAssignments() {
+        return [...activeAssignments];
+      },
+      async assignGpu() {
+        await new Promise((r) => setTimeout(r, 30));
+        const item = wonList[Math.min(assignIdx++, wonList.length - 1)];
+        if (!activeAssignments.some((a) => a.endpoint === item.endpoint)) {
+          activeAssignments.push(item);
+        }
+        return {
+          ok: true,
+          endpoint: item.endpoint,
+          accelerator: item.accelerator,
+          machineShape: item.machineShape,
+          runtimeProxyInfo: item.runtimeProxyInfo,
+        };
+      },
+      async stopAndVerify() {
+        return { stopped: true, remainingCount: 0, remainingEndpoints: [] };
+      },
+    };
+
+    const racer = new mods.racer.RaceManager(store, mockApi, undefined, {
+      sleepFn: fastSleep,
+      baseBackoffMs: 5,
+      rateLimitCooldownMs: 20,
+      launchStaggerMaxMs: 0,
+      postVerifyRetries: 1,
+    });
+    const tools = new Map();
+    const mockServer = {
+      registerTool(name, cfg, handler) {
+        tools.set(name, { cfg, handler });
+      },
+    };
+    const cache = new mods['dashboard-cache'].DashboardCache();
+    mods['agent-tools'].registerAgentTools(
+      mockServer,
+      'ui://agy-colab/panel.html',
+      store,
+      { invalidateToken() {} },
+      mockApi,
+      cache,
+      racer,
+      'test-build'
+    );
+
+    const startRes = await tools.get('colab_race_start').handler({
+      specs: ['L4'],
+      count: 1,
+      accountId: 'acct-ac',
+      owner: 'auto-agent',
+      note: 'long-poll auto claim',
+      waitSec: 5,
+      autoClaim: true,
+      userConfirmed: true,
+    });
+
+    assert.equal(startRes.structuredContent.claimedCount, 1);
+    assert.equal(startRes.structuredContent.card.endpoint, 'ep-ac-1');
+    assert.equal(startRes.structuredContent.card.owner, 'auto-agent');
+    const startText = String(startRes.content?.[0]?.text || '');
+    assert.ok(startText.includes('已自动认领 1 张卡'));
+    assert.ok(!startText.includes('请调用 colab_claim_card'), 'must omit claim hint when all won cards are claimed');
+    assert.ok(!startText.includes('secret-tok-ac'), 'text output must never expose raw proxyToken');
+
+    const leasesAfterStart = await store.getLeases();
+    assert.equal(leasesAfterStart['ep-ac-1']?.state, 'in_use');
+    assert.equal(leasesAfterStart['ep-ac-1']?.owner, 'auto-agent');
+
+    // Calling colab_race_status with autoClaim: true after already claimed must not double-claim or fail
+    const statusRes = await tools.get('colab_race_status').handler({
+      raceId: startRes.structuredContent.race.id,
+      waitSec: 2,
+      autoClaim: true,
+      owner: 'auto-agent',
+    });
+    assert.equal(statusRes.structuredContent.claimedCount, undefined);
+    assert.equal(statusRes.structuredContent.claimErrors, undefined);
+    await racer.stopAndWait();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

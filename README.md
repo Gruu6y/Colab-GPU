@@ -14,7 +14,7 @@ Sub-Second API GPU Racing · Direct Colab API + OAuth2 PKCE · Multi-Exit Proxy 
 
 <p>
   <a href="https://github.com/Gruu6y/Colab-GPU/releases"><img src="https://img.shields.io/github/v/release/Gruu6y/Colab-GPU?style=flat-square&color=3186ff&label=Release" alt="Latest Release" /></a>
-  <img src="https://img.shields.io/badge/Version-1.3.0-0f172a?style=flat-square" alt="Version 1.3.0" />
+  <img src="https://img.shields.io/badge/Version-1.3.1-0f172a?style=flat-square" alt="Version 1.3.1" />
   <img src="https://img.shields.io/badge/Grab%20Speed-Fastest%20on%20GitHub%20(Sub--Second%20API%20Race)-ef4444?style=flat-square" alt="Fastest GPU Grabbing Speed on GitHub" />
   <img src="https://img.shields.io/badge/Protocol-Colab%20API%20%2B%20OAuth2%20PKCE-f59e0b?style=flat-square" alt="Colab API + OAuth2 PKCE" />
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-1e293b?style=flat-square" alt="Platform" />

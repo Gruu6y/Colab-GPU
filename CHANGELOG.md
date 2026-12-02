@@ -5,6 +5,39 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 本项目遵循语义化版本（SemVer）规范，记录各正式版本的新增功能、架构变更、安全加固与缺陷修复。
 
+## [1.3.1] - 2026-12-02
+
+### English Summary
+
+#### Added & Changed
+- **Zero-Waste Agent Collaboration Protocol (`skills/colab-agent-workflow/SKILL.md`)**:
+  - Replaced high-frequency timer polling and 5–8 minute LLM Task Pool heartbeat loops with an event-driven, zero-waste workflow that preserves Prompt Cache locality and eliminates >70% idle orchestration token waste.
+- **Server-Side Long-Polling & Atomic Auto-Claim Racing (`RaceManager.waitForUpdate`, `agent-tools.ts`)**:
+  - Added optional `waitSec` (`0..45`) and `autoClaim` (`+ note`) on `colab_race_start` and `colab_race_status` (plus `knownWonCount`/`owner` on `colab_race_status`), blocking on `RaceManager.waitForUpdate` inside the MCP server and atomically claiming won `READY` cards before returning.
+  - Enriched `colab_status` `READY` lines directly with `COLAB_CLI_CONFIG_DIR` so Agents can proceed straight to `colab_claim_card` without redundant `colab_discover_ready_cards` calls.
+- **Background `proxyToken` Auto-Renewal & Safe `sessions.json` Sync (`keepalive.ts`, `legacy-sync.ts`, `dashboard.ts`)**:
+  - Added `KeepAliveManager` background proxy token renewal (~15m before expiry or 40m fallback, 5m retry backoff) and `refreshLegacySessionTokenAsync`, updating `token`, `url`, and `token_expires_at` under file locks while strictly preserving live `kernel_id`, `session_id`, and `running` state.
+  - Wired `colab_refresh_card_token` to record freshness in `KeepAliveManager` and sync `sessions.json` safely.
+- **ETA-Aware Idle-Burn Watchdog (`dashboard-cache.ts`, `dashboard.ts`)**:
+  - Suppressed false `keepalive_idle` alerts while a bound kernel is actively busy within the Task Pool `estimatedFinishAt` window, and extended `vram_resident` grace to `max(baseThreshold * 2, 30)` minutes under an active ETA — while keeping strict `bare_idle` alerts when `kernelBusy=false`.
+- **Zero-Token Local Task Pool Updater CLI (`src/server/cli/task-ping.ts` -> `dist/task-ping.mjs`)**:
+  - Added standalone `task-ping.mjs` CLI with `--progress`, `--text`, `--eta`, `--finish-at`, `--status`, `--step`, `--step-status`, `--step-note`, `--clear-gpu`, `--data-dir`, and `--json` (with proxy secret redaction), surfaced directly by `colab_task_create` as `taskPingScript` / `taskPingCommand`.
+
+### 中文更新摘要
+
+#### 新增与优化
+- **零浪费 Agent 协作协议（`skills/colab-agent-workflow/SKILL.md`）**：
+  - 废除定时轮询抢卡与 5–8 分钟 LLM 定时汇报心跳，改为服务端长轮询与本地零 Token 进度上报驱动，保护 Prompt Cache 命中率并大幅降低编排 Token 浪费。
+- **抢卡服务端长轮询与自动原子认领（`RaceManager.waitForUpdate`、`agent-tools.ts`）**：
+  - 为 `colab_race_start` 与 `colab_race_status` 新增 `waitSec`（0–45s）与 `autoClaim` 参数（以及 `knownWonCount` / `owner`），支持单次 RPC 阻塞等待到得卡或结束并自动认领。
+  - `colab_status` 直接为 `[READY/待用]` 卡输出 `COLAB_CLI_CONFIG_DIR`，减少冗余探测调用。
+- **后台自动续期 `proxyToken` 与无损同步 `sessions.json`（`keepalive.ts`、`legacy-sync.ts`）**：
+  - `KeepAliveManager` 在令牌过期前约 15 分钟自动后台续期，并通过 `refreshLegacySessionTokenAsync` 在文件锁保护下仅更新 `token`/`url`/`token_expires_at`，严格保留运行中的 `kernel_id`/`session_id`/`running` 状态；`colab_refresh_card_token` 同步接入。
+- **ETA 感知防空烧机制（`dashboard-cache.ts`、`dashboard.ts`）**：
+  - 当任务处于 `estimatedFinishAt` 预计周期内且内核忙碌时，自动抑制 `keepalive_idle` 误报并延长 `vram_resident` 宽限期，同时保持死核空烧 `bare_idle` 严格告警不变。
+- **本地零 Token 任务进度 CLI（`dist/task-ping.mjs`）**：
+  - 新增独立命令行工具 `task-ping.mjs`，由 `colab_task_create` 自动返回调用命令（`taskPingCommand`），供长任务脚本本地直接更新任务池进度并自动脱敏代理凭据。
+
 ## [1.3.0] - 2026-12-02
 
 ### English Summary

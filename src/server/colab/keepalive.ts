@@ -1,6 +1,12 @@
 import { scrubProxyCredentialsFromText } from '../net/proxy-pool.js';
+import {
+  readLegacySessionMap,
+  refreshLegacySessionTokenAsync,
+  type LegacySessionRecord,
+} from '../state/legacy-sync.js';
 import type { PluginStore } from '../state/store.js';
 import type { ColabApiClient, KeepAlivePingResult } from './api.js';
+import { formatShapeLabel } from './runtime.js';
 
 export const KEEP_ALIVE_INTERVAL_MS = 60_000;
 export const KEEP_ALIVE_TICK_MS = 10_000;
@@ -8,6 +14,9 @@ export const KEEP_ALIVE_BACKOFF_INTERVAL_MS = 120_000;
 export const KEEP_ALIVE_AUTH_BACKOFF_MS = 5 * 60_000;
 export const KEEP_ALIVE_NOT_FOUND_LIMIT = 2;
 export const KEEP_ALIVE_MAX_CONCURRENCY = 4;
+export const TOKEN_REFRESH_LEAD_MS = 15 * 60_000;
+export const TOKEN_REFRESH_FALLBACK_INTERVAL_MS = 40 * 60_000;
+export const TOKEN_REFRESH_MIN_RETRY_MS = 5 * 60_000;
 
 /**
  * Resolve effective keep-alive state from explicit per-endpoint override,
@@ -28,6 +37,7 @@ export interface ObservedKeepAliveRuntime {
   accountId: string;
   isGhost: boolean;
   leaseKeepAlive?: boolean;
+  tokenExpiresInSeconds?: number;
 }
 
 export interface RuntimeKeepAliveStatus {
@@ -36,6 +46,7 @@ export interface RuntimeKeepAliveStatus {
   lastHeartbeatSecAgo: number | null;
   lastError: string | null;
   consecutiveFailures: number;
+  lastTokenRefreshAt?: string | null;
 }
 
 export interface KeepAliveManagerOptions {
@@ -45,6 +56,9 @@ export interface KeepAliveManagerOptions {
   authBackoffIntervalMs?: number;
   notFoundLimit?: number;
   maxConcurrency?: number;
+  tokenRefreshLeadMs?: number;
+  tokenRefreshFallbackIntervalMs?: number;
+  tokenRefreshMinRetryMs?: number;
   now?: () => number;
 }
 
@@ -61,6 +75,11 @@ interface TrackedEntry {
   consecutiveFailures: number;
   consecutiveNotFound: number;
   authError: boolean;
+  tokenExpiresAtMs: number | null;
+  trackedSinceMs: number;
+  lastTokenRefreshAttemptAtMs: number | null;
+  lastTokenRefreshSuccessAtMs: number | null;
+  tokenRefreshInFlight: boolean;
 }
 
 function isAuthFailureMessage(msg?: string): boolean {
@@ -92,6 +111,9 @@ export class KeepAliveManager {
   private readonly authBackoffIntervalMs: number;
   private readonly notFoundLimit: number;
   private readonly maxConcurrency: number;
+  private readonly tokenRefreshLeadMs: number;
+  private readonly tokenRefreshFallbackIntervalMs: number;
+  private readonly tokenRefreshMinRetryMs: number;
   private readonly now: () => number;
 
   private readonly entries = new Map<string, TrackedEntry>();
@@ -112,7 +134,61 @@ export class KeepAliveManager {
     );
     this.notFoundLimit = Math.max(1, options.notFoundLimit ?? KEEP_ALIVE_NOT_FOUND_LIMIT);
     this.maxConcurrency = Math.max(1, options.maxConcurrency ?? KEEP_ALIVE_MAX_CONCURRENCY);
+    this.tokenRefreshLeadMs = Math.max(60_000, options.tokenRefreshLeadMs ?? TOKEN_REFRESH_LEAD_MS);
+    this.tokenRefreshFallbackIntervalMs = Math.max(
+      this.tokenRefreshLeadMs,
+      options.tokenRefreshFallbackIntervalMs ?? TOKEN_REFRESH_FALLBACK_INTERVAL_MS
+    );
+    this.tokenRefreshMinRetryMs = Math.max(1_000, options.tokenRefreshMinRetryMs ?? TOKEN_REFRESH_MIN_RETRY_MS);
     this.now = options.now ?? (() => Date.now());
+  }
+
+  private resolveExpiresAtMs(tokenExpiresInSeconds: number | undefined, nowMs: number): number | null {
+    if (typeof tokenExpiresInSeconds === 'number' && Number.isFinite(tokenExpiresInSeconds) && tokenExpiresInSeconds > 0) {
+      return nowMs + tokenExpiresInSeconds * 1000;
+    }
+    return null;
+  }
+
+  private createEntry(params: {
+    endpoint: string;
+    accountId: string;
+    isGhost: boolean;
+    leaseKeepAlive?: boolean;
+    enabled: boolean;
+    tokenExpiresAtMs: number | null;
+    nowMs: number;
+  }): TrackedEntry {
+    return {
+      endpoint: params.endpoint,
+      accountId: params.accountId,
+      isGhost: params.isGhost,
+      leaseKeepAlive: params.leaseKeepAlive,
+      enabled: params.enabled,
+      inFlight: false,
+      lastAttemptAtMs: null,
+      lastSuccessAtMs: null,
+      lastError: null,
+      consecutiveFailures: 0,
+      consecutiveNotFound: 0,
+      authError: false,
+      tokenExpiresAtMs: params.tokenExpiresAtMs,
+      trackedSinceMs: params.nowMs,
+      lastTokenRefreshAttemptAtMs: null,
+      lastTokenRefreshSuccessAtMs: null,
+      tokenRefreshInFlight: false,
+    };
+  }
+
+  recordTokenFreshness(endpoint: string, tokenExpiresInSeconds?: number): void {
+    const entry = this.entries.get(endpoint.trim());
+    if (!entry) return;
+    const nowMs = this.now();
+    entry.lastTokenRefreshSuccessAtMs = nowMs;
+    const nextExp = this.resolveExpiresAtMs(tokenExpiresInSeconds, nowMs);
+    if (nextExp !== null) {
+      entry.tokenExpiresAtMs = nextExp;
+    }
   }
 
   start(): void {
@@ -146,31 +222,50 @@ export class KeepAliveManager {
         this.store.listAccounts(),
       ]);
       this.defaultKeepAlive = config.defaultKeepAlive;
-      const activeAccountIds = new Set(accounts.filter((a) => !a.frozen).map((a) => a.id));
+      const activeAccountById = new Map(accounts.filter((a) => !a.frozen).map((a) => [a.id, a]));
+      const legacyMapCache = new Map<string, Record<string, LegacySessionRecord>>();
+      const nowMs = this.now();
 
       for (const [endpoint, lease] of Object.entries(leases)) {
         const accountId = lease?.accountId?.trim();
-        if (!accountId || !activeAccountIds.has(accountId) || this.entries.has(endpoint)) continue;
+        if (!accountId || this.entries.has(endpoint)) continue;
+        const meta = activeAccountById.get(accountId);
+        if (!meta) continue;
         const isGhost = !Boolean(lease.state || lease.sessionName || lease.owner);
         const enabled = resolveEffectiveKeepAlive({
           isGhost,
           leaseKeepAlive: lease.keepAliveEnabled,
           defaultKeepAlive: this.defaultKeepAlive,
         });
-        this.entries.set(endpoint, {
+
+        let tokenExpiresAtMs: number | null = null;
+        if (meta.legacySessionsPath) {
+          let legacyMap = legacyMapCache.get(accountId);
+          if (!legacyMap) {
+            legacyMap = readLegacySessionMap(meta.legacySessionsPath);
+            legacyMapCache.set(accountId, legacyMap);
+          }
+          const expIso = legacyMap[endpoint]?.token_expires_at;
+          if (expIso) {
+            const parsed = Date.parse(expIso);
+            if (Number.isFinite(parsed)) {
+              tokenExpiresAtMs = parsed;
+            }
+          }
+        }
+
+        this.entries.set(
           endpoint,
-          accountId,
-          isGhost,
-          leaseKeepAlive: lease.keepAliveEnabled,
-          enabled,
-          inFlight: false,
-          lastAttemptAtMs: null,
-          lastSuccessAtMs: null,
-          lastError: null,
-          consecutiveFailures: 0,
-          consecutiveNotFound: 0,
-          authError: false,
-        });
+          this.createEntry({
+            endpoint,
+            accountId,
+            isGhost,
+            leaseKeepAlive: lease.keepAliveEnabled,
+            enabled,
+            tokenExpiresAtMs,
+            nowMs,
+          })
+        );
       }
 
       if (this.started) {
@@ -188,6 +283,7 @@ export class KeepAliveManager {
   ): void {
     this.defaultKeepAlive = defaultKeepAlive;
     const activeSet = new Set(runtimes.map((r) => r.endpoint));
+    const nowMs = this.now();
 
     for (const [endpoint, entry] of this.entries.entries()) {
       if (entry.accountId === accountId && !activeSet.has(endpoint)) {
@@ -201,6 +297,7 @@ export class KeepAliveManager {
         leaseKeepAlive: rt.leaseKeepAlive,
         defaultKeepAlive,
       });
+      const nextExpiresAtMs = this.resolveExpiresAtMs(rt.tokenExpiresInSeconds, nowMs);
       const existing = this.entries.get(rt.endpoint);
       if (existing) {
         const wasDisabled = !existing.enabled;
@@ -209,6 +306,9 @@ export class KeepAliveManager {
         existing.leaseKeepAlive = rt.leaseKeepAlive;
         existing.enabled = nextEnabled;
         existing.consecutiveNotFound = 0;
+        if (existing.tokenExpiresAtMs === null && nextExpiresAtMs !== null) {
+          existing.tokenExpiresAtMs = nextExpiresAtMs;
+        }
 
         if (nextEnabled && (wasDisabled || existing.lastAttemptAtMs === null)) {
           if (wasDisabled) {
@@ -221,20 +321,18 @@ export class KeepAliveManager {
           }
         }
       } else {
-        this.entries.set(rt.endpoint, {
-          endpoint: rt.endpoint,
-          accountId: rt.accountId,
-          isGhost: rt.isGhost,
-          leaseKeepAlive: rt.leaseKeepAlive,
-          enabled: nextEnabled,
-          inFlight: false,
-          lastAttemptAtMs: null,
-          lastSuccessAtMs: null,
-          lastError: null,
-          consecutiveFailures: 0,
-          consecutiveNotFound: 0,
-          authError: false,
-        });
+        this.entries.set(
+          rt.endpoint,
+          this.createEntry({
+            endpoint: rt.endpoint,
+            accountId: rt.accountId,
+            isGhost: rt.isGhost,
+            leaseKeepAlive: rt.leaseKeepAlive,
+            enabled: nextEnabled,
+            tokenExpiresAtMs: nextExpiresAtMs,
+            nowMs,
+          })
+        );
         if (nextEnabled && this.started) {
           void this.pingEndpoint(rt.endpoint);
         }
@@ -247,6 +345,7 @@ export class KeepAliveManager {
     accountId: string;
     isGhost: boolean;
     leaseKeepAlive?: boolean;
+    tokenExpiresInSeconds?: number;
   }): Promise<void> {
     let defaultKeepAlive = this.defaultKeepAlive;
     try {
@@ -257,11 +356,13 @@ export class KeepAliveManager {
       // fall back to cached defaultKeepAlive
     }
 
+    const nowMs = this.now();
     const nextEnabled = resolveEffectiveKeepAlive({
       isGhost: params.isGhost,
       leaseKeepAlive: params.leaseKeepAlive,
       defaultKeepAlive,
     });
+    const nextExpiresAtMs = this.resolveExpiresAtMs(params.tokenExpiresInSeconds, nowMs);
     const existing = this.entries.get(params.endpoint);
     if (existing) {
       const wasDisabled = !existing.enabled;
@@ -270,6 +371,9 @@ export class KeepAliveManager {
       existing.leaseKeepAlive = params.leaseKeepAlive;
       existing.enabled = nextEnabled;
       existing.consecutiveNotFound = 0;
+      if (nextExpiresAtMs !== null) {
+        existing.tokenExpiresAtMs = nextExpiresAtMs;
+      }
       if (nextEnabled && (wasDisabled || existing.lastAttemptAtMs === null)) {
         if (wasDisabled) {
           existing.lastError = null;
@@ -283,20 +387,18 @@ export class KeepAliveManager {
       return;
     }
 
-    this.entries.set(params.endpoint, {
-      endpoint: params.endpoint,
-      accountId: params.accountId,
-      isGhost: params.isGhost,
-      leaseKeepAlive: params.leaseKeepAlive,
-      enabled: nextEnabled,
-      inFlight: false,
-      lastAttemptAtMs: null,
-      lastSuccessAtMs: null,
-      lastError: null,
-      consecutiveFailures: 0,
-      consecutiveNotFound: 0,
-      authError: false,
-    });
+    this.entries.set(
+      params.endpoint,
+      this.createEntry({
+        endpoint: params.endpoint,
+        accountId: params.accountId,
+        isGhost: params.isGhost,
+        leaseKeepAlive: params.leaseKeepAlive,
+        enabled: nextEnabled,
+        tokenExpiresAtMs: nextExpiresAtMs,
+        nowMs,
+      })
+    );
     if (nextEnabled && this.started) {
       void this.pingEndpoint(params.endpoint);
     }
@@ -334,20 +436,18 @@ export class KeepAliveManager {
 
     if (!cleanAccount) return;
 
-    this.entries.set(cleanEndpoint, {
-      endpoint: cleanEndpoint,
-      accountId: cleanAccount,
-      isGhost: Boolean(options?.isGhost),
-      leaseKeepAlive: enabled,
-      enabled,
-      inFlight: false,
-      lastAttemptAtMs: null,
-      lastSuccessAtMs: null,
-      lastError: null,
-      consecutiveFailures: 0,
-      consecutiveNotFound: 0,
-      authError: false,
-    });
+    this.entries.set(
+      cleanEndpoint,
+      this.createEntry({
+        endpoint: cleanEndpoint,
+        accountId: cleanAccount,
+        isGhost: Boolean(options?.isGhost),
+        leaseKeepAlive: enabled,
+        enabled,
+        tokenExpiresAtMs: null,
+        nowMs: this.now(),
+      })
+    );
     if (enabled && this.started) {
       void this.pingEndpoint(cleanEndpoint);
     }
@@ -395,24 +495,110 @@ export class KeepAliveManager {
     return this.intervalMs;
   }
 
+  private isTokenRefreshDue(entry: TrackedEntry, nowMs: number): boolean {
+    if (typeof (this.api as Partial<ColabApiClient>).refreshRuntimeProxyToken !== 'function') {
+      return false;
+    }
+    if (entry.isGhost || !entry.enabled || entry.authError || entry.tokenRefreshInFlight) {
+      return false;
+    }
+    if (
+      entry.lastTokenRefreshAttemptAtMs !== null &&
+      nowMs - entry.lastTokenRefreshAttemptAtMs < this.tokenRefreshMinRetryMs
+    ) {
+      return false;
+    }
+    if (entry.tokenExpiresAtMs !== null) {
+      return entry.tokenExpiresAtMs - nowMs <= this.tokenRefreshLeadMs;
+    }
+    const anchorMs = entry.lastTokenRefreshSuccessAtMs ?? entry.trackedSinceMs;
+    return nowMs - anchorMs >= this.tokenRefreshFallbackIntervalMs;
+  }
+
+  private async refreshTokenForEndpoint(endpoint: string): Promise<void> {
+    if (typeof (this.api as Partial<ColabApiClient>).refreshRuntimeProxyToken !== 'function') {
+      return;
+    }
+    const entry = this.entries.get(endpoint);
+    if (!entry || entry.isGhost || !entry.enabled || entry.authError || entry.tokenRefreshInFlight) {
+      return;
+    }
+
+    entry.tokenRefreshInFlight = true;
+    entry.lastTokenRefreshAttemptAtMs = this.now();
+
+    try {
+      const refreshed = await this.api.refreshRuntimeProxyToken(entry.accountId, entry.endpoint);
+      const current = this.entries.get(endpoint);
+      if (!current || current !== entry || !refreshed) {
+        return;
+      }
+
+      const doneMs = this.now();
+      current.lastTokenRefreshSuccessAtMs = doneMs;
+      current.tokenExpiresAtMs =
+        refreshed.tokenExpiresInSeconds > 0
+          ? doneMs + refreshed.tokenExpiresInSeconds * 1000
+          : doneMs + 3600_000;
+
+      const meta = await this.store.getAccountMeta(entry.accountId).catch(() => null);
+      if (meta?.legacySessionsPath) {
+        const leases = await this.store.getLeases().catch(() => ({} as Record<string, { sessionName?: string; accelerator?: string; machineShape?: 'High-RAM' | 'Standard' }>));
+        const lease = leases[entry.endpoint];
+        await refreshLegacySessionTokenAsync(meta.legacySessionsPath, {
+          endpoint: refreshed.endpoint,
+          token: refreshed.proxyToken,
+          url: refreshed.proxyUrl,
+          tokenExpiresInSeconds: refreshed.tokenExpiresInSeconds,
+          sessionName: lease?.sessionName,
+          accelerator: refreshed.accelerator || lease?.accelerator,
+          machineShape:
+            refreshed.machineShape !== undefined
+              ? formatShapeLabel(refreshed.machineShape)
+              : lease?.machineShape,
+        }).catch(() => false);
+      }
+    } catch (err) {
+      const current = this.entries.get(endpoint);
+      if (current && current === entry) {
+        const msg = err instanceof Error ? err.message : String(err || '');
+        if (isAuthFailureMessage(msg)) {
+          current.authError = true;
+        }
+      }
+    } finally {
+      entry.tokenRefreshInFlight = false;
+    }
+  }
+
   async tick(): Promise<void> {
     const nowMs = this.now();
-    const dueEndpoints: string[] = [];
+    const tasks: Array<() => Promise<void>> = [];
     for (const entry of this.entries.values()) {
-      if (!entry.enabled || entry.inFlight) continue;
-      const interval = this.getDueIntervalMs(entry);
-      if (entry.lastAttemptAtMs === null || nowMs - entry.lastAttemptAtMs >= interval) {
-        dueEndpoints.push(entry.endpoint);
+      if (entry.enabled && !entry.inFlight) {
+        const interval = this.getDueIntervalMs(entry);
+        if (entry.lastAttemptAtMs === null || nowMs - entry.lastAttemptAtMs >= interval) {
+          const ep = entry.endpoint;
+          tasks.push(async () => {
+            await this.pingEndpoint(ep);
+          });
+        }
+      }
+      if (this.isTokenRefreshDue(entry, nowMs)) {
+        const ep = entry.endpoint;
+        tasks.push(async () => {
+          await this.refreshTokenForEndpoint(ep);
+        });
       }
     }
-    if (dueEndpoints.length === 0) return;
+    if (tasks.length === 0) return;
 
     let cursor = 0;
-    const workerCount = Math.min(this.maxConcurrency, dueEndpoints.length);
+    const workerCount = Math.min(this.maxConcurrency, tasks.length);
     const workers = Array.from({ length: workerCount }, async () => {
-      while (cursor < dueEndpoints.length) {
-        const ep = dueEndpoints[cursor++];
-        await this.pingEndpoint(ep);
+      while (cursor < tasks.length) {
+        const job = tasks[cursor++];
+        await job();
       }
     });
     await Promise.all(workers);
@@ -472,12 +658,17 @@ export class KeepAliveManager {
         : null;
     const lastHeartbeatAt =
       entry.lastSuccessAtMs !== null ? new Date(entry.lastSuccessAtMs).toISOString() : null;
+    const lastTokenRefreshAt =
+      entry.lastTokenRefreshSuccessAtMs !== null
+        ? new Date(entry.lastTokenRefreshSuccessAtMs).toISOString()
+        : null;
     return {
       enabled: entry.enabled,
       lastHeartbeatAt,
       lastHeartbeatSecAgo,
       lastError: entry.lastError,
       consecutiveFailures: entry.consecutiveFailures,
+      lastTokenRefreshAt,
     };
   }
 }
