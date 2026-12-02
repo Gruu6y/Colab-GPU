@@ -1,4 +1,10 @@
-import { fetch as undiciFetch, type RequestInit as UndiciRequestInit } from 'undici';
+import {
+  fetch as undiciFetch,
+  type BodyInit as UndiciBodyInit,
+  type Dispatcher,
+  type RequestInit as UndiciRequestInit,
+  type Response as UndiciResponse,
+} from 'undici';
 import {
   globalProxyPool,
   maskProxyUrl,
@@ -313,6 +319,165 @@ export async function httpRequest(url: string, opts: HttpOptions): Promise<HttpR
     } finally {
       clearTimeout(timeoutId);
       opts.signal?.removeEventListener('abort', onCallerAbort);
+    }
+  }
+}
+
+export interface HttpRawFetchOptions {
+  method?: string;
+  headers?: Record<string, string>;
+  body?: UndiciBodyInit;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  proxyConfig: ProxyRoutingConfig;
+  accountId?: string;
+  allowFailover?: boolean;
+  proxyPool?: ProxyPoolManager;
+  fetchFn?: typeof undiciFetch;
+}
+
+export interface HttpRawFetchResponse {
+  ok: boolean;
+  status: number;
+  statusText: string;
+  response: UndiciResponse;
+  proxyNodeId?: string;
+  cleanup: () => void;
+}
+
+/**
+ * Select the current active proxy dispatcher (if proxy routing is enabled) so callers like
+ * `undici.WebSocket` can share the exact same proxy pool & per-account stickiness.
+ */
+export function selectProxyDispatcher(
+  proxyConfig: ProxyRoutingConfig,
+  accountId?: string,
+  proxyPool?: ProxyPoolManager
+): { dispatcher: Dispatcher; nodeId: string } | null {
+  if (!proxyConfig.proxyEnabled) return null;
+  const pool = proxyPool ?? globalProxyPool;
+  const selected = pool.selectNode(proxyConfig, { accountId });
+  if (!selected) return null;
+  return { dispatcher: selected.dispatcher, nodeId: selected.node.id };
+}
+
+/**
+ * Streaming HTTP fetch routed through the configured ProxyPoolManager without pre-reading the body.
+ * Callers MUST invoke `result.cleanup()` after reading or discarding `result.response`.
+ */
+export async function httpFetchRaw(
+  url: string,
+  opts: HttpRawFetchOptions
+): Promise<HttpRawFetchResponse> {
+  const pool = opts.proxyPool ?? globalProxyPool;
+  const fetchImpl = opts.fetchFn ?? undiciFetch;
+  const timeoutMs = opts.timeoutMs ?? 60_000;
+  const allowFailover = opts.allowFailover ?? true;
+  const excludedNodeIds = new Set<string>();
+  let failoverUsed = false;
+
+  while (true) {
+    if (opts.signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+
+    const selected: SelectedProxyNode | null = opts.proxyConfig.proxyEnabled
+      ? pool.selectNode(opts.proxyConfig, {
+          accountId: opts.accountId,
+          excludeNodeIds: excludedNodeIds.size > 0 ? excludedNodeIds : undefined,
+        })
+      : null;
+
+    const poolSize = opts.proxyConfig.proxyEnabled
+      ? pool.getEnabledNodeCount(opts.proxyConfig)
+      : 0;
+
+    const localController = new AbortController();
+    let localTimedOut = false;
+    const timeoutId = setTimeout(() => {
+      localTimedOut = true;
+      localController.abort();
+    }, timeoutMs);
+    const onCallerAbort = () => localController.abort();
+    opts.signal?.addEventListener('abort', onCallerAbort, { once: true });
+
+    const cleanup = () => {
+      clearTimeout(timeoutId);
+      opts.signal?.removeEventListener('abort', onCallerAbort);
+    };
+
+    const init: UndiciRequestInit = {
+      method: opts.method ?? 'GET',
+      headers: opts.headers,
+      body: opts.body,
+      signal: localController.signal,
+      ...(selected ? { dispatcher: selected.dispatcher } : {}),
+    };
+
+    const startedAt = performance.now();
+    try {
+      const resp = await fetchImpl(url, init);
+      const latencyMs = Math.max(0, Math.round(performance.now() - startedAt));
+
+      if (selected) {
+        if (resp.status === 407) {
+          pool.recordFailure(selected.node.id, '代理认证失败 (HTTP 407)', false, {
+            poolSize,
+            immediateCooldown: true,
+          });
+          excludedNodeIds.add(selected.node.id);
+          if (
+            allowFailover &&
+            !failoverUsed &&
+            !opts.signal?.aborted &&
+            pool.hasHealthyAlternate(opts.proxyConfig, excludedNodeIds)
+          ) {
+            await resp.body?.cancel().catch(() => {});
+            cleanup();
+            failoverUsed = true;
+            continue;
+          }
+        } else if (resp.status === 429) {
+          pool.recordFailure(selected.node.id, 'HTTP 429 触发限流', true, { poolSize });
+        } else if (resp.status > 0 && resp.status < 500) {
+          pool.recordSuccess(selected.node.id, latencyMs);
+        }
+      }
+
+      return {
+        ok: resp.ok,
+        status: resp.status,
+        statusText: resp.statusText,
+        response: resp,
+        proxyNodeId: selected?.node.id,
+        cleanup,
+      };
+    } catch (err) {
+      cleanup();
+      const proxyAuth = isProxyAuthError(err);
+      const retryable = localTimedOut || (isRetryableNetworkError(err) && !opts.signal?.aborted);
+      if (selected && (retryable || proxyAuth)) {
+        pool.recordFailure(
+          selected.node.id,
+          formatReadableNetworkError(err),
+          false,
+          proxyAuth ? { poolSize, immediateCooldown: true } : { poolSize }
+        );
+        excludedNodeIds.add(selected.node.id);
+        if (
+          allowFailover &&
+          !failoverUsed &&
+          !opts.signal?.aborted &&
+          pool.hasHealthyAlternate(opts.proxyConfig, excludedNodeIds)
+        ) {
+          failoverUsed = true;
+          continue;
+        }
+      }
+      if (retryable || proxyAuth) {
+        throw new Error(formatReadableNetworkError(err));
+      }
+      throw err;
     }
   }
 }

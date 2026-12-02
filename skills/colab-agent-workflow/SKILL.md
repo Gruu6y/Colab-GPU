@@ -3,7 +3,7 @@ name: colab-agent-workflow
 description: Use this skill whenever an Agent works with Google Colab GPUs via the agy-colab MCP plugin — checking CU balances and READY runtimes in minimal turns, racing GPUs with server-side long-polling (waitSec + autoClaim) instead of timer polling, updating the Colab Task Pool via event-driven transitions and the zero-token task-ping.mjs CLI (no 5-8m LLM heartbeats), relying on background proxyToken auto-renewal, and releasing GPUs cleanly when finished.
 ---
 
-# Colab GPU Zero-Waste Agent Workflow (`agy-colab` v1.3.1+)
+# Colab GPU Zero-Waste Agent Workflow (`agy-colab` v1.3.2+)
 
 Follow this protocol whenever using `agy-colab` MCP tools (`colab_*`). Every step is designed to minimize LLM turns and token waste while keeping CU accounting, Task Pool tracking, and multi-session isolation strict.
 
@@ -53,12 +53,27 @@ If you need new GPUs:
 3. **Idle-burn watchdog awareness**:
    - While `kernelBusy` and `Date.now() <= estimatedFinishAt`, the watchdog suppresses false `keepalive_idle` alarms and extends `vram_resident` grace automatically. Update `--eta` if a task runs significantly longer than planned.
 
-## 4. Long-Running Proxy Tokens (>60 Minutes)
+## 4. Direct Data-Plane Execution & Zero-Leak Model Hub (`v1.3.2+`)
 
-- `KeepAliveManager` automatically refreshes `proxyToken` in the background (~15 minutes before expiry, with a 40-minute fallback) for active cards and updates `sessions.json` without overwriting `kernel_id`, `session_id`, or `running`.
-- **Do not schedule 45–50 minute LLM wakeups** just to renew tokens. Only call `colab_refresh_card_token({ endpoint })` manually if a remote execution call unexpectedly fails with `401`/`403` auth errors.
+You do **not** need external `colab-cli` to run code or pull weights on claimed GPUs:
 
-## 5. Completion & Clean GPU Release
+1. **MCP Execution & Files**:
+   - `colab_exec({ endpoint, code, mode: 'python' | 'shell', background?, timeoutSec?, cwd?, injectHf?, hfProfile? })`: Executes stateful Python on the primary kernel or bash commands on an isolated companion shell kernel. Pass `background: true` for long training/download jobs — launches detached under `/tmp/agy_jobs/<jobId>/` and returns immediately with `jobId` & `logPath`.
+   - `colab_exec_logs({ endpoint, jobId, tailLines?, offsetBytes?, waitSec?, kill? })`: Incremental or tailed log inspection with `waitSec` (`0..45`) server-side long-polling (no timer sleeps).
+   - `colab_files({ endpoint, action: 'ls'|'read'|'write'|'upload'|'download'|'delete'|'mkdir', remotePath, localPath?, content? })`: Bidirectional transfer and remote filesystem inspection.
+   - `colab_kernel({ endpoint, action: 'list'|'interrupt'|'restart'|'ensure'|'sync_hf', target?, hfProfile? })`: Kernel inspection/control or manual HuggingFace credential sync.
+2. **Zero-Token CLI (`colab-run.mjs`)**:
+   - Both `colab_status` and `colab_claim_card` surface `colabRunCommand` / `colabRunScriptPath`. Use `node "<dist/colab-run.mjs>" exec|logs|kill|upload --tar|download|ls|kernel|hf-pull` from shell/scripts when transferring folders (`--tar`), streaming live logs (`--follow`), or pulling weights at zero LLM token cost.
+3. **Zero-Leak HuggingFace Tokens**:
+   - **Never ask the user to paste an `hf_...` token into chat.** Direct them to open the Sidecar UI tab **`🤗 模型凭据` / `🤗 Model Hub`** to save and verify one or more named tokens in `hub-secrets.json`.
+   - When `autoInjectOnExec` is on (default), `colab_exec` and `colab-run.mjs` silently write `~/.cache/huggingface/token` (`0600`) and set `HF_TOKEN` inside the runtime without ever exposing the secret in MCP outputs. If the user stored multiple tokens, pass `hfProfile: "<label-or-id>"` by name only.
+
+## 5. Long-Running Proxy Tokens (>60 Minutes)
+
+- `KeepAliveManager` automatically refreshes `proxyToken` in the background (~15 minutes before expiry, with a 40-minute fallback) for active cards and updates both `runtime-sessions.json` and `sessions.json` without overwriting `kernel_id`, `session_id`, or `running`.
+- **Do not schedule 45–50 minute LLM wakeups** just to renew tokens. `RuntimeExecutor` auto-refreshes before expiry or on `401`/`403`; only call `colab_refresh_card_token({ endpoint })` manually if needed.
+
+## 6. Completion & Clean GPU Release
 
 1. Update the Task Pool to `done` (or `failed`), `progress: 100`, and clear GPU bindings (`assignedEndpoint: null, assignedEndpoints: null`) via `colab_task_update` (or `task-ping.mjs --status done --progress 100 --clear-gpu`).
 2. Release every claimed GPU promptly via `colab_release_card`:
@@ -66,10 +81,10 @@ If you need new GPUs:
    - `action: "ready"` — user has immediate follow-up work on the card.
    - Unclear -> ask concisely; idle billable GPUs must not sit unclaimed.
 
-## 6. Hard Safety Rules
+## 7. Hard Safety Rules
 
 - Never pass `userConfirmed: true` without explicit user agreement on GPU specs, count, and CU spend.
 - Never initiate `> 4` cards or `> 900s` races via Agent tools (user can use the sidecar panel via `colab_open_panel` if explicitly requested).
 - Never call `colab_race_stop` without `raceId`/`owner` when other sessions may be active.
-- Never write `refresh_token`, `client_secret`, `proxyToken`, or proxy URL credentials into Task Pool fields (`summary`, `statusText`, `steps[].note`) or chat output.
+- Never write `refresh_token`, `client_secret`, `proxyToken`, HuggingFace `hf_*` tokens, or proxy URL credentials into Task Pool fields (`summary`, `statusText`, `steps[].note`) or chat output.
 - Never fabricate GPU telemetry, VRAM numbers, or CU balances not returned by `colab_*` tools.

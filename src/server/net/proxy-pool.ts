@@ -252,6 +252,31 @@ export function scrubProxyCredentialsFromText(text: string): string {
   return text.replace(/(https?:\/\/)([^/\s?#]+)@/gi, '$1***@');
 }
 
+export function maskHfToken(token: string): string {
+  const clean = String(token || '').trim();
+  if (!clean) return '****';
+  if (clean.length <= 10) {
+    return `${clean.slice(0, 3)}****`;
+  }
+  return `${clean.slice(0, 6)}...${clean.slice(-4)}`;
+}
+
+export function scrubSecretsFromText(text: string, extraSecrets: readonly string[] = []): string {
+  if (!text) return text;
+  let out = scrubProxyCredentialsFromText(text);
+  // Mask Bearer / Colab proxy / HF / OAuth token-like patterns
+  out = out.replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1***');
+  out = out.replace(/\bhf_[A-Za-z0-9]{10,}\b/g, 'hf_***');
+  out = out.replace(/((?:HF_TOKEN|HUGGINGFACE_HUB_TOKEN|HUGGING_FACE_HUB_TOKEN|X-Colab-Runtime-Proxy-Token|proxyToken|refresh_token|client_secret|access_token)\s*[:=]\s*['"]?)([^\s'"`\\,;}{]{4,})/gi, '$1***');
+  for (const secret of extraSecrets) {
+    const trimmed = typeof secret === 'string' ? secret.trim() : '';
+    if (trimmed.length >= 6 && out.includes(trimmed)) {
+      out = out.split(trimmed).join('***');
+    }
+  }
+  return out;
+}
+
 function buildDefaultNodeName(normalizedUrl: string): string {
   try {
     const parsed = new URL(normalizedUrl);

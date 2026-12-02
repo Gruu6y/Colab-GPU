@@ -1,5 +1,5 @@
 export type UiMode = 'live';
-export type AppPage = 'pools' | 'tasks';
+export type AppPage = 'pools' | 'tasks' | 'hub';
 export type ThemeMode = 'light' | 'dark';
 
 export type GpuStrategy = 'worry_free' | 'economy';
@@ -163,6 +163,69 @@ export interface DashboardAlert {
   endpoint?: string;
 }
 
+export interface HfTokenPublicView {
+  id: string;
+  label: string;
+  maskedToken: string;
+  note?: string;
+  username?: string;
+  fullname?: string;
+  tokenType?: 'fine-grained' | 'read' | 'write' | 'unknown';
+  isDefault: boolean;
+  lastVerifiedAt?: string;
+  lastVerifyOk?: boolean;
+  lastVerifyError?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface HubInjectionSettings {
+  autoInjectOnExec: boolean;
+  hfHomeDir: string;
+  enableHfTransfer: boolean;
+  defaultMirrorEndpoint: string;
+}
+
+export interface HubPublicSummary {
+  totalTokens: number;
+  verifiedCount: number;
+  defaultTokenId?: string;
+  defaultTokenLabel?: string;
+  defaultUsername?: string;
+  autoInjectOnExec: boolean;
+  enableHfTransfer: boolean;
+  hfHomeDir: string;
+  defaultMirrorEndpoint: string;
+}
+
+export interface HubRuntimeSyncStatus {
+  endpoint: string;
+  sessionName: string;
+  accelerator: string;
+  accountId: string;
+  hfInjectedAt: string | null;
+  hfInjectedHash: string | null;
+  synced: boolean;
+}
+
+export interface HubPublicState {
+  tokens: HfTokenPublicView[];
+  settings: HubInjectionSettings;
+  summary: HubPublicSummary;
+  runtimeSyncs?: HubRuntimeSyncStatus[];
+}
+
+export interface HubSyncResultItem {
+  endpoint: string;
+  ok: boolean;
+  skipped?: boolean;
+  tokenLabel?: string;
+  username?: string;
+  hfHome?: string;
+  kernelId?: string;
+  error?: string;
+}
+
 export interface DashboardSnapshot {
   protocolVersion?: number;
   serverBuildId?: string;
@@ -174,6 +237,7 @@ export interface DashboardSnapshot {
   accounts: AccountView[];
   runtimes: RuntimeView[];
   tasks?: PoolTask[];
+  hubSummary?: HubPublicSummary;
   alerts: DashboardAlert[];
   totals: {
     totalBalance: number;

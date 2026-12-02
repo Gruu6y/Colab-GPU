@@ -20,6 +20,7 @@ import { readLegacySessionMap } from '../state/legacy-sync.js';
 import {
   getActiveTaskBoundEndpoints,
   type AccountMeta,
+  type HubPublicSummary,
   type LeaseEntry,
   type PluginConfig,
   type PluginStore,
@@ -129,6 +130,7 @@ export interface LiveDashboardSnapshot {
   accounts: AccountDashboardView[];
   runtimes: RuntimeDashboardView[];
   tasks: PoolTask[];
+  hubSummary?: HubPublicSummary;
   alerts: DashboardAlert[];
   totals: {
     totalBalance: number;
@@ -577,7 +579,10 @@ export async function buildLiveDashboard(
     };
   });
 
-  const rawTasks = await store.listTasks();
+  const [rawTasks, hubState] = await Promise.all([
+    store.listTasks(),
+    store.getHubPublicState(),
+  ]);
   const runtimesWithKeepAlive = options?.keepAlive
     ? base.runtimes.map((rt) => {
         const status = options.keepAlive!.getStatus(rt.endpoint);
@@ -603,5 +608,6 @@ export async function buildLiveDashboard(
       : {}),
     proxyPoolStatus: globalProxyPool.getSnapshot(base.config),
     tasks: enrichTasksWithRuntimes(rawTasks, runtimesWithKeepAlive),
+    hubSummary: hubState.summary,
   };
 }

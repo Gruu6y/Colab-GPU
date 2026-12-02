@@ -509,6 +509,7 @@ export function normalizeDashboardSnapshot(
     accounts,
     runtimes,
     tasks,
+    ...(raw?.hubSummary ? { hubSummary: raw.hubSummary } : {}),
     alerts,
     totals: {
       totalBalance: Math.round(totalBalance * 100) / 100,

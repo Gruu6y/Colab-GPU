@@ -4,6 +4,7 @@ import type {
   ActiveRaceState,
   AppPage,
   DashboardAlert,
+  HubPublicSummary,
   ProxyPoolSnapshot,
   ProxyPoolStrategy,
   UpdateCheckResult,
@@ -37,6 +38,7 @@ interface StatusBeaconProps {
   runningTaskCount: number;
   queuedTaskCount: number;
   totalTaskCount: number;
+  hubSummary?: HubPublicSummary | null;
   race: ActiveRaceState | null;
   races?: ActiveRaceState[];
   racerOpen?: boolean;
@@ -87,6 +89,7 @@ export const StatusBeacon: React.FC<StatusBeaconProps> = ({
   runningTaskCount,
   queuedTaskCount,
   totalTaskCount,
+  hubSummary = null,
   race,
   races,
   racerOpen = false,
@@ -396,6 +399,33 @@ export const StatusBeacon: React.FC<StatusBeaconProps> = ({
           >
             <span>{pick('📋 任务池', '📋 Task Pool')}</span>
             <span className={`badge ${tasksBadge.cls} tabular`}>{tasksBadge.text}</span>
+          </button>
+
+          <button
+            type="button"
+            className={`page-tab ${activePage === 'hub' ? 'active' : ''}`}
+            onClick={() => onChangePage('hub')}
+          >
+            <span>{pick('🤗 模型凭据', '🤗 Model Hub')}</span>
+            <span
+              className={`badge ${
+                !hubSummary || hubSummary.totalTokens === 0
+                  ? ''
+                  : hubSummary.verifiedCount > 0
+                    ? 'ok'
+                    : 'run'
+              } tabular`}
+            >
+              {!hubSummary || hubSummary.totalTokens === 0
+                ? pick('未配置', 'Empty')
+                : hubSummary.verifiedCount > 0
+                  ? isEn
+                    ? `${hubSummary.totalTokens} Token${hubSummary.totalTokens > 1 ? 's' : ''}`
+                    : `${hubSummary.totalTokens} 份`
+                  : isEn
+                    ? `${hubSummary.totalTokens} Unverified`
+                    : `${hubSummary.totalTokens} 待校验`}
+            </span>
           </button>
         </div>
       </nav>

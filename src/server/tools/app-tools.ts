@@ -4,7 +4,9 @@ import { z } from 'zod';
 import type { ColabApiClient, ListedAssignment } from '../colab/api.js';
 import type { AuthManager } from '../colab/auth.js';
 import type { KeepAliveManager } from '../colab/keepalive.js';
+import { verifyHfToken, type VerifyHfTokenResult } from '../colab/hub.js';
 import type { RaceJobSnapshot, RaceManager } from '../colab/racer.js';
+import type { RuntimeExecutor } from '../colab/runtime-exec.js';
 import { testProxyConnectivity } from '../net/http.js';
 import {
   globalProxyPool,
@@ -20,7 +22,7 @@ import {
   removeLegacySessionByEndpointAsync,
   scanLegacyAccounts,
 } from '../state/legacy-sync.js';
-import type { PluginStore } from '../state/store.js';
+import type { HfTokenPublicView, PluginStore } from '../state/store.js';
 import type { PluginUpdater } from '../updater/updater.js';
 import { buildLiveDashboard } from './dashboard.js';
 
@@ -70,7 +72,8 @@ export function registerAppOnlyTools(
   racer?: RaceManager,
   serverBuildId?: string,
   updater?: PluginUpdater,
-  keepAlive?: KeepAliveManager
+  keepAlive?: KeepAliveManager,
+  executor?: RuntimeExecutor
 ): void {
   const appMeta = {
     ui: {
@@ -613,6 +616,7 @@ export function registerAppOnlyTools(
       if (result.stopped) {
         keepAlive?.untrackEndpoint(args.endpoint);
         await store.removeLease(args.endpoint);
+        await store.removeRuntimeSession(args.endpoint);
         const meta = await store.getAccountMeta(args.accountId);
         if (meta?.legacySessionsPath) {
           await removeLegacySessionByEndpointAsync(meta.legacySessionsPath, args.endpoint);
@@ -1018,6 +1022,283 @@ export function registerAppOnlyTools(
       return {
         content: [{ type: 'text', text: result.message }],
         structuredContent: result as unknown as Record<string, unknown>,
+      };
+    }
+  );
+
+  // ---- HuggingFace Model Hub Credential Vault (UI-Only, Never Exposed to LLM) ----
+
+  const buildRuntimeSyncList = async () => {
+    const [sessions, leases] = await Promise.all([
+      store.listRuntimeSessions(),
+      store.getLeases(),
+    ]);
+    const endpoints = Array.from(new Set([...Object.keys(sessions), ...Object.keys(leases)]));
+    return endpoints.map((ep) => {
+      const s = sessions[ep];
+      const l = leases[ep];
+      return {
+        endpoint: ep,
+        sessionName: s?.sessionName || l?.sessionName || ep,
+        accelerator: s?.accelerator || l?.accelerator || 'GPU',
+        accountId: s?.accountId || l?.accountId || '',
+        hfInjectedAt: s?.hfInjectedAt || null,
+        hfInjectedHash: s?.hfInjectedHash || null,
+        synced: Boolean(s?.hfInjectedHash),
+      };
+    });
+  };
+
+  registerAppTool(
+    server,
+    'app_hub_get',
+    {
+      title: 'Get Model Hub Credential Vault State',
+      description: 'Return masked HuggingFace tokens, injection settings, and runtime sync states (UI-only).',
+      inputSchema: {},
+      _meta: appMeta,
+    },
+    async () => {
+      const [hub, runtimeSyncs] = await Promise.all([
+        store.getHubPublicState(),
+        buildRuntimeSyncList(),
+      ]);
+      return {
+        content: [{ type: 'text', text: `Model Hub: ${hub.tokens.length} token(s)` }],
+        structuredContent: {
+          ...hub,
+          runtimeSyncs,
+        } as unknown as Record<string, unknown>,
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
+    'app_hub_save_token',
+    {
+      title: 'Save HuggingFace Token Profile',
+      description: 'Create or update a named HuggingFace token in hub-secrets.json with optional whoami verification (UI-only).',
+      inputSchema: {
+        id: z.string().optional(),
+        label: z.string().min(1),
+        token: z.string().optional(),
+        note: z.string().optional(),
+        isDefault: z.boolean().optional(),
+        verify: z.boolean().optional(),
+      },
+      _meta: appMeta,
+    },
+    async (args) => {
+      const hadNewSecret = Boolean(args.token?.trim());
+      let saved = await store.saveHfToken({
+        id: args.id,
+        label: args.label,
+        token: args.token,
+        note: args.note,
+        isDefault: args.isDefault,
+      });
+      let verification: VerifyHfTokenResult | undefined;
+      if (args.verify !== false && (!args.id || hadNewSecret)) {
+        const config = await store.getConfig();
+        const vault = await store.getHubVaultRaw();
+        verification = await verifyHfToken(saved.token, config, {
+          mirrorEndpoint: vault.settings.defaultMirrorEndpoint || undefined,
+        });
+        const updated = await store.updateHfTokenVerification(saved.id, {
+          ok: verification.ok,
+          username: verification.username,
+          fullname: verification.fullname,
+          tokenType: verification.tokenType,
+          error: verification.error,
+          checkedAt: verification.checkedAt,
+        });
+        if (updated) saved = updated;
+      }
+      const { token: _secret, ...publicToken } = saved;
+      const [hub, runtimeSyncs] = await Promise.all([
+        store.getHubPublicState(),
+        buildRuntimeSyncList(),
+      ]);
+      return {
+        content: [{ type: 'text', text: `Saved HF token profile "${publicToken.label}" (${publicToken.maskedToken})` }],
+        structuredContent: {
+          token: publicToken as HfTokenPublicView,
+          ...(verification ? { verification } : {}),
+          hub: { ...hub, runtimeSyncs },
+        } as unknown as Record<string, unknown>,
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
+    'app_hub_delete_token',
+    {
+      title: 'Delete HuggingFace Token Profile',
+      description: 'Delete a saved HuggingFace token profile from hub-secrets.json (UI-only).',
+      inputSchema: {
+        id: z.string().min(1),
+      },
+      _meta: appMeta,
+    },
+    async (args) => {
+      const deleted = await store.deleteHfToken(args.id);
+      const [hub, runtimeSyncs] = await Promise.all([
+        store.getHubPublicState(),
+        buildRuntimeSyncList(),
+      ]);
+      return {
+        content: [{ type: 'text', text: deleted ? `Deleted HF token ${args.id}` : `HF token not found: ${args.id}` }],
+        structuredContent: {
+          deleted,
+          hub: { ...hub, runtimeSyncs },
+        } as unknown as Record<string, unknown>,
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
+    'app_hub_verify_token',
+    {
+      title: 'Verify HuggingFace Token Online',
+      description: 'Verify a stored HuggingFace token against /api/whoami-v2 through the configured proxy pool (UI-only).',
+      inputSchema: {
+        id: z.string().min(1),
+      },
+      _meta: appMeta,
+    },
+    async (args) => {
+      const rawRec = await store.getHfTokenRawById(args.id);
+      if (!rawRec) {
+        throw new Error(`未找到 HuggingFace Token: ${args.id}`);
+      }
+      const [config, vault] = await Promise.all([
+        store.getConfig(),
+        store.getHubVaultRaw(),
+      ]);
+      const verification = await verifyHfToken(rawRec.token, config, {
+        mirrorEndpoint: vault.settings.defaultMirrorEndpoint || undefined,
+      });
+      const updated =
+        (await store.updateHfTokenVerification(rawRec.id, {
+          ok: verification.ok,
+          username: verification.username,
+          fullname: verification.fullname,
+          tokenType: verification.tokenType,
+          error: verification.error,
+          checkedAt: verification.checkedAt,
+        })) ?? rawRec;
+      const { token: _secret, ...publicToken } = updated;
+      const [hub, runtimeSyncs] = await Promise.all([
+        store.getHubPublicState(),
+        buildRuntimeSyncList(),
+      ]);
+      return {
+        content: [
+          {
+            type: 'text',
+            text: verification.ok
+              ? `Verified ${publicToken.label}: @${verification.username || 'unknown'}`
+              : `Verification failed for ${publicToken.label}: ${verification.error || 'unknown error'}`,
+          },
+        ],
+        structuredContent: {
+          verification,
+          token: publicToken as HfTokenPublicView,
+          hub: { ...hub, runtimeSyncs },
+        } as unknown as Record<string, unknown>,
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
+    'app_hub_save_settings',
+    {
+      title: 'Save Model Hub Injection Settings',
+      description: 'Update auto-injection, HF_HOME, hf_transfer, and mirror settings (UI-only).',
+      inputSchema: {
+        autoInjectOnExec: z.boolean().optional(),
+        hfHomeDir: z.string().optional(),
+        enableHfTransfer: z.boolean().optional(),
+        defaultMirrorEndpoint: z.string().optional(),
+      },
+      _meta: appMeta,
+    },
+    async (args) => {
+      const settings = await store.updateHubSettings(args);
+      const [hub, runtimeSyncs] = await Promise.all([
+        store.getHubPublicState(),
+        buildRuntimeSyncList(),
+      ]);
+      return {
+        content: [{ type: 'text', text: 'Updated Model Hub injection settings' }],
+        structuredContent: {
+          settings,
+          hub: { ...hub, runtimeSyncs },
+        } as unknown as Record<string, unknown>,
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
+    'app_hub_sync_runtime',
+    {
+      title: 'Sync HuggingFace Token to Active GPUs',
+      description: 'Silently inject the selected or default HuggingFace token into one or all active Colab GPUs (UI-only).',
+      inputSchema: {
+        endpoint: z.string().optional(),
+        hfProfile: z.string().optional(),
+      },
+      _meta: appMeta,
+    },
+    async (args) => {
+      if (!executor) {
+        throw new Error('RuntimeExecutor 尚未初始化。');
+      }
+      let targets: string[] = [];
+      if (args.endpoint?.trim()) {
+        targets = [args.endpoint.trim()];
+      } else {
+        const [sessions, leases] = await Promise.all([
+          store.listRuntimeSessions(),
+          store.getLeases(),
+        ]);
+        targets = Array.from(new Set([...Object.keys(sessions), ...Object.keys(leases)]));
+      }
+
+      const results = [];
+      for (const ep of targets) {
+        results.push(
+          await executor.syncHfToRuntime(ep, {
+            hfProfile: args.hfProfile,
+            force: true,
+          })
+        );
+      }
+
+      const [hub, runtimeSyncs] = await Promise.all([
+        store.getHubPublicState(),
+        buildRuntimeSyncList(),
+      ]);
+      const okCount = results.filter((r) => r.ok).length;
+      return {
+        content: [
+          {
+            type: 'text',
+            text:
+              targets.length === 0
+                ? '当前没有运行中的 Colab GPU 实例可同步。'
+                : `已向 ${okCount}/${targets.length} 张运行中 GPU 同步 HuggingFace 凭据。`,
+          },
+        ],
+        structuredContent: {
+          results,
+          hub: { ...hub, runtimeSyncs },
+        } as unknown as Record<string, unknown>,
       };
     }
   );

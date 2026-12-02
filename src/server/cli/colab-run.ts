@@ -1,0 +1,512 @@
+#!/usr/bin/env node
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { ColabApiClient } from '../colab/api.js';
+import { AuthManager } from '../colab/auth.js';
+import { RuntimeExecutor, normalizeRemoteLinuxPath } from '../colab/runtime-exec.js';
+import { scrubSecretsFromText } from '../net/proxy-pool.js';
+import { PluginStore, resolveDataDir } from '../state/store.js';
+
+function printHelp(): void {
+  const lines = [
+    'agy-colab-run — Zero-token Colab GPU data-plane CLI (v1.3.2)',
+    '',
+    'Usage:',
+    '  node colab-run.mjs <subcommand> [options]',
+    '',
+    'Subcommands:',
+    '  exec     --endpoint <ep> (--py <code> | --shell <cmd> | --file <path>)',
+    '           [--bg] [--job <id>] [--cwd <dir>] [--timeout <sec>] [--hf-profile <sel>] [--no-hf] [--task-id <id>] [--json]',
+    '  logs     --endpoint <ep> --job <id> [--tail <n>] [--offset <bytes>] [--wait <sec>] [--follow] [--task-id <id>] [--json]',
+    '  kill     --endpoint <ep> --job <id> [--json]',
+    '  upload   --endpoint <ep> --local <path> --remote <path> [--tar] [--json]',
+    '  download --endpoint <ep> --remote <path> --local <path> [--json]',
+    '  ls       --endpoint <ep> [--remote </content>] [--json]',
+    '  kernel   --endpoint <ep> <list|interrupt|restart|sync-hf> [--target python|shell|all] [--hf-profile <sel>] [--json]',
+    '  hf-pull  --endpoint <ep> --repo <org/model> [--local-dir </content/models/...>] [--revision <rev>]',
+    '           [--allow <glob>] [--ignore <glob>] [--hf-profile <sel>] [--bg] [--job <id>] [--task-id <id>] [--json]',
+    '',
+    'Global Options:',
+    '  --data-dir <dir>   Override plugin data directory (default ~/.gemini/config/plugin_data/agy-colab)',
+    '  --json             Print compact machine-readable JSON output',
+    '  --help             Show this help message',
+  ];
+  process.stdout.write(`${lines.join('\n')}\n`);
+}
+
+interface ParsedArgs {
+  positionals: string[];
+  flags: Map<string, string | boolean>;
+  multi: Map<string, string[]>;
+}
+
+function parseCliArgs(argv: string[]): ParsedArgs {
+  const positionals: string[] = [];
+  const flags = new Map<string, string | boolean>();
+  const multi = new Map<string, string[]>();
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (!arg.startsWith('--')) {
+      positionals.push(arg);
+      continue;
+    }
+    const eqIdx = arg.indexOf('=');
+    let key: string;
+    let val: string | boolean;
+    if (eqIdx !== -1) {
+      key = arg.slice(2, eqIdx);
+      val = arg.slice(eqIdx + 1);
+    } else {
+      key = arg.slice(2);
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith('--')) {
+        val = next;
+        i += 1;
+      } else {
+        val = true;
+      }
+    }
+    flags.set(key, val);
+    if (typeof val === 'string') {
+      const list = multi.get(key) ?? [];
+      list.push(val);
+      multi.set(key, list);
+    }
+  }
+
+  return { positionals, flags, multi };
+}
+
+function strFlag(parsed: ParsedArgs, key: string): string | undefined {
+  const v = parsed.flags.get(key);
+  return typeof v === 'string' ? v : undefined;
+}
+
+function boolFlag(parsed: ParsedArgs, key: string): boolean {
+  return parsed.flags.get(key) === true || parsed.flags.get(key) === 'true';
+}
+
+function intFlag(parsed: ParsedArgs, key: string): number | undefined {
+  const s = strFlag(parsed, key);
+  if (s === undefined) return undefined;
+  const n = Number(s);
+  return Number.isFinite(n) ? Math.trunc(n) : undefined;
+}
+
+function requireFlag(parsed: ParsedArgs, key: string): string {
+  const v = strFlag(parsed, key)?.trim();
+  if (!v) {
+    throw new Error(`缺少必填参数 --${key}`);
+  }
+  return v;
+}
+
+async function updateTaskBestEffort(
+  store: PluginStore,
+  taskId: string | undefined,
+  statusText: string
+): Promise<void> {
+  if (!taskId?.trim()) return;
+  try {
+    await store.updateTask(taskId.trim(), { statusText });
+  } catch {
+    // Non-fatal: task may have been removed or omitted
+  }
+}
+
+async function outputResult(
+  jsonMode: boolean,
+  secrets: string[],
+  text: string,
+  payload: unknown
+): Promise<void> {
+  if (jsonMode) {
+    const raw = JSON.stringify(payload);
+    process.stdout.write(`${scrubSecretsFromText(raw, secrets)}\n`);
+  } else {
+    process.stdout.write(`${scrubSecretsFromText(text, secrets)}\n`);
+  }
+}
+
+async function run(): Promise<number> {
+  const parsed = parseCliArgs(process.argv.slice(2));
+  const cmd = parsed.positionals[0];
+  const jsonMode = boolFlag(parsed, 'json');
+
+  if (!cmd || cmd === 'help' || boolFlag(parsed, 'help')) {
+    printHelp();
+    return 0;
+  }
+
+  const dataDir = strFlag(parsed, 'data-dir')?.trim() || resolveDataDir();
+  const store = new PluginStore(dataDir);
+  await store.ensureInitialized();
+  const auth = new AuthManager(store);
+  const api = new ColabApiClient(store, auth);
+  const executor = new RuntimeExecutor(store, api);
+  const secrets = await store.listHubSecretValues().catch(() => []);
+
+  try {
+    switch (cmd) {
+      case 'exec': {
+        const endpoint = requireFlag(parsed, 'endpoint');
+        const py = strFlag(parsed, 'py');
+        const shell = strFlag(parsed, 'shell');
+        const filePath = strFlag(parsed, 'file');
+        const background = boolFlag(parsed, 'bg');
+        const jobId = strFlag(parsed, 'job');
+        const cwd = strFlag(parsed, 'cwd');
+        const timeoutSec = intFlag(parsed, 'timeout');
+        const hfProfile = strFlag(parsed, 'hf-profile');
+        const noHf = boolFlag(parsed, 'no-hf');
+        const taskId = strFlag(parsed, 'task-id');
+
+        let mode: 'python' | 'shell' = shell !== undefined ? 'shell' : 'python';
+        let code = py ?? shell ?? '';
+        if (filePath) {
+          const resolved = path.resolve(filePath);
+          code = fs.readFileSync(resolved, 'utf8');
+          if (resolved.endsWith('.sh')) mode = 'shell';
+        }
+        if (!code.trim()) {
+          throw new Error('请通过 --py、--shell 或 --file 指定要执行的代码');
+        }
+
+        const res = await executor.exec({
+          endpoint,
+          code,
+          mode,
+          background,
+          jobId,
+          cwd,
+          timeoutSec,
+          hfProfile,
+          injectHf: noHf ? false : undefined,
+        });
+
+        await updateTaskBestEffort(
+          store,
+          taskId,
+          res.background
+            ? `已启动后台作业 ${res.jobId} (${res.endpoint})`
+            : `远端执行完成 ${res.endpoint}: ${res.ok ? 'OK' : `exit=${res.exitCode ?? 1}`}`
+        );
+
+        const lines: string[] = [];
+        if (res.background) {
+          lines.push(res.stdout);
+        } else {
+          if (res.stdout) lines.push(res.stdout);
+          if (res.resultText) lines.push(res.resultText);
+          if (res.stderr) lines.push(res.stderr);
+          if (res.errorName || res.errorValue) {
+            lines.push(`${res.errorName || 'Error'}: ${res.errorValue || ''}`);
+          }
+          if (res.traceback && res.traceback.length > 0) {
+            lines.push(...res.traceback);
+          }
+        }
+        await outputResult(jsonMode, secrets, lines.join('\n'), res);
+        return res.ok ? 0 : 1;
+      }
+
+      case 'logs': {
+        const endpoint = requireFlag(parsed, 'endpoint');
+        const jobId = requireFlag(parsed, 'job');
+        const tailLines = intFlag(parsed, 'tail');
+        let offsetBytes = intFlag(parsed, 'offset');
+        const waitSec = intFlag(parsed, 'wait');
+        const follow = boolFlag(parsed, 'follow');
+        const taskId = strFlag(parsed, 'task-id');
+
+        if (!follow) {
+          const logs = await executor.getJobLogs(endpoint, jobId, {
+            tailLines,
+            offsetBytes,
+            waitSec,
+          });
+          await updateTaskBestEffort(
+            store,
+            taskId,
+            `作业 ${logs.jobId}: ${logs.status}${logs.exitCode != null ? ` (exit=${logs.exitCode})` : ''}`
+          );
+          await outputResult(
+            jsonMode,
+            secrets,
+            `[${logs.jobId}] status=${logs.status}${logs.exitCode != null ? ` exit=${logs.exitCode}` : ''} (${logs.offsetBytes}..${logs.nextOffsetBytes}/${logs.totalBytes})\n${logs.text}`,
+            logs
+          );
+          return logs.status === 'exited' && logs.exitCode && logs.exitCode !== 0 ? 1 : 0;
+        }
+
+        // Follow loop until job finishes
+        let lastExitCode: number | null = null;
+        while (true) {
+          const logs = await executor.getJobLogs(endpoint, jobId, {
+            tailLines,
+            offsetBytes,
+            waitSec: waitSec ?? 30,
+          });
+          if (logs.text) {
+            process.stdout.write(scrubSecretsFromText(logs.text, secrets));
+            if (!logs.text.endsWith('\n')) process.stdout.write('\n');
+          }
+          offsetBytes = logs.nextOffsetBytes;
+          if (logs.status !== 'running') {
+            lastExitCode = logs.exitCode ?? null;
+            await updateTaskBestEffort(
+              store,
+              taskId,
+              `作业 ${logs.jobId} 结束: ${logs.status}${lastExitCode != null ? ` (exit=${lastExitCode})` : ''}`
+            );
+            if (jsonMode) {
+              await outputResult(true, secrets, '', logs);
+            }
+            break;
+          }
+        }
+        return lastExitCode && lastExitCode !== 0 ? 1 : 0;
+      }
+
+      case 'kill': {
+        const endpoint = requireFlag(parsed, 'endpoint');
+        const jobId = requireFlag(parsed, 'job');
+        const res = await executor.killJob(endpoint, jobId);
+        await outputResult(jsonMode, secrets, `[${res.jobId}] ${res.message}`, res);
+        return res.ok ? 0 : 1;
+      }
+
+      case 'upload': {
+        const endpoint = requireFlag(parsed, 'endpoint');
+        const localPath = requireFlag(parsed, 'local');
+        const remotePath = normalizeRemoteLinuxPath(requireFlag(parsed, 'remote'));
+        const useTar = boolFlag(parsed, 'tar');
+        const resolvedLocal = path.resolve(localPath);
+
+        if (!useTar) {
+          const res = await executor.uploadLocalFile(endpoint, resolvedLocal, remotePath);
+          await outputResult(
+            jsonMode,
+            secrets,
+            `Uploaded ${res.localPath} -> ${res.remotePath} (${res.bytes} B, ${res.chunks} chunks)`,
+            res
+          );
+          return 0;
+        }
+
+        const stat = fs.statSync(resolvedLocal);
+        const tmpTar = path.join(os.tmpdir(), `agy-colab-upload-${process.pid}-${Date.now()}.tar.gz`);
+        const remoteTar = `/tmp/_agy_upload_${process.pid}_${Date.now()}.tar.gz`;
+        try {
+          if (stat.isDirectory()) {
+            execFileSync('tar', ['-czf', tmpTar, '-C', resolvedLocal, '.'], { stdio: 'pipe' });
+          } else {
+            execFileSync('tar', ['-czf', tmpTar, '-C', path.dirname(resolvedLocal), path.basename(resolvedLocal)], {
+              stdio: 'pipe',
+            });
+          }
+          const uploadRes = await executor.uploadLocalFile(endpoint, tmpTar, remoteTar);
+          const qRemoteDir = `'${remotePath.replace(/'/g, "'\\''")}'`;
+          const qRemoteTar = `'${remoteTar.replace(/'/g, "'\\''")}'`;
+          const extractRes = await executor.exec({
+            endpoint,
+            mode: 'shell',
+            code: `mkdir -p ${qRemoteDir} && tar -xzf ${qRemoteTar} -C ${qRemoteDir} && rm -f ${qRemoteTar}`,
+            injectHf: false,
+            timeoutSec: 120,
+          });
+          if (!extractRes.ok) {
+            throw new Error(`远端解压失败: ${extractRes.stderr || extractRes.stdout}`);
+          }
+          const payload = {
+            localPath: resolvedLocal,
+            remotePath,
+            tarBytes: uploadRes.bytes,
+            chunks: uploadRes.chunks,
+            extracted: true,
+          };
+          await outputResult(
+            jsonMode,
+            secrets,
+            `Uploaded & extracted ${resolvedLocal} -> ${remotePath} (${uploadRes.bytes} B compressed)`,
+            payload
+          );
+          return 0;
+        } finally {
+          try {
+            if (fs.existsSync(tmpTar)) fs.unlinkSync(tmpTar);
+          } catch {
+            // ignore tmp cleanup failure
+          }
+        }
+      }
+
+      case 'download': {
+        const endpoint = requireFlag(parsed, 'endpoint');
+        const remotePath = requireFlag(parsed, 'remote');
+        const localPath = requireFlag(parsed, 'local');
+        const res = await executor.downloadToLocalFile(endpoint, remotePath, localPath);
+        await outputResult(
+          jsonMode,
+          secrets,
+          `Downloaded ${res.remotePath} -> ${res.localPath} (${res.bytes} B)`,
+          res
+        );
+        return 0;
+      }
+
+      case 'ls': {
+        const endpoint = requireFlag(parsed, 'endpoint');
+        const remotePath = strFlag(parsed, 'remote') || '/content';
+        const entries = await executor.listDir(endpoint, remotePath);
+        const lines = entries.map(
+          (e) => `${e.type === 'directory' ? '[DIR] ' : '[FILE]'} ${e.path}${e.size != null ? ` (${e.size} B)` : ''}`
+        );
+        await outputResult(jsonMode, secrets, lines.join('\n') || `${remotePath}: (empty)`, {
+          remotePath,
+          entries,
+        });
+        return 0;
+      }
+
+      case 'kernel': {
+        const endpoint = requireFlag(parsed, 'endpoint');
+        const action = parsed.positionals[1];
+        const targetRaw = strFlag(parsed, 'target');
+        const target: 'python' | 'shell' | 'all' =
+          targetRaw === 'shell' || targetRaw === 'all' ? targetRaw : 'python';
+        const hfProfile = strFlag(parsed, 'hf-profile');
+
+        switch (action) {
+          case 'list': {
+            const kernels = await executor.listKernels(endpoint);
+            const lines = kernels.map(
+              (k) => `- ${k.id} (${k.name}) | role=${k.role} | state=${k.executionState || 'unknown'}`
+            );
+            await outputResult(jsonMode, secrets, lines.join('\n') || 'No active kernels', { kernels });
+            return 0;
+          }
+          case 'interrupt': {
+            const ids = await executor.interruptKernel(endpoint, target);
+            await outputResult(jsonMode, secrets, `Interrupted: ${ids.join(', ') || 'none'}`, { ids });
+            return 0;
+          }
+          case 'restart': {
+            const ids = await executor.restartKernel(endpoint, target);
+            await outputResult(jsonMode, secrets, `Restarted: ${ids.join(', ') || 'none'}`, { ids });
+            return 0;
+          }
+          case 'sync-hf': {
+            const res = await executor.syncHfToRuntime(endpoint, { hfProfile, force: true });
+            await outputResult(
+              jsonMode,
+              secrets,
+              res.ok
+                ? `Synced HF token "${res.tokenLabel}" -> ${res.hfHome}`
+                : `Sync failed: ${res.error}`,
+              res
+            );
+            return res.ok ? 0 : 1;
+          }
+          default:
+            throw new Error(`未知 kernel 子操作: ${action || '(missing)'}，支持 list|interrupt|restart|sync-hf`);
+        }
+      }
+
+      case 'hf-pull': {
+        const endpoint = requireFlag(parsed, 'endpoint');
+        const repo = requireFlag(parsed, 'repo');
+        const localDir = strFlag(parsed, 'local-dir');
+        const revision = strFlag(parsed, 'revision');
+        const allowPatterns = parsed.multi.get('allow') ?? [];
+        const ignorePatterns = parsed.multi.get('ignore') ?? [];
+        const hfProfile = strFlag(parsed, 'hf-profile');
+        const background = boolFlag(parsed, 'bg');
+        const jobId = strFlag(parsed, 'job');
+        const taskId = strFlag(parsed, 'task-id');
+
+        const pullConfig = {
+          repo,
+          ...(localDir ? { localDir: normalizeRemoteLinuxPath(localDir) } : {}),
+          ...(revision ? { revision } : {}),
+          ...(allowPatterns.length > 0 ? { allowPatterns } : {}),
+          ...(ignorePatterns.length > 0 ? { ignorePatterns } : {}),
+        };
+        const b64 = Buffer.from(JSON.stringify(pullConfig), 'utf8').toString('base64');
+        const pyCode = [
+          'import base64, json, os, subprocess, sys',
+          `cfg = json.loads(base64.b64decode(${JSON.stringify(b64)}).decode('utf-8'))`,
+          'try:',
+          '    from huggingface_hub import snapshot_download',
+          'except ImportError:',
+          '    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "huggingface_hub"])',
+          '    from huggingface_hub import snapshot_download',
+          'kwargs = {"repo_id": cfg["repo"]}',
+          'tok = os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_HUB_TOKEN")',
+          'if tok:',
+          '    kwargs["token"] = tok',
+          'if cfg.get("localDir"):',
+          '    os.makedirs(cfg["localDir"], exist_ok=True)',
+          '    kwargs["local_dir"] = cfg["localDir"]',
+          'if cfg.get("revision"):',
+          '    kwargs["revision"] = cfg["revision"]',
+          'if cfg.get("allowPatterns"):',
+          '    kwargs["allow_patterns"] = cfg["allowPatterns"]',
+          'if cfg.get("ignorePatterns"):',
+          '    kwargs["ignore_patterns"] = cfg["ignorePatterns"]',
+          'dest = snapshot_download(**kwargs)',
+          'print(f"HF_PULL_DONE: {dest}")',
+        ].join('\n');
+
+        const res = await executor.exec({
+          endpoint,
+          code: pyCode,
+          mode: 'python',
+          background,
+          jobId,
+          timeoutSec: 300,
+          injectHf: true,
+          hfProfile,
+        });
+        await updateTaskBestEffort(
+          store,
+          taskId,
+          res.background
+            ? `已启动权重拉取 ${repo} (job=${res.jobId})`
+            : `权重拉取 ${repo}: ${res.ok ? '完成' : '失败'}`
+        );
+        await outputResult(
+          jsonMode,
+          secrets,
+          res.background ? res.stdout : `${res.stdout}${res.stderr ? `\n${res.stderr}` : ''}`,
+          res
+        );
+        return res.ok ? 0 : 1;
+      }
+
+      default:
+        throw new Error(`未知子命令: ${cmd}，使用 --help 查看帮助`);
+    }
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const cleanMsg = scrubSecretsFromText(rawMsg, secrets);
+    if (jsonMode) {
+      process.stdout.write(`${JSON.stringify({ ok: false, error: cleanMsg })}\n`);
+    } else {
+      process.stderr.write(`Error: ${cleanMsg}\n`);
+    }
+    return 1;
+  }
+}
+
+run().then(
+  (code) => process.exit(code),
+  (err) => {
+    const msg = scrubSecretsFromText(err instanceof Error ? err.message : String(err));
+    process.stderr.write(`Fatal: ${msg}\n`);
+    process.exit(1);
+  }
+);

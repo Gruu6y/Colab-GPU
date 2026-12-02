@@ -8,6 +8,10 @@ import { getCurrentLocale } from './i18n';
 import type {
   AccountView,
   DashboardSnapshot,
+  HfTokenPublicView,
+  HubInjectionSettings,
+  HubPublicState,
+  HubSyncResultItem,
   ProxyNodeConfig,
   ProxyPoolSnapshot,
   ProxyPoolStrategy,
@@ -97,7 +101,7 @@ class McpBridgeClient {
         await oldApp.close().catch(() => {});
       }
 
-      const app = new App({ name: 'Colab GPU', version: '1.3.1' }, {});
+      const app = new App({ name: 'Colab GPU', version: '1.3.2' }, {});
 
       app.ontoolresult = (result) => {
         const sc = result?.structuredContent as Partial<DashboardSnapshot> | undefined;
@@ -208,7 +212,8 @@ class McpBridgeClient {
     if (
       name !== 'app_get_dashboard' &&
       name !== 'app_refresh_dashboard' &&
-      name !== 'app_race_status'
+      name !== 'app_race_status' &&
+      name !== 'app_hub_get'
     ) {
       this.mutationEpoch += 1;
       if (this.inFlightDashboard && this.inFlightDashboard.epoch < this.mutationEpoch) {
@@ -366,6 +371,50 @@ class McpBridgeClient {
       }
       throw err;
     }
+  }
+
+  async getHubState(): Promise<HubPublicState> {
+    return this.callTool<HubPublicState>('app_hub_get', {});
+  }
+
+  async saveHubToken(input: {
+    id?: string;
+    label: string;
+    token?: string;
+    note?: string;
+    isDefault?: boolean;
+    verify?: boolean;
+  }): Promise<{
+    token: HfTokenPublicView;
+    verification?: { ok: boolean; username?: string; error?: string };
+    hub: HubPublicState;
+  }> {
+    return this.callTool('app_hub_save_token', input as Record<string, unknown>);
+  }
+
+  async deleteHubToken(id: string): Promise<{ deleted: boolean; hub: HubPublicState }> {
+    return this.callTool('app_hub_delete_token', { id });
+  }
+
+  async verifyHubToken(id: string): Promise<{
+    verification: { ok: boolean; username?: string; fullname?: string; tokenType?: string; error?: string };
+    token: HfTokenPublicView;
+    hub: HubPublicState;
+  }> {
+    return this.callTool('app_hub_verify_token', { id });
+  }
+
+  async saveHubSettings(
+    patch: Partial<HubInjectionSettings>
+  ): Promise<{ settings: HubInjectionSettings; hub: HubPublicState }> {
+    return this.callTool('app_hub_save_settings', patch as Record<string, unknown>);
+  }
+
+  async syncHubToRuntime(input?: {
+    endpoint?: string;
+    hfProfile?: string;
+  }): Promise<{ results: HubSyncResultItem[]; hub: HubPublicState }> {
+    return this.callTool('app_hub_sync_runtime', (input ?? {}) as Record<string, unknown>);
   }
 
   async openExternalUrl(url: string): Promise<boolean> {
