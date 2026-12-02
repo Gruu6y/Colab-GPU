@@ -1424,9 +1424,20 @@ export const App: React.FC = () => {
                 : `运行正常 · ${proxySummaryText}`;
 
   const boundTasksForConfirm = confirmRuntime
-    ? tasks.filter(
-        (t) => t.status === 'running' && t.assignedEndpoint === confirmRuntime.endpoint
-      )
+    ? tasks.filter((t) => {
+        if (t.status !== 'running') return false;
+        const eps = new Set<string>();
+        if (t.assignedEndpoint) eps.add(t.assignedEndpoint);
+        if (Array.isArray(t.assignedEndpoints)) {
+          for (const ep of t.assignedEndpoints) {
+            if (ep) eps.add(ep);
+          }
+        }
+        for (const s of t.steps) {
+          if (s.status === 'running' && s.assignedEndpoint) eps.add(s.assignedEndpoint);
+        }
+        return eps.has(confirmRuntime.endpoint);
+      })
     : [];
 
   return (

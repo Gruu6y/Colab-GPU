@@ -127,6 +127,8 @@ export interface RuntimeView {
   proxyUrl: string;
   tokenExpiresInSeconds: number;
   leaseState?: 'ready' | 'in_use';
+  reservedFor?: string | null;
+  reservedUntil?: string | null;
   owner: string;
   ownerNote: string;
   lastExecutionAt: string | null;
@@ -202,6 +204,7 @@ export interface PoolTaskStep {
   status: TaskStepStatus;
   note?: string;
   minVramGb?: number;
+  assignedEndpoint?: string;
   assignedGpu?: string;
   estMinutes?: number;
 }
@@ -215,6 +218,7 @@ export interface PoolTask {
   progress: number;
   statusText?: string;
   assignedEndpoint?: string;
+  assignedEndpoints?: string[];
   assignedGpu?: string;
   accountLabel?: string;
   estimatedMinutes?: number;

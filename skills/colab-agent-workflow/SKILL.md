@@ -21,14 +21,14 @@ Follow this protocol whenever you allocate, run jobs on, monitor, or release Goo
 | `colab_open_panel` | Open or refresh the global Colab GPU UI panel | *(none)* |
 | `colab_status` | Live CU balances, burn rate, active GPUs, VRAM/GPU util, `[READY/待用]`, `[GHOST]` | `accountId?` |
 | `colab_discover_ready_cards` | List pre-allocated `READY` GPUs available to claim | `minVramGb?`, `accountId?` |
-| `colab_race_start` | Start an async concurrent GPU race (requires explicit user confirmation; hard cap `<= 4` cards & `30–900s` timeout; supports multi-session disjoint-account concurrency) | `userConfirmed` **(req: `true`)**, `specs?` / `minVramGb?` *(one req)*, `count?` (`1..4`), `accountId?`, `maxDurationSec?` (`30..900`), `owner?` |
+| `colab_race_start` | Start an async concurrent GPU race (requires explicit user confirmation; hard cap `<= 4` cards & `30–900s` timeout; supports multi-session disjoint-account concurrency) | `owner` **(req)**, `userConfirmed` **(req: `true`)**, `specs?` / `minVramGb?` *(one req)*, `count?` (`1..4`), `accountId?`, `maxAccounts?` (`1..16`), `maxDurationSec?` (`30..900`) |
 | `colab_race_status` | Poll active/latest async GPU race progress, attempts, and won `READY` cards (all visible races in `activeRaces` or filter by `raceId`) | `raceId?` |
 | `colab_race_stop` | Abort a running GPU race (local or cross-process cooperative stop) and run double-pass orphan cleanup (preserves won `READY` cards) | `raceId?`, `owner?`, `force?` |
-| `colab_claim_card` | Atomically claim a `READY` GPU (`ready -> in_use`) and get proxy credentials (respects 120s agent `owner` reservation) | `owner` **(req)**, `endpoint?`, `sessionName?`, `minVramGb?`, `note?` |
+| `colab_claim_card` | Atomically claim 1–4 `READY` GPUs (`ready -> in_use`) and get proxy/CLI connection dirs (respects 120s agent `owner` reservation) | `owner` **(req)**, `endpoint?`, `endpoints?`, `sessionName?`, `sessionNames?`, `count?` (`1..4`), `accountId?`, `minVramGb?`, `note?` |
 | `colab_refresh_card_token` | Renew an expiring runtime `proxyToken` without stopping the GPU | `endpoint` **(req)**, `accountId?` |
 | `colab_release_card` | Return your GPU to `READY` standby or stop/unassign billing completely | `endpoint` **(req)**, `action?: "ready" \| "stop"` |
-| `colab_task_create` | Drop a user-negotiated task into the read-only Task Pool | `title` **(req)**, `estimatedMinutes` **(req > 0)**, `estimatedFinishAt?`, `steps?`, `assignedEndpoint?` |
-| `colab_task_update` | Send progress heartbeat, update steps, and dynamically revise ETA | `id` **(req)**, `status?`, `progress?`, `statusText?`, `estimatedMinutes?`, `estimatedFinishAt?`, `stepUpdates?` |
+| `colab_task_create` | Drop a user-negotiated task into the read-only Task Pool | `title` **(req)**, `estimatedMinutes` **(req > 0)**, `estimatedFinishAt?`, `steps?` *(supports step `assignedEndpoint?`)*, `assignedEndpoint?`, `assignedEndpoints?` |
+| `colab_task_update` | Send progress heartbeat, update steps, bind/unbind endpoints, and dynamically revise ETA | `id` **(req)**, `status?`, `progress?`, `statusText?`, `assignedEndpoint?`, `assignedEndpoints?`, `estimatedMinutes?`, `estimatedFinishAt?`, `stepUpdates?` |
 | `colab_task_list` | Inspect tasks currently in the Task Pool | `status?: "queued" \| "running" \| "done" \| "failed"` |
 | `colab_task_remove` | Remove a cancelled or obsolete task | `id` **(req)** |
 
@@ -51,8 +51,10 @@ Only invoke `colab_race_start` **after** `colab_discover_ready_cards` confirmed 
 
 ```json
 {
+  "owner": "video-render-agent",
   "specs": ["A100_80", "H100", "G4"],
   "count": 1,
+  "maxAccounts": 1,
   "maxDurationSec": 300,
   "userConfirmed": true
 }
@@ -61,17 +63,17 @@ Only invoke `colab_race_start` **after** `colab_discover_ready_cards` confirmed 
 Rules for `colab_race_start` / `colab_race_status` / `colab_race_stop`:
 - **Pure async**: `colab_race_start` returns immediately with a race snapshot (`status: "running"`) including its unique `id` (`raceId`) and assigned `accountIds`. Do not assume the GPU is ready yet.
 - **Hard caps**: Agent races are capped at **`count <= 4`** (default `1`) and **`maxDurationSec` in `30..900` seconds** (default `300`s / 5 min), and must specify `specs` or `minVramGb` explicitly so you never race high-tier GPUs by accident.
-- **Disjoint-account multi-session concurrency & `owner` isolation**:
-  - Pass a consistent, unique `owner` string (matching what you will later pass to `colab_claim_card`) on `colab_race_start`.
-  - Multiple sessions/processes can race **different accounts simultaneously**; starting on an `accountId` already being raced fails cleanly, while omitting `accountId` automatically uses only currently idle eligible accounts.
-  - Cards won by an agent race with `owner` carry a **120-second soft reservation** (`reservedFor: owner`, `reservedUntil`) in `READY`, preventing other sessions from hijacking your newly won card while leaving it free for anyone after 120s. `colab_claim_card` with the matching `owner` prioritizes and atomically claims your reserved card.
-- **Calm polling & safe stopping**: Poll `colab_race_status` with `{ "raceId": "..." }` every 10–20 seconds until `active: false` (`completed`, `stopped`, or `failed`). When calling `colab_race_stop`, pass `raceId` and your `owner` so you never accidentally stop another session's race (cross-owner stop requires `force: true`; the Colab GPU panel **■ 停抢** always stops the chosen race with `force: true`, including across MCP processes via cooperative `race-state.json`).
-- **Still claim atomically**: Cards listed in `wonCards` enter the `READY` standby pool. You **must** still call `colab_claim_card` (using the same `owner`) to atomically claim an endpoint (`ready -> in_use`) and obtain its `proxyUrl` / `proxyToken`.
+- **Mandatory `owner` & disjoint-account concurrency**:
+  - `owner` is **required** on `colab_race_start` (use a consistent, session-unique string matching what you pass to `colab_claim_card` and `colab_race_stop`).
+  - Multiple sessions/processes can race **different accounts simultaneously**; starting on an `accountId` already being raced fails cleanly, while omitting `accountId` uses free eligible accounts. When only racing 1 card (`count: 1`) on a multi-account pool, consider passing `maxAccounts: 1` (or `1–2`) so free accounts stay available for parallel sessions unless user urgency justifies wide fan-out.
+  - Cards won by an agent race carry a **120-second soft reservation** (`reservedFor: owner`, `reservedUntil`) in `READY` that is **automatically renewed** across all already-won cards whenever another card is won, during race heartbeats, and right before race completion/cleanup finishes — preventing other sessions from claiming earlier won cards while a multi-card race finishes winning remaining cards or cleaning up excess attempts.
+- **Calm polling & claim immediately on win**: Poll `colab_race_status` with `{ "raceId": "..." }` every 10–20 seconds until `active: false` (`completed`, `stopped`, or `failed`). When `wonCards` already contains cards (including when `status` is `cleaning`), you can **immediately** call `colab_claim_card` on those endpoints without waiting for cleanup to finish. When calling `colab_race_stop`, always pass `raceId` and your `owner` so you never stop another session's race (cross-owner stop requires `force: true`).
+- **Still claim atomically**: Cards listed in `wonCards` enter the `READY` standby pool. You **must** still call `colab_claim_card` (using the same `owner`) to atomically claim endpoints (`ready -> in_use`) and obtain `legacyConfigDir` (`COLAB_CLI_CONFIG_DIR`) / `proxyUrl` / `proxyToken`.
 - **Inspect `cleanupWarnings`**: If a finished/stopped race reports non-empty `cleanupWarnings`, surface them to the user and check `colab_status` immediately to ensure no excess GPUs remain billing.
 
-### 2. Claim a Ready GPU
+### 2. Claim One or Multiple Ready GPUs
 
-Call `colab_claim_card` to atomically claim a `READY` card and mark it `in_use`:
+Call `colab_claim_card` to atomically claim `1..4` `READY` cards and mark them `in_use`:
 
 ```json
 {
@@ -81,10 +83,31 @@ Call `colab_claim_card` to atomically claim a `READY` card and mark it `in_use`:
 }
 ```
 
+Or batch-claim multiple GPUs in one call for data-parallel / multi-shard jobs:
+
+```json
+{
+  "endpoints": ["m-s-aaaaaaaa", "m-s-bbbbbbbb"],
+  "owner": "train-shard-session",
+  "note": "LoRA shard 0 + shard 1"
+}
+```
+
 - Always pass a clear, identifiable `owner` (matching your `colab_race_start` `owner` if you raced for the card) and concise `note`.
-- If you omit `endpoint` and `sessionName`, `colab_claim_card` prefers your `reservedFor` cards (within the 120s window) and picks the smallest unreserved/own-reserved `READY` GPU satisfying `minVramGb`.
-- Record the returned `card` connection fields in working memory (never print raw tokens to chat or task notes): `endpoint`, `sessionName`, `accountId`, `accountLabel`, `accelerator`, `vramTotalGb`, `proxyUrl`, `proxyToken`, `tokenExpiresInSeconds`, and `legacyConfigDir`.
-- **Conflict handling**: Claiming is atomic (serialized across processes via OS file locks). If another Agent claimed the card first or it is actively reserved by another `owner` (`reservedByOther`), `colab_claim_card` throws a conflict error — re-run `colab_discover_ready_cards` and pick another card (or report to the user if none remain).
+- Target selection modes: `endpoint` or `endpoints` (up to 4), `sessionName` or `sessionNames` (up to 4), or auto-select `count` (`1..4`) matching optional `minVramGb` and `accountId` (prefers your `reservedFor` cards within the 120s window and smallest fitting VRAM).
+- **Use `legacyConfigDir` (`COLAB_CLI_CONFIG_DIR`) directly**: `colab_claim_card` returns `endpoint`, `accountId`, `region`, `COLAB_CLI_CONFIG_DIR` (`legacyConfigDir`), and `tokenTTL` in its summary text, plus full structured fields (`card`, `cards`, `claimedCount`, `requestedCount`, `failed?`). Do **not** scan local config files by hand when `legacyConfigDir` is already provided (set `COLAB_CLI_CONFIG_DIR=<legacyConfigDir>` for `colab` CLI calls). Never print raw `proxyToken` to chat or task notes.
+- **Conflict handling**: Claiming is atomic (serialized across processes via OS file locks). If another Agent claimed the card first or it is actively reserved by another `owner` (`reservedByOther`), pick another `READY` card or inspect `failed` entries in a batch claim before reporting to the user.
+
+### 2b. Single-Session Multi-Card Sharding Workflow (2–4 GPUs)
+
+One Agent session can drive **2–4 GPUs in parallel** (e.g. multi-seed search, train/eval split, sharded rendering, or data-parallel training):
+
+1. **Discover & race**: Check `colab_discover_ready_cards` first; if additional cards are needed, get user confirmation and race for only the missing count (`count <= 4`, with your session `owner`).
+2. **Batch-claim atomically**: Call `colab_claim_card` with `endpoints: [...]` or `count: N` (`<= 4`) using the same `owner`. Check `claimedCount` vs `requestedCount` and record each card's `endpoint` + `COLAB_CLI_CONFIG_DIR`.
+3. **Bind all cards in the Task Pool**: Pass `assignedEndpoints: [ep1, ep2, ...]` on `colab_task_create` (and bind per-shard steps via `steps[].assignedEndpoint`), or `assignedEndpoint` for single-card tasks. Every `running` task endpoint bound via `assignedEndpoint`, `assignedEndpoints`, or a `running` step's `assignedEndpoint` is protected from false `IDLE_BURN` alerts as long as the task stays heartbeating (`< 10m`).
+4. **Drive shards independently & release finished shards early**:
+   - Renew `proxyToken` independently per endpoint via `colab_refresh_card_token` if a shard runs `> 50` minutes.
+   - As soon as Shard A finishes while Shard B continues, **immediately** call `colab_release_card({ endpoint: epA, action: "stop" })` and unbind `epA` in `colab_task_update` (update `assignedEndpoints: [epB]` and mark Shard A's step `done`) so idle billing stops right away while Shard B remains protected.
 
 ### 3. Drop Negotiated Tasks into the Read-Only Task Pool (Mandatory ETA)
 
@@ -113,7 +136,7 @@ The panel's Task Pool is a **read-only live tracker for the user**. Only create 
 Rules for `colab_task_create`:
 - **ETA is mandatory**: You **must** provide a positive `estimatedMinutes` (and optionally a valid ISO 8601 `estimatedFinishAt` if you have a fixed deadline/timestamp; malformed timestamps are rejected).
 - **Per-step estimates**: Include `estMinutes` on `steps` whenever a task has multiple phases so the user can see where time is spent.
-- **Bind the GPU endpoint**: Always set `assignedEndpoint` (matching the claimed `card.endpoint`) as soon as a card is claimed, so the idle-burn watchdog links your task heartbeats to that GPU.
+- **Bind the GPU endpoint(s)**: Always set `assignedEndpoint` (for 1 GPU) or `assignedEndpoints` (for 2–4 GPUs, matching claimed `card.endpoint` values; optionally plus step-level `assignedEndpoint` on `running` steps) as soon as cards are claimed, so the idle-burn watchdog protects every bound GPU.
 - Re-calling `colab_task_create` with the same `id` upserts cleanly without erasing `createdAt` or existing ETA unless new ETA fields are supplied.
 
 ### 4. Heartbeat Progress & Dynamically Revise ETA Every 5–8 Minutes
@@ -152,9 +175,9 @@ Colab runtime proxy tokens typically expire after **~60 minutes** (`tokenExpires
 When the workload completes (or terminates on an unrecoverable error):
 
 1. **Close out the Task Pool entry** via `colab_task_update`:
-   - On success: set `status: "done"`, `progress: 100`, final `statusText`, mark steps `done`, and clear GPU binding (`assignedEndpoint: null`, `assignedGpu: null`).
-   - On failure: set `status: "failed"`, record the exact error in `statusText` and the failed step's `note`, and clear GPU binding if you are releasing the card.
-2. **Release or stop the GPU** via `colab_release_card`:
+   - On success: set `status: "done"`, `progress: 100`, final `statusText`, mark steps `done`, and clear GPU binding (`assignedEndpoint: null`, `assignedEndpoints: []`, `assignedGpu: null`).
+   - On failure: set `status: "failed"`, record the exact error in `statusText` and the failed step's `note`, and clear GPU binding (`assignedEndpoint: null`, `assignedEndpoints: []`) if you are releasing the card(s).
+2. **Release or stop each GPU** via `colab_release_card`:
    - **Default when all GPU work is finished — stop billing**:
      ```json
      { "endpoint": "m-s-xxxxxxxx", "action": "stop" }

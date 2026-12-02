@@ -84,6 +84,7 @@ export interface PoolTaskStep {
   note?: string;
   minVramGb?: number;
   assignedGpu?: string;
+  assignedEndpoint?: string;
   estMinutes?: number;
 }
 
@@ -96,6 +97,7 @@ export interface PoolTask {
   progress: number;
   statusText?: string;
   assignedEndpoint?: string;
+  assignedEndpoints?: string[];
   assignedGpu?: string;
   accountLabel?: string;
   estimatedMinutes?: number;
@@ -114,6 +116,7 @@ export interface PoolTaskStepInput {
   note?: string;
   minVramGb?: number;
   assignedGpu?: string;
+  assignedEndpoint?: string;
   estMinutes?: number;
 }
 
@@ -126,6 +129,7 @@ export interface UpsertTaskInput {
   progress?: number;
   statusText?: string;
   assignedEndpoint?: string;
+  assignedEndpoints?: string[];
   assignedGpu?: string;
   accountLabel?: string;
   estimatedMinutes?: number;
@@ -140,6 +144,7 @@ export interface TaskStepPatch {
   status?: TaskStepStatus;
   note?: string;
   assignedGpu?: string;
+  assignedEndpoint?: string | null;
   estMinutes?: number;
 }
 
@@ -151,6 +156,7 @@ export interface UpdateTaskPatch {
   progress?: number;
   statusText?: string;
   assignedEndpoint?: string | null;
+  assignedEndpoints?: string[] | null;
   assignedGpu?: string | null;
   accountLabel?: string | null;
   estimatedMinutes?: number;
@@ -176,6 +182,39 @@ function normalizeOptionalString(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
   const trimmed = value.trim();
   return trimmed || undefined;
+}
+
+/** Trim, filter non-empty, and deduplicate endpoint strings preserving order. */
+export function normalizeEndpointList(
+  values?: ReadonlyArray<string | null | undefined> | null
+): string[] {
+  if (!Array.isArray(values)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const val of values) {
+    if (typeof val !== 'string') continue;
+    const clean = val.trim();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out;
+}
+
+/** Collect all unique active endpoints bound to a PoolTask or its currently running steps. */
+export function getActiveTaskBoundEndpoints(
+  task: Pick<PoolTask, 'status' | 'assignedEndpoint' | 'assignedEndpoints' | 'steps'>
+): string[] {
+  const candidates: Array<string | undefined> = [
+    ...(task.assignedEndpoints ?? []),
+    task.assignedEndpoint,
+  ];
+  for (const step of task.steps ?? []) {
+    if (step.status === 'running' && step.assignedEndpoint) {
+      candidates.push(step.assignedEndpoint);
+    }
+  }
+  return normalizeEndpointList(candidates);
 }
 
 function normalizePositiveMinutes(value: unknown): number | undefined {
@@ -277,6 +316,7 @@ function normalizeSteps(steps?: PoolTaskStepInput[]): PoolTaskStep[] {
   return steps.map((s, idx) => {
     const note = normalizeOptionalString(s.note);
     const assignedGpu = normalizeOptionalString(s.assignedGpu);
+    const assignedEndpoint = normalizeOptionalString(s.assignedEndpoint);
     const minVramGb =
       typeof s.minVramGb === 'number' && Number.isFinite(s.minVramGb) && s.minVramGb > 0
         ? Math.round(s.minVramGb)
@@ -293,6 +333,7 @@ function normalizeSteps(steps?: PoolTaskStepInput[]): PoolTaskStep[] {
       ...(note !== undefined ? { note } : {}),
       ...(minVramGb !== undefined ? { minVramGb } : {}),
       ...(assignedGpu !== undefined ? { assignedGpu } : {}),
+      ...(assignedEndpoint !== undefined ? { assignedEndpoint } : {}),
       ...(estMinutes !== undefined ? { estMinutes } : {}),
     };
   });
@@ -1210,6 +1251,38 @@ export class PluginStore {
     });
   }
 
+  /** Renew reservedUntil on READY cards still reserved for the same owner. */
+  async renewReadyReservations(
+    endpoints: string[],
+    owner: string,
+    reservedUntil: string,
+    nowMs = Date.now()
+  ): Promise<string[]> {
+    const cleanOwner = owner.trim();
+    const targetEndpoints = normalizeEndpointList(endpoints);
+    if (!cleanOwner || targetEndpoints.length === 0 || !reservedUntil) {
+      return [];
+    }
+    return this.withDomainLock('leases', async () => {
+      const leases = await this.getLeasesForMutation();
+      const renewed: string[] = [];
+      const nowIso = new Date(nowMs).toISOString();
+      for (const ep of targetEndpoints) {
+        const entry = leases[ep];
+        if (!entry || entry.state !== 'ready' || entry.reservedFor !== cleanOwner) {
+          continue;
+        }
+        entry.reservedUntil = reservedUntil;
+        entry.updatedAt = nowIso;
+        renewed.push(ep);
+      }
+      if (renewed.length > 0) {
+        writeJsonAtomic(this.leasesPath, leases);
+      }
+      return renewed;
+    });
+  }
+
   async releaseCardToReady(
     endpoint: string,
     fallbackMeta?: Partial<Pick<LeaseEntry, 'sessionName' | 'accountId' | 'accelerator' | 'machineShape' | 'vramGb'>>
@@ -1463,10 +1536,12 @@ export class PluginStore {
         input.sourceAgent !== undefined ? normalizeOptionalString(input.sourceAgent) : existing?.sourceAgent;
       const statusText =
         input.statusText !== undefined ? normalizeOptionalString(input.statusText) : existing?.statusText;
-      const assignedEndpoint =
-        input.assignedEndpoint !== undefined
-          ? normalizeOptionalString(input.assignedEndpoint)
-          : existing?.assignedEndpoint;
+      const nextEndpoints =
+        input.assignedEndpoints !== undefined || input.assignedEndpoint !== undefined
+          ? normalizeEndpointList([input.assignedEndpoint, ...(input.assignedEndpoints ?? [])])
+          : existing
+            ? normalizeEndpointList([existing.assignedEndpoint, ...(existing.assignedEndpoints ?? [])])
+            : [];
       const assignedGpu =
         input.assignedGpu !== undefined ? normalizeOptionalString(input.assignedGpu) : existing?.assignedGpu;
       const accountLabel =
@@ -1483,7 +1558,9 @@ export class PluginStore {
         status,
         progress,
         ...(statusText !== undefined ? { statusText } : {}),
-        ...(assignedEndpoint !== undefined ? { assignedEndpoint } : {}),
+        ...(nextEndpoints.length > 0
+          ? { assignedEndpoint: nextEndpoints[0], assignedEndpoints: nextEndpoints }
+          : {}),
         ...(assignedGpu !== undefined ? { assignedGpu } : {}),
         ...(accountLabel !== undefined ? { accountLabel } : {}),
         ...(eta.estimatedMinutes !== undefined ? { estimatedMinutes: eta.estimatedMinutes } : {}),
@@ -1545,6 +1622,12 @@ export class PluginStore {
           const nextNote = u.note !== undefined ? normalizeOptionalString(u.note) : prevStep.note;
           const nextGpu =
             u.assignedGpu !== undefined ? normalizeOptionalString(u.assignedGpu) : prevStep.assignedGpu;
+          const nextEndpoint =
+            u.assignedEndpoint === null
+              ? undefined
+              : u.assignedEndpoint !== undefined
+                ? normalizeOptionalString(u.assignedEndpoint)
+                : prevStep.assignedEndpoint;
           const nextEstMinutes =
             u.estMinutes !== undefined ? normalizePositiveMinutes(u.estMinutes) : prevStep.estMinutes;
           steps[targetIdx] = {
@@ -1553,10 +1636,14 @@ export class PluginStore {
             status: nextStepStatus,
             ...(nextNote !== undefined ? { note: nextNote } : {}),
             ...(nextGpu !== undefined ? { assignedGpu: nextGpu } : {}),
+            ...(nextEndpoint !== undefined ? { assignedEndpoint: nextEndpoint } : {}),
             ...(nextEstMinutes !== undefined ? { estMinutes: nextEstMinutes } : {}),
           };
           if (u.note !== undefined && nextNote === undefined) delete steps[targetIdx].note;
           if (u.assignedGpu !== undefined && nextGpu === undefined) delete steps[targetIdx].assignedGpu;
+          if (u.assignedEndpoint !== undefined && nextEndpoint === undefined) {
+            delete steps[targetIdx].assignedEndpoint;
+          }
           if (u.estMinutes !== undefined && nextEstMinutes === undefined) delete steps[targetIdx].estMinutes;
         }
       }
@@ -1600,7 +1687,29 @@ export class PluginStore {
         patch.sourceAgent !== undefined ? normalizeOptionalString(patch.sourceAgent) : existing.sourceAgent;
       const statusText =
         patch.statusText !== undefined ? normalizeOptionalString(patch.statusText) : existing.statusText;
-      const assignedEndpoint = resolveNullable(patch.assignedEndpoint, existing.assignedEndpoint);
+      const existingEndpoints = normalizeEndpointList([
+        existing.assignedEndpoint,
+        ...(existing.assignedEndpoints ?? []),
+      ]);
+      let nextEndpoints: string[];
+      if (patch.assignedEndpoints !== undefined) {
+        if (patch.assignedEndpoints === null || patch.assignedEndpoints.length === 0) {
+          nextEndpoints =
+            typeof patch.assignedEndpoint === 'string' && patch.assignedEndpoint.trim()
+              ? [patch.assignedEndpoint.trim()]
+              : [];
+        } else {
+          nextEndpoints = normalizeEndpointList([
+            ...(typeof patch.assignedEndpoint === 'string' ? [patch.assignedEndpoint] : []),
+            ...patch.assignedEndpoints,
+          ]);
+        }
+      } else if (patch.assignedEndpoint !== undefined) {
+        nextEndpoints =
+          patch.assignedEndpoint === null ? [] : normalizeEndpointList([patch.assignedEndpoint]);
+      } else {
+        nextEndpoints = existingEndpoints;
+      }
       const assignedGpu = resolveNullable(patch.assignedGpu, existing.assignedGpu);
       const accountLabel = resolveNullable(patch.accountLabel, existing.accountLabel);
       const startedAt = existing.startedAt || (status === 'running' ? now : undefined);
@@ -1615,7 +1724,9 @@ export class PluginStore {
         status,
         progress,
         ...(statusText !== undefined ? { statusText } : {}),
-        ...(assignedEndpoint !== undefined ? { assignedEndpoint } : {}),
+        ...(nextEndpoints.length > 0
+          ? { assignedEndpoint: nextEndpoints[0], assignedEndpoints: nextEndpoints }
+          : {}),
         ...(assignedGpu !== undefined ? { assignedGpu } : {}),
         ...(accountLabel !== undefined ? { accountLabel } : {}),
         ...(eta.estimatedMinutes !== undefined ? { estimatedMinutes: eta.estimatedMinutes } : {}),

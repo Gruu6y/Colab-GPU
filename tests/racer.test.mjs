@@ -1334,29 +1334,33 @@ test('Agent colab_race_* tools enforce confirmation, explicit specs, caps, pure-
     assert.equal(idleStop.structuredContent.active, false);
     assert.equal(idleStop.structuredContent.stopped, false);
 
-    // 2. Confirmation, explicit specs, and upper-limit guardrails
+    // 2. Confirmation, owner, explicit specs, and upper-limit guardrails
     await assert.rejects(
-      () => raceStart({ specs: ['L4'], count: 1, userConfirmed: false }),
+      () => raceStart({ owner: 'agent-race-test', specs: ['L4'], count: 1, userConfirmed: false }),
       /userConfirmed: true/
     );
     await assert.rejects(
-      () => raceStart({ userConfirmed: true }),
+      () => raceStart({ specs: ['L4'], count: 1, userConfirmed: true }),
+      /必须提供 owner/
+    );
+    await assert.rejects(
+      () => raceStart({ owner: 'agent-race-test', userConfirmed: true }),
       /请明确指定 specs/
     );
     await assert.rejects(
-      () => raceStart({ specs: ['L4'], count: 5, userConfirmed: true }),
+      () => raceStart({ owner: 'agent-race-test', specs: ['L4'], count: 5, userConfirmed: true }),
       /1~4/
     );
     await assert.rejects(
-      () => raceStart({ specs: ['L4'], count: 0, userConfirmed: true }),
+      () => raceStart({ owner: 'agent-race-test', specs: ['L4'], count: 0, userConfirmed: true }),
       /1~4/
     );
     await assert.rejects(
-      () => raceStart({ specs: ['L4'], count: 1, maxDurationSec: 29, userConfirmed: true }),
+      () => raceStart({ owner: 'agent-race-test', specs: ['L4'], count: 1, maxDurationSec: 29, userConfirmed: true }),
       /30~900/
     );
     await assert.rejects(
-      () => raceStart({ specs: ['L4'], count: 1, maxDurationSec: 901, userConfirmed: true }),
+      () => raceStart({ owner: 'agent-race-test', specs: ['L4'], count: 1, maxDurationSec: 901, userConfirmed: true }),
       /30~900/
     );
 
@@ -1365,6 +1369,7 @@ test('Agent colab_race_* tools enforce confirmation, explicit specs, caps, pure-
       assignGateResolve = resolve;
     });
     const started = await raceStart({
+      owner: 'agent-race-test',
       specs: ['L4'],
       count: 1,
       maxDurationSec: 120,
@@ -1379,7 +1384,7 @@ test('Agent colab_race_* tools enforce confirmation, explicit specs, caps, pure-
 
     // Second concurrent start must be blocked while active
     await assert.rejects(
-      () => raceStart({ specs: ['L4'], count: 1, userConfirmed: true }),
+      () => raceStart({ owner: 'agent-race-test', specs: ['L4'], count: 1, userConfirmed: true }),
       /已有抢卡任务运行中/
     );
 
@@ -1415,12 +1420,12 @@ test('Agent colab_race_* tools enforce confirmation, explicit specs, caps, pure-
     const secondAttemptSeen = new Promise((resolve) => {
       assignGateResolve = resolve;
     });
-    const started2 = await raceStart({ minVramGb: 24, count: 1, userConfirmed: true });
+    const started2 = await raceStart({ owner: 'agent-race-test', minVramGb: 24, count: 1, userConfirmed: true });
     assert.equal(started2.structuredContent.active, true);
     assert.equal(started2.structuredContent.limits.appliedDurationSec, 300);
     await secondAttemptSeen;
 
-    const stoppedRes = await raceStop({});
+    const stoppedRes = await raceStop({ owner: 'agent-race-test' });
     assert.equal(stoppedRes.structuredContent.stopped, true);
     assert.equal(stoppedRes.structuredContent.active, false);
     assert.equal(stoppedRes.structuredContent.race.status, 'stopped');
@@ -1472,7 +1477,7 @@ test('Agent colab_race_* tools enforce confirmation, explicit specs, caps, pure-
     assert.ok(!statusJson.includes('anotherSecret77'), 'cleanupWarnings must scrub proxy password');
 
     await assert.rejects(
-      () => leakyTools.get('colab_race_start').handler({ specs: ['L4'], userConfirmed: true }),
+      () => leakyTools.get('colab_race_start').handler({ owner: 'leak-test', specs: ['L4'], userConfirmed: true }),
       (err) => {
         assert.ok(!String(err?.message || '').includes('errPass66'), 'thrown start error must scrub proxy password');
         return true;
@@ -1577,18 +1582,37 @@ test('Built dist/server.mjs exposes app_race_* (app-only) and colab_race_* (mode
     const raceStartSchema = byName.colab_race_start.inputSchema;
     assert.ok(raceStartSchema?.properties?.specs, 'colab_race_start must expose specs');
     assert.ok(raceStartSchema?.properties?.userConfirmed, 'colab_race_start must expose userConfirmed');
+    assert.ok(raceStartSchema?.properties?.owner, 'colab_race_start must expose owner');
+    assert.ok(raceStartSchema?.properties?.maxAccounts, 'colab_race_start must expose maxAccounts');
     assert.ok(
       Array.isArray(raceStartSchema?.required) && raceStartSchema.required.includes('userConfirmed'),
       'colab_race_start must require userConfirmed'
+    );
+    assert.ok(
+      Array.isArray(raceStartSchema?.required) && raceStartSchema.required.includes('owner'),
+      'colab_race_start must require owner'
     );
     assert.equal(raceStartSchema?.properties?.count?.maximum, 4, 'colab_race_start count cap must be 4');
     assert.equal(raceStartSchema?.properties?.maxDurationSec?.minimum, 30);
     assert.equal(raceStartSchema?.properties?.maxDurationSec?.maximum, 900);
 
+    // Owner missing guardrail over real MCP stdio
+    let rejectedMissingOwner = false;
+    try {
+      const noOwnerRes = await request('tools/call', {
+        name: 'colab_race_start',
+        arguments: { specs: ['L4'], count: 1, userConfirmed: true },
+      });
+      rejectedMissingOwner = Boolean(noOwnerRes?.isError);
+    } catch {
+      rejectedMissingOwner = true;
+    }
+    assert.equal(rejectedMissingOwner, true, 'colab_race_start must reject missing owner over MCP stdio');
+
     // Confirmation guardrail over real MCP stdio
     const unconfirmedRes = await request('tools/call', {
       name: 'colab_race_start',
-      arguments: { specs: ['L4'], count: 1, userConfirmed: false },
+      arguments: { owner: 'mcp-stdio-owner', specs: ['L4'], count: 1, userConfirmed: false },
     });
     assert.equal(unconfirmedRes.isError, true);
     assert.ok(String(unconfirmedRes.content?.[0]?.text || '').includes('userConfirmed: true'));
@@ -1598,7 +1622,7 @@ test('Built dist/server.mjs exposes app_race_* (app-only) and colab_race_* (mode
     try {
       const highCountRes = await request('tools/call', {
         name: 'colab_race_start',
-        arguments: { specs: ['L4'], count: 5, userConfirmed: true },
+        arguments: { owner: 'mcp-stdio-owner', specs: ['L4'], count: 5, userConfirmed: true },
       });
       rejectedHighCount = Boolean(highCountRes?.isError);
     } catch {
@@ -1611,7 +1635,7 @@ test('Built dist/server.mjs exposes app_race_* (app-only) and colab_race_* (mode
     try {
       const longDurRes = await request('tools/call', {
         name: 'colab_race_start',
-        arguments: { specs: ['L4'], count: 1, maxDurationSec: 901, userConfirmed: true },
+        arguments: { owner: 'mcp-stdio-owner', specs: ['L4'], count: 1, maxDurationSec: 901, userConfirmed: true },
       });
       rejectedLongDur = Boolean(longDurRes?.isError);
     } catch {
@@ -1622,7 +1646,7 @@ test('Built dist/server.mjs exposes app_race_* (app-only) and colab_race_* (mode
     // Explicit spec requirement
     const noSpecRes = await request('tools/call', {
       name: 'colab_race_start',
-      arguments: { count: 1, userConfirmed: true },
+      arguments: { owner: 'mcp-stdio-owner', count: 1, userConfirmed: true },
     });
     assert.equal(noSpecRes.isError, true);
     assert.ok(String(noSpecRes.content?.[0]?.text || '').includes('请明确指定 specs'));
@@ -1630,7 +1654,7 @@ test('Built dist/server.mjs exposes app_race_* (app-only) and colab_race_* (mode
     // Valid confirmed request reaches RaceManager on empty store
     const confirmedEmptyRes = await request('tools/call', {
       name: 'colab_race_start',
-      arguments: { specs: ['G4'], count: 2, userConfirmed: true },
+      arguments: { owner: 'mcp-stdio-owner', specs: ['G4'], count: 2, userConfirmed: true },
     });
     assert.equal(confirmedEmptyRes.isError, true);
     assert.ok(String(confirmedEmptyRes.content?.[0]?.text || '').includes('账号池为空'));
@@ -2552,6 +2576,382 @@ test('Bug #1 & #3 regression: RaceManager retries registerReadyCard and reports 
     assert.equal(regAttempts, 2, 'RaceManager must retry transient registerReadyCard failure');
     const leases = await store.getLeases();
     assert.equal(leases['ep-retry-ready']?.state, 'ready');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('RaceManager maxAccounts ranks clean idle accounts ahead of 412/leased accounts and renews earlier won reservations in multi-card races', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-multicard-race-'));
+  const dataDir = path.join(tmpDir, 'data');
+
+  try {
+    const { store: storeMod, racer: racerMod } = mods;
+    const store = new storeMod.PluginStore(dataDir);
+    await store.ensureInitialized();
+    await store.updateConfig({ proxyEnabled: false, proxyUrl: '', proxyPool: [] });
+
+    const createdAt = new Date().toISOString();
+    for (const [id, label] of [
+      ['acct-412', 'RateLimited'],
+      ['acct-leased', 'BusyLease'],
+      ['acct-clean-1', 'CleanOne'],
+      ['acct-clean-2', 'CleanTwo'],
+    ]) {
+      await store.saveAccount(
+        {
+          id,
+          label,
+          email: `${id}@example.com`,
+          legacySessionsPath: path.join(tmpDir, 'legacy', id, 'sessions.json'),
+          source: 'oauth',
+          createdAt,
+        },
+        makeCreds(id)
+      );
+    }
+
+    // acct-leased already has an active lease; acct-412 has persisted 412 cooldown
+    await store.claimCard('ep-existing-busy', 'other-owner', '', {
+      accountId: 'acct-leased',
+      sessionName: 'busy-card',
+      accelerator: 'L4',
+      machineShape: 'Standard',
+    });
+    store.writeRaceState({
+      activeJobs: {},
+      recentJobs: [],
+      rateLimited412Until: {
+        'acct-412': Date.now() + 300_000,
+      },
+    });
+
+    const raceAccountsTouched = [];
+    const assignCallsByAcct = new Map();
+    let epSeq = 0;
+    const api = {
+      async getCcuInfo() {
+        return { currentBalance: 200, consumptionRateHourly: 0, assignmentsCount: 0, eligibleGpus: ['L4'] };
+      },
+      async listAssignments(accountId) {
+        if (accountId === 'acct-leased') {
+          return [{ endpoint: 'ep-existing-busy', accelerator: 'L4', shape: 0 }];
+        }
+        return [];
+      },
+      async assignGpu(accountId, opts) {
+        raceAccountsTouched.push(accountId);
+        const callNum = (assignCallsByAcct.get(accountId) || 0) + 1;
+        assignCallsByAcct.set(accountId, callNum);
+        const seq = ++epSeq;
+        // Distinct endpoints per allocation: 1st call on acct-clean-1 is immediate,
+        // acct-clean-2 wins ~60ms later, extra parallel workers wait longer so Card 2 comes from acct-clean-2.
+        if (accountId === 'acct-clean-2' && callNum === 1) {
+          await new Promise((r) => setTimeout(r, 60));
+        } else if (callNum > 1 || (accountId === 'acct-clean-1' && snap2Started)) {
+          if (!(accountId === 'acct-clean-1' && snap2Clean1Calls++ === 0)) {
+            await new Promise((r) => setTimeout(r, 150));
+          }
+        }
+        return {
+          ok: true,
+          endpoint: `m-s-${accountId}-${seq}`,
+          accelerator: opts.accelerator || 'L4',
+          machineShape: 'Standard',
+          runtimeProxyInfo: {
+            token: `tok-${accountId}-${seq}`,
+            url: `https://8080-${accountId}-${seq}.us-central1.prod.r.colab.dev`,
+          },
+        };
+      },
+      async stopAndVerify() {
+        return { stopped: true, remainingCount: 0, remainingEndpoints: [] };
+      },
+    };
+    let snap2Started = false;
+    let snap2Clean1Calls = 0;
+
+    const manager = new racerMod.RaceManager(store, api, undefined, {
+      sleepFn: fastSleep,
+      randomFn: () => 0.5,
+      noCapacityDelayRangeMs: [2, 4],
+      cleanupSecondPassDelayMs: 5,
+      launchStaggerMaxMs: 0,
+    });
+
+    // 1. maxAccounts: 1 without accountId picks the highest-ranked clean account (acct-clean-1)
+    const snap1 = await manager.start({
+      specs: ['L4'],
+      count: 1,
+      maxAccounts: 1,
+      owner: 'session-single-acct',
+    });
+    assert.deepEqual(snap1.accountIds, ['acct-clean-1']);
+    assert.equal(raceAccountsTouched.includes('acct-412'), false);
+    assert.equal(raceAccountsTouched.includes('acct-leased'), false);
+
+    while (manager.isRunning(snap1.id)) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    const done1 = manager.getSnapshot(snap1.id);
+    assert.equal(done1?.status, 'completed');
+    const won1Ep = done1?.wonCards[0]?.endpoint;
+    assert.ok(won1Ep?.startsWith('m-s-acct-clean-1-'), `Expected clean-1 endpoint, got ${won1Ep}`);
+    assert.equal(done1?.wonCards[0]?.legacyConfigDir, path.join(tmpDir, 'legacy', 'acct-clean-1'));
+
+    // Release won card so clean-1 is free again
+    await store.removeLease(won1Ep);
+
+    // 2. Multi-card race (count: 2 across acct-clean-1 + acct-clean-2) renews Card 1 reservedUntil when Card 2 wins & before completion
+    snap2Started = true;
+    const snap2 = await manager.start({
+      specs: ['L4'],
+      count: 2,
+      maxAccounts: 2,
+      owner: 'session-multi-owner',
+      reserveForOwner: true,
+    });
+    assert.deepEqual(snap2.accountIds, ['acct-clean-1', 'acct-clean-2']);
+
+    let firstWonEp = '';
+    let card1InitialReservedUntilMs = 0;
+    const deadline = Date.now() + 3000;
+    while (manager.isRunning(snap2.id) && Date.now() < deadline) {
+      if (!card1InitialReservedUntilMs) {
+        const currentLeases = await store.getLeases();
+        const reservedEntries = Object.entries(currentLeases).filter(
+          ([, l]) => l?.state === 'ready' && l?.reservedFor === 'session-multi-owner' && l?.reservedUntil
+        );
+        if (reservedEntries.length === 1) {
+          firstWonEp = reservedEntries[0][0];
+          card1InitialReservedUntilMs = Date.parse(reservedEntries[0][1].reservedUntil);
+        }
+      }
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    const done2 = manager.getSnapshot(snap2.id);
+    assert.equal(done2?.status, 'completed');
+    assert.equal(done2?.wonCount, 2);
+    const wonEps2 = done2.wonCards.map((c) => c.endpoint);
+    assert.equal(new Set(wonEps2).size, 2, 'Two won cards must have distinct endpoints');
+
+    const finalLeases = await store.getLeases();
+    const l1Final = finalLeases[wonEps2[0]];
+    const l2Final = finalLeases[wonEps2[1]];
+    assert.equal(l1Final?.reservedFor, 'session-multi-owner');
+    assert.equal(l2Final?.reservedFor, 'session-multi-owner');
+    assert.ok(firstWonEp && card1InitialReservedUntilMs > 0, 'Card 1 must have initial reservation while race is still running');
+    const renewedCard1Final = finalLeases[firstWonEp];
+    assert.ok(
+      Date.parse(renewedCard1Final.reservedUntil) > card1InitialReservedUntilMs,
+      `Card 1 (${firstWonEp}) reservedUntil (${renewedCard1Final.reservedUntil}) must be renewed beyond initial (${new Date(card1InitialReservedUntilMs).toISOString()})`
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('colab_claim_card lease fast-path skips unrelated accounts, batch-claims endpoints & count, omits proxyToken from text, and colab_status formats endpoints/owners', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-batch-claim-'));
+  const dataDir = path.join(tmpDir, 'data');
+
+  try {
+    const { store: storeMod, 'dashboard-cache': cacheMod, 'agent-tools': agentToolsMod } = mods;
+    const store = new storeMod.PluginStore(dataDir);
+    await store.ensureInitialized();
+    await store.updateConfig({ proxyEnabled: false, proxyUrl: '', proxyPool: [] });
+
+    const createdAt = new Date().toISOString();
+    for (const [id, label] of [
+      ['acct-fast-1', 'FastOne'],
+      ['acct-fast-2', 'FastTwo'],
+      ['acct-unrelated', 'UnrelatedSlow'],
+    ]) {
+      await store.saveAccount(
+        {
+          id,
+          label,
+          email: `${id}@example.com`,
+          legacySessionsPath: path.join(tmpDir, 'legacy', id, 'sessions.json'),
+          source: 'oauth',
+          createdAt,
+        },
+        makeCreds(id)
+      );
+    }
+
+    const futureReserved = new Date(Date.now() + 90_000).toISOString();
+    await store.registerReadyCard({
+      endpoint: 'ep-fast-a',
+      accountId: 'acct-fast-1',
+      sessionName: 'fast-a-40g',
+      accelerator: 'A100',
+      machineShape: 'High-RAM',
+      reservedFor: 'batch-owner',
+      reservedUntil: futureReserved,
+    });
+    await store.registerReadyCard({
+      endpoint: 'ep-fast-b',
+      accountId: 'acct-fast-2',
+      sessionName: 'fast-b-40g',
+      accelerator: 'A100',
+      machineShape: 'High-RAM',
+    });
+    await store.registerReadyCard({
+      endpoint: 'ep-reserved-other',
+      accountId: 'acct-fast-1',
+      sessionName: 'other-res',
+      accelerator: 'A100',
+      machineShape: 'High-RAM',
+      reservedFor: 'someone-else',
+      reservedUntil: futureReserved,
+    });
+    await store.registerReadyCard({
+      endpoint: 'ep-auto-c',
+      accountId: 'acct-fast-2',
+      sessionName: 'auto-c-24g',
+      accelerator: 'L4',
+      machineShape: 'Standard',
+    });
+    await store.claimCard('ep-busy-owned', 'other-agent', 'busy work', {
+      accountId: 'acct-fast-1',
+      sessionName: 'busy-owned',
+      accelerator: 'G4',
+      machineShape: 'Standard',
+    });
+
+    const listCalls = new Map();
+    let failUnrelated = true;
+    const mockApi = {
+      async getCcuInfo() {
+        return { currentBalance: 250, consumptionRateHourly: 12, assignmentsCount: 1, eligibleGpus: ['A100', 'L4', 'G4'] };
+      },
+      async listAssignments(accountId) {
+        listCalls.set(accountId, (listCalls.get(accountId) || 0) + 1);
+        if (accountId === 'acct-unrelated' && failUnrelated) {
+          throw new Error('must not query unrelated account during lease fast-path claim');
+        }
+        if (accountId === 'acct-fast-1') {
+          return [
+            {
+              endpoint: 'ep-fast-a',
+              accelerator: 'A100',
+              shape: 1,
+              runtimeProxyInfo: {
+                token: 'secret-proxy-tok-fast-a',
+                url: 'https://8080-ep-fast-a.us-east1.prod.r.colab.dev',
+                tokenExpiresInSeconds: 3600,
+              },
+            },
+            {
+              endpoint: 'ep-reserved-other',
+              accelerator: 'A100',
+              shape: 1,
+              runtimeProxyInfo: {
+                token: 'secret-proxy-tok-other',
+                url: 'https://8080-ep-reserved-other.us-east1.prod.r.colab.dev',
+                tokenExpiresInSeconds: 3600,
+              },
+            },
+            {
+              endpoint: 'ep-busy-owned',
+              accelerator: 'G4',
+              shape: 0,
+              runtimeProxyInfo: {
+                token: 'secret-proxy-tok-busy',
+                url: 'https://8080-ep-busy-owned.us-east1.prod.r.colab.dev',
+                tokenExpiresInSeconds: 3600,
+              },
+            },
+          ];
+        }
+        if (accountId === 'acct-fast-2') {
+          return [
+            {
+              endpoint: 'ep-fast-b',
+              accelerator: 'A100',
+              shape: 1,
+              runtimeProxyInfo: {
+                token: 'secret-proxy-tok-fast-b',
+                url: 'https://8080-ep-fast-b.europe-west4.prod.r.colab.dev',
+                tokenExpiresInSeconds: 3500,
+              },
+            },
+            {
+              endpoint: 'ep-auto-c',
+              accelerator: 'L4',
+              shape: 0,
+              runtimeProxyInfo: {
+                token: 'secret-proxy-tok-auto-c',
+                url: 'https://8080-ep-auto-c.asia-southeast1.prod.r.colab.dev',
+                tokenExpiresInSeconds: 3400,
+              },
+            },
+          ];
+        }
+        return [];
+      },
+    };
+
+    const tools = new Map();
+    const mockServer = {
+      registerTool(name, cfg, handler) {
+        tools.set(name, { cfg, handler });
+      },
+    };
+    const cache = new cacheMod.DashboardCache();
+    agentToolsMod.registerAgentTools(
+      mockServer,
+      'ui://agy-colab/panel.html',
+      store,
+      { invalidateToken() {} },
+      mockApi,
+      cache,
+      undefined,
+      'test-build'
+    );
+
+    // 1. Batch claim targeted endpoints (2 succeed, 1 fails reservedByOther), skipping unrelated account & memoizing per account
+    const batchRes = await tools.get('colab_claim_card').handler({
+      endpoints: ['ep-fast-a', 'ep-fast-b', 'ep-reserved-other'],
+      owner: 'batch-owner',
+      note: 'dual-card shard',
+    });
+    assert.equal(listCalls.get('acct-unrelated') || 0, 0, 'fast-path claim must NOT query unrelated accounts');
+    assert.equal(listCalls.get('acct-fast-1'), 1, 'fast-path batch claim must memoize listAssignments per account');
+    assert.equal(listCalls.get('acct-fast-2'), 1, 'fast-path batch claim must memoize listAssignments per account');
+
+    assert.equal(batchRes.structuredContent.requestedCount, 3);
+    assert.equal(batchRes.structuredContent.claimedCount, 2);
+    assert.equal(batchRes.structuredContent.card.endpoint, 'ep-fast-a');
+    assert.equal(batchRes.structuredContent.cards.length, 2);
+    assert.equal(batchRes.structuredContent.failed.length, 1);
+    assert.match(batchRes.structuredContent.failed[0].reason, /预留中/);
+
+    const batchText = String(batchRes.content?.[0]?.text || '');
+    assert.ok(batchText.includes('ep-fast-a') && batchText.includes('ep-fast-b'), 'text must include both claimed endpoints');
+    assert.ok(batchText.includes('COLAB_CLI_CONFIG_DIR='), 'text must include COLAB_CLI_CONFIG_DIR directly');
+    assert.ok(batchText.includes('us-east1') && batchText.includes('europe-west4'), 'text must include extracted regions');
+    assert.ok(!batchText.includes('secret-proxy-tok'), 'content[0].text MUST NEVER expose raw proxyToken');
+
+    // 2. Auto-select count=2 claims remaining unreserved/eligible READY card (only ep-auto-c is unclaimed & unreserved)
+    const autoRes = await tools.get('colab_claim_card').handler({
+      owner: 'auto-owner',
+      count: 2,
+      note: 'auto batch',
+    });
+    assert.equal(autoRes.structuredContent.claimedCount, 1);
+    assert.equal(autoRes.structuredContent.card.endpoint, 'ep-auto-c');
+
+    // 3. colab_status includes endpoint=..., [READY/待用], [预留给 ...], and [owner=...]
+    failUnrelated = false;
+    const statusRes = await tools.get('colab_status').handler({});
+    const statusText = String(statusRes.content?.[0]?.text || '');
+    assert.ok(statusText.includes('endpoint=ep-reserved-other'), 'colab_status must include endpoint=');
+    assert.ok(statusText.includes('[READY/待用]'), 'colab_status must include [READY/待用]');
+    assert.ok(statusText.includes('[预留给 someone-else]'), 'colab_status must include [预留给 <owner>]');
+    assert.ok(statusText.includes('[owner=batch-owner]'), 'colab_status must include [owner=<owner>]');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -241,12 +241,25 @@ export const TaskPipeline: React.FC<TaskPipelineProps> = ({ tasks, runtimes }) =
           {tasks.map((task) => {
             const meta = statusMeta(task.status, isEn);
             const pct = Math.max(0, Math.min(100, Math.round(task.progress)));
-            const liveRt = task.assignedEndpoint ? runtimeByEndpoint.get(task.assignedEndpoint) : undefined;
-            const gpuOffline =
-              runtimesLoaded &&
-              task.status === 'running' &&
-              Boolean(task.assignedEndpoint) &&
-              !liveRt;
+            const boundEndpoints = Array.from(
+              new Set(
+                [
+                  ...(Array.isArray(task.assignedEndpoints) ? task.assignedEndpoints : []),
+                  ...(task.assignedEndpoint ? [task.assignedEndpoint] : []),
+                  ...(task.status === 'running'
+                    ? task.steps
+                        .filter((s) => s.status === 'running' && Boolean(s.assignedEndpoint))
+                        .map((s) => s.assignedEndpoint as string)
+                    : []),
+                ].filter((ep) => Boolean(ep && ep.trim())),
+              ),
+            );
+            const offlineEndpoints =
+              runtimesLoaded && task.status === 'running'
+                ? boundEndpoints.filter((ep) => !runtimeByEndpoint.has(ep))
+                : [];
+            const gpuOffline = offlineEndpoints.length > 0;
+            const liveRt = boundEndpoints[0] ? runtimeByEndpoint.get(boundEndpoints[0]) : undefined;
             const gpuLabel = task.assignedGpu || liveRt?.accelerator;
             const acctLabel = task.accountLabel || liveRt?.accountLabel;
             const liveUtil =
@@ -291,18 +304,41 @@ export const TaskPipeline: React.FC<TaskPipelineProps> = ({ tasks, runtimes }) =
                         className="badge crit"
                         title={
                           isEn
-                            ? `Assigned endpoint ${task.assignedEndpoint} not detected in active GPU pool`
-                            : `未在当前活跃卡池中检测到关联端点 ${task.assignedEndpoint}`
+                            ? `Assigned endpoint(s) not detected in active GPU pool: ${offlineEndpoints.join(', ')}`
+                            : `未在当前活跃卡池中检测到关联端点：${offlineEndpoints.join(', ')}`
                         }
                       >
-                        {pick('⚠️ 关联 GPU 已离线', '⚠️ Bound GPU Offline')}
+                        {offlineEndpoints.length > 1
+                          ? pick(
+                              `⚠️ ${offlineEndpoints.length}/${boundEndpoints.length} 张 GPU 已离线`,
+                              `⚠️ ${offlineEndpoints.length}/${boundEndpoints.length} GPUs Offline`,
+                            )
+                          : pick('⚠️ 关联 GPU 已离线', '⚠️ Bound GPU Offline')}
                       </span>
                     )}
-                    {gpuParts.length > 0 && (
-                      <span className="task-gpu-pill tabular" title={task.assignedEndpoint || gpuParts.join(' · ')}>
-                        {gpuParts.join(' · ')}
-                      </span>
-                    )}
+                    {boundEndpoints.length > 1
+                      ? boundEndpoints.map((ep) => {
+                          const rt = runtimeByEndpoint.get(ep);
+                          const epUtil =
+                            rt?.resources?.gpuUtilPct !== null && rt?.resources?.gpuUtilPct !== undefined
+                              ? `GPU ${Math.round(rt.resources.gpuUtilPct)}%`
+                              : null;
+                          const labelParts = [
+                            rt?.accelerator || ep.slice(0, 8),
+                            rt?.accountLabel,
+                            epUtil,
+                          ].filter((x): x is string => Boolean(x));
+                          return (
+                            <span key={ep} className="task-gpu-pill tabular" title={ep}>
+                              {labelParts.join(' · ')}
+                            </span>
+                          );
+                        })
+                      : gpuParts.length > 0 && (
+                          <span className="task-gpu-pill tabular" title={boundEndpoints[0] || gpuParts.join(' · ')}>
+                            {gpuParts.join(' · ')}
+                          </span>
+                        )}
                     {etaBadge && (
                       <span
                         className={`task-eta-pill tabular${etaBadge.tone === 'overdue' ? ' overdue' : etaBadge.tone === 'missing' ? ' missing' : ''}`}
@@ -338,11 +374,19 @@ export const TaskPipeline: React.FC<TaskPipelineProps> = ({ tasks, runtimes }) =
                 {task.steps.length > 0 && (
                   <div className="task-step-list">
                     {task.steps.map((step) => {
+                      const stepRt = step.assignedEndpoint
+                        ? runtimeByEndpoint.get(step.assignedEndpoint)
+                        : undefined;
                       const tag =
                         step.assignedGpu ||
+                        stepRt?.accelerator ||
+                        (step.assignedEndpoint ? step.assignedEndpoint : null) ||
                         (typeof step.minVramGb === 'number' && step.minVramGb > 0
                           ? `≥${step.minVramGb}G`
                           : null);
+                      const tagTitle = step.assignedEndpoint
+                        ? [step.assignedEndpoint, stepRt?.accountLabel].filter(Boolean).join(' · ')
+                        : undefined;
                       return (
                         <div key={step.id} className={`task-step-row ${step.status}`}>
                           <span className="task-step-glyph" aria-hidden="true">
@@ -352,7 +396,11 @@ export const TaskPipeline: React.FC<TaskPipelineProps> = ({ tasks, runtimes }) =
                             {step.name}
                           </span>
                           <span className="task-step-meta tabular">
-                            {tag && <span className="task-step-tag">{tag}</span>}
+                            {tag && (
+                              <span className="task-step-tag" title={tagTitle}>
+                                {tag}
+                              </span>
+                            )}
                             {typeof step.estMinutes === 'number' && step.estMinutes > 0 && (
                               <span className="task-step-est">~{formatDurationShort(step.estMinutes)}</span>
                             )}
