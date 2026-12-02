@@ -168,6 +168,28 @@ test('MCP stdio server initializes, serves ui:// resource, and enforces visibili
       assert.deepEqual(byName[raceAppTool]._meta?.ui?.visibility, ['app']);
     }
 
+    // Verify v1.3.2 data-plane colab_* tools & UI-only app_hub_* tools
+    for (const execTool of ['colab_exec', 'colab_exec_logs', 'colab_files', 'colab_kernel']) {
+      assert.ok(byName[execTool], `${execTool} must exist`);
+      assert.equal(byName[execTool]._meta?.ui?.visibility, undefined, `${execTool} must be model-visible`);
+    }
+    for (const hubTool of [
+      'app_hub_get',
+      'app_hub_save_token',
+      'app_hub_delete_token',
+      'app_hub_verify_token',
+      'app_hub_save_settings',
+      'app_hub_sync_runtime',
+    ]) {
+      assert.ok(byName[hubTool], `${hubTool} must exist`);
+      assert.deepEqual(byName[hubTool]._meta?.ui?.visibility, ['app'], `${hubTool} must stay app-only`);
+    }
+
+    const colabTools = toolsRes.tools.filter((t) => t.name.startsWith('colab_'));
+    const appTools = toolsRes.tools.filter((t) => t.name.startsWith('app_'));
+    assert.equal(colabTools.length, 17, `Expected 17 colab_* tools, got ${colabTools.length}`);
+    assert.equal(appTools.length, 29, `Expected 29 app_* tools, got ${appTools.length}`);
+
     const resRead = await client.request('resources/read', { uri: 'ui://agy-colab/panel.html' });
     assert.equal(resRead.contents[0].mimeType, 'text/html;profile=mcp-app');
     const html = resRead.contents[0].text;
@@ -324,6 +346,37 @@ test('MCP stdio server initializes, serves ui:// resource, and enforces visibili
     assert.equal(leasesDisk['m-s-smoke-test']?.accountId, 'acct-smoke');
     assert.equal(leasesDisk['m-s-smoke-test']?.owner, '');
     assert.equal(leasesDisk['m-s-smoke-test']?.state, undefined);
+
+    // Verify Model Hub token isolation: raw token NEVER leaves app_hub_* or appears in colab_status
+    const testHfSecret = 'hf_' + 'SmokeSecretVal'.repeat(2);
+    const saveHubRes = await client.request('tools/call', {
+      name: 'app_hub_save_token',
+      arguments: {
+        label: 'Smoke Profile',
+        token: testHfSecret,
+        note: 'smoke isolation check',
+        isDefault: true,
+        verify: false,
+      },
+    });
+    assert.ok(!saveHubRes.isError);
+    assert.ok(!JSON.stringify(saveHubRes).includes(testHfSecret), 'app_hub_save_token must not echo raw HF token');
+    assert.ok(saveHubRes.structuredContent.token.maskedToken.includes('...'));
+
+    const statusAfterHub = await client.request('tools/call', { name: 'colab_status', arguments: {} });
+    assert.ok(!statusAfterHub.isError);
+    assert.ok(
+      !JSON.stringify(statusAfterHub).includes(testHfSecret),
+      'colab_status must never expose raw HF token'
+    );
+    assert.equal(statusAfterHub.structuredContent.hubSummary?.totalTokens, 1);
+
+    const delHubRes = await client.request('tools/call', {
+      name: 'app_hub_delete_token',
+      arguments: { id: saveHubRes.structuredContent.token.id },
+    });
+    assert.ok(!delHubRes.isError);
+    assert.equal(delHubRes.structuredContent.deleted, true);
 
     // Parallel MCP tool burst over live stdio transport (Bug #4 regression check)
     const burst = await Promise.all([

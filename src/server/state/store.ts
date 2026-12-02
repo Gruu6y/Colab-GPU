@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import type { ProxyNodeConfig, ProxyPoolStrategy } from '../net/proxy-pool.js';
+import { maskHfToken, type ProxyNodeConfig, type ProxyPoolStrategy } from '../net/proxy-pool.js';
 import { withFileLock } from './file-lock.js';
 import {
   addManualCreditBatch,
@@ -72,6 +72,85 @@ export interface LeaseEntry {
   reservedUntil?: string;
   createdAt?: string;
   updatedAt: string;
+}
+
+export interface RuntimeSessionRecord {
+  endpoint: string;
+  accountId: string;
+  proxyUrl: string;
+  proxyToken: string;
+  tokenExpiresAt?: string;
+  accelerator?: string;
+  machineShape?: 'High-RAM' | 'Standard';
+  sessionName?: string;
+  kernelId?: string;
+  shellKernelId?: string;
+  hfInjectedHash?: string;
+  hfInjectedAt?: string;
+  updatedAt: string;
+}
+
+export interface HfTokenRecord {
+  id: string;
+  label: string;
+  token: string;
+  maskedToken: string;
+  note?: string;
+  username?: string;
+  fullname?: string;
+  tokenType?: 'fine-grained' | 'read' | 'write' | 'unknown';
+  isDefault: boolean;
+  lastVerifiedAt?: string;
+  lastVerifyOk?: boolean;
+  lastVerifyError?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface HubInjectionSettings {
+  autoInjectOnExec: boolean;
+  hfHomeDir: string;
+  enableHfTransfer: boolean;
+  defaultMirrorEndpoint: string;
+}
+
+export interface HubVaultData {
+  tokens: HfTokenRecord[];
+  settings: HubInjectionSettings;
+}
+
+export interface HfTokenPublicView {
+  id: string;
+  label: string;
+  maskedToken: string;
+  note?: string;
+  username?: string;
+  fullname?: string;
+  tokenType?: 'fine-grained' | 'read' | 'write' | 'unknown';
+  isDefault: boolean;
+  lastVerifiedAt?: string;
+  lastVerifyOk?: boolean;
+  lastVerifyError?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface HubPublicSummary {
+  totalTokens: number;
+  verifiedCount: number;
+  defaultTokenId?: string;
+  defaultTokenLabel?: string;
+  defaultUsername?: string;
+  autoInjectOnExec: boolean;
+  enableHfTransfer: boolean;
+  hfHomeDir: string;
+  defaultMirrorEndpoint: string;
+}
+
+export interface HubPublicState {
+  tokens: HfTokenPublicView[];
+  settings: HubInjectionSettings;
+  summary: HubPublicSummary;
 }
 
 export type TaskStatus = 'queued' | 'running' | 'done' | 'failed';
@@ -747,6 +826,8 @@ export class PluginStore {
   readonly ledgerPath: string;
   readonly tasksPath: string;
   readonly raceStatePath: string;
+  readonly runtimeSessionsPath: string;
+  readonly hubSecretsPath: string;
   readonly locksDir: string;
   private initPromise: Promise<void> | null = null;
   private readonly domainLocks = new Map<string, Promise<void>>();
@@ -759,6 +840,8 @@ export class PluginStore {
     this.ledgerPath = path.join(dataDir, 'balance-ledger.json');
     this.tasksPath = path.join(dataDir, 'tasks.json');
     this.raceStatePath = path.join(dataDir, 'race-state.json');
+    this.runtimeSessionsPath = path.join(dataDir, 'runtime-sessions.json');
+    this.hubSecretsPath = path.join(dataDir, 'hub-secrets.json');
     this.locksDir = path.join(dataDir, '.locks');
   }
 
@@ -826,6 +909,30 @@ export class PluginStore {
       }
       if (!fs.existsSync(this.tasksPath)) {
         writeJsonIfAbsent(this.tasksPath, []);
+      }
+      if (!fs.existsSync(this.runtimeSessionsPath)) {
+        writeJsonIfAbsent(this.runtimeSessionsPath, {});
+        try {
+          fs.chmodSync(this.runtimeSessionsPath, 0o600);
+        } catch {
+          // Windows may ignore POSIX permission bits
+        }
+      }
+      if (!fs.existsSync(this.hubSecretsPath)) {
+        writeJsonIfAbsent(this.hubSecretsPath, {
+          tokens: [],
+          settings: {
+            autoInjectOnExec: true,
+            hfHomeDir: '/root/.cache/huggingface',
+            enableHfTransfer: true,
+            defaultMirrorEndpoint: '',
+          },
+        });
+        try {
+          fs.chmodSync(this.hubSecretsPath, 0o600);
+        } catch {
+          // Windows may ignore POSIX permission bits
+        }
       }
     })().catch((err) => {
       if (this.initPromise === pending) {
@@ -1019,6 +1126,7 @@ export class PluginStore {
       }
     });
     await this.pruneMissingLeases(safeId, new Set());
+    await this.pruneRuntimeSessions(safeId, new Set());
     return true;
   }
 
@@ -1753,6 +1861,474 @@ export class PluginStore {
       if (nextList.length === existingList.length) return false;
       writeJsonAtomic(this.tasksPath, sortAndPruneTasks(nextList));
       return true;
+    });
+  }
+
+  // ---- Runtime Sessions (Persistent Control -> Data Plane Connection Map) ----
+
+  async getRuntimeSession(endpoint: string): Promise<RuntimeSessionRecord | null> {
+    await this.ensureInitialized();
+    const cleanEndpoint = endpoint.trim();
+    if (!cleanEndpoint) return null;
+    const all = readJsonSafe<Record<string, RuntimeSessionRecord>>(this.runtimeSessionsPath) ?? {};
+    return all[cleanEndpoint] ?? null;
+  }
+
+  async listRuntimeSessions(): Promise<Record<string, RuntimeSessionRecord>> {
+    await this.ensureInitialized();
+    return readJsonSafe<Record<string, RuntimeSessionRecord>>(this.runtimeSessionsPath) ?? {};
+  }
+
+  async upsertRuntimeSession(
+    endpoint: string,
+    patch: Partial<Omit<RuntimeSessionRecord, 'endpoint' | 'updatedAt'>> & { accountId?: string }
+  ): Promise<RuntimeSessionRecord> {
+    await this.ensureInitialized();
+    const cleanEndpoint = endpoint.trim();
+    if (!cleanEndpoint) {
+      throw new Error('endpoint 不能为空');
+    }
+    return this.withDomainLock('runtime-sessions', async () => {
+      const all = readJsonStrictForMutation<Record<string, RuntimeSessionRecord>>(this.runtimeSessionsPath) || {};
+      const existing = all[cleanEndpoint];
+      const accountId = patch.accountId ? sanitizeId(patch.accountId) : existing?.accountId ?? '';
+      if (!accountId) {
+        throw new Error('RuntimeSession 缺少 accountId');
+      }
+      const next: RuntimeSessionRecord = {
+        endpoint: cleanEndpoint,
+        accountId,
+        proxyUrl: patch.proxyUrl ?? existing?.proxyUrl ?? '',
+        proxyToken: patch.proxyToken ?? existing?.proxyToken ?? '',
+        ...(patch.tokenExpiresAt !== undefined
+          ? patch.tokenExpiresAt
+            ? { tokenExpiresAt: patch.tokenExpiresAt }
+            : {}
+          : existing?.tokenExpiresAt
+            ? { tokenExpiresAt: existing.tokenExpiresAt }
+            : {}),
+        ...(patch.accelerator !== undefined
+          ? patch.accelerator
+            ? { accelerator: patch.accelerator }
+            : {}
+          : existing?.accelerator
+            ? { accelerator: existing.accelerator }
+            : {}),
+        ...(patch.machineShape !== undefined
+          ? patch.machineShape
+            ? { machineShape: patch.machineShape }
+            : {}
+          : existing?.machineShape
+            ? { machineShape: existing.machineShape }
+            : {}),
+        ...(patch.sessionName !== undefined
+          ? patch.sessionName
+            ? { sessionName: patch.sessionName }
+            : {}
+          : existing?.sessionName
+            ? { sessionName: existing.sessionName }
+            : {}),
+        ...(patch.kernelId !== undefined
+          ? patch.kernelId
+            ? { kernelId: patch.kernelId }
+            : {}
+          : existing?.kernelId
+            ? { kernelId: existing.kernelId }
+            : {}),
+        ...(patch.shellKernelId !== undefined
+          ? patch.shellKernelId
+            ? { shellKernelId: patch.shellKernelId }
+            : {}
+          : existing?.shellKernelId
+            ? { shellKernelId: existing.shellKernelId }
+            : {}),
+        ...(patch.hfInjectedHash !== undefined
+          ? patch.hfInjectedHash
+            ? { hfInjectedHash: patch.hfInjectedHash }
+            : {}
+          : existing?.hfInjectedHash
+            ? { hfInjectedHash: existing.hfInjectedHash }
+            : {}),
+        ...(patch.hfInjectedAt !== undefined
+          ? patch.hfInjectedAt
+            ? { hfInjectedAt: patch.hfInjectedAt }
+            : {}
+          : existing?.hfInjectedAt
+            ? { hfInjectedAt: existing.hfInjectedAt }
+            : {}),
+        updatedAt: new Date().toISOString(),
+      };
+      all[cleanEndpoint] = next;
+      writeJsonAtomic(this.runtimeSessionsPath, all, { mode: 0o600 });
+      return next;
+    });
+  }
+
+  async removeRuntimeSession(endpoint: string): Promise<boolean> {
+    await this.ensureInitialized();
+    const cleanEndpoint = endpoint.trim();
+    if (!cleanEndpoint) return false;
+    return this.withDomainLock('runtime-sessions', async () => {
+      const all = readJsonStrictForMutation<Record<string, RuntimeSessionRecord>>(this.runtimeSessionsPath) || {};
+      if (!(cleanEndpoint in all)) return false;
+      delete all[cleanEndpoint];
+      writeJsonAtomic(this.runtimeSessionsPath, all, { mode: 0o600 });
+      return true;
+    });
+  }
+
+  async pruneRuntimeSessions(accountId: string, activeEndpoints: Set<string>): Promise<void> {
+    await this.ensureInitialized();
+    const safeAccountId = sanitizeId(accountId);
+    await this.withDomainLock('runtime-sessions', async () => {
+      const all = readJsonStrictForMutation<Record<string, RuntimeSessionRecord>>(this.runtimeSessionsPath) || {};
+      let changed = false;
+      for (const [ep, rec] of Object.entries(all)) {
+        if (rec.accountId === safeAccountId && !activeEndpoints.has(ep)) {
+          delete all[ep];
+          changed = true;
+        }
+      }
+      if (changed) {
+        writeJsonAtomic(this.runtimeSessionsPath, all, { mode: 0o600 });
+      }
+    });
+  }
+
+  // ---- HuggingFace Token Vault & Injection Settings ----
+
+  private normalizeHubSettingsRaw(raw: Partial<HubInjectionSettings> | undefined): HubInjectionSettings {
+    const hfHomeRaw = typeof raw?.hfHomeDir === 'string' ? raw.hfHomeDir.trim() : '';
+    const hfHomeDir =
+      hfHomeRaw && !/[\r\n\0]/.test(hfHomeRaw) ? hfHomeRaw : '/root/.cache/huggingface';
+    const mirrorRaw = typeof raw?.defaultMirrorEndpoint === 'string' ? raw.defaultMirrorEndpoint.trim() : '';
+    const defaultMirrorEndpoint = mirrorRaw.replace(/\/+$/, '');
+    return {
+      autoInjectOnExec: typeof raw?.autoInjectOnExec === 'boolean' ? raw.autoInjectOnExec : true,
+      hfHomeDir,
+      enableHfTransfer: typeof raw?.enableHfTransfer === 'boolean' ? raw.enableHfTransfer : true,
+      defaultMirrorEndpoint,
+    };
+  }
+
+  private normalizeHubVaultRaw(raw: Partial<HubVaultData> | undefined): HubVaultData {
+    const settings = this.normalizeHubSettingsRaw(raw?.settings);
+    const list = Array.isArray(raw?.tokens) ? raw.tokens : [];
+    const tokens: HfTokenRecord[] = [];
+    const seenIds = new Set<string>();
+    const nowIso = new Date().toISOString();
+
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Partial<HfTokenRecord>;
+      const rawToken = typeof rec.token === 'string' ? rec.token.trim() : '';
+      if (!rawToken) continue;
+      const rawId = typeof rec.id === 'string' && rec.id.trim() ? sanitizeId(rec.id) : sanitizeId(rec.label || 'hf');
+      let uniqueId = rawId;
+      let suffix = 2;
+      while (seenIds.has(uniqueId)) {
+        uniqueId = `${rawId}-${suffix}`;
+        suffix += 1;
+      }
+      seenIds.add(uniqueId);
+      const label = typeof rec.label === 'string' && rec.label.trim() ? rec.label.trim() : uniqueId;
+      tokens.push({
+        id: uniqueId,
+        label,
+        token: rawToken,
+        maskedToken: maskHfToken(rawToken),
+        ...(typeof rec.note === 'string' && rec.note.trim() ? { note: rec.note.trim() } : {}),
+        ...(typeof rec.username === 'string' && rec.username.trim() ? { username: rec.username.trim() } : {}),
+        ...(typeof rec.fullname === 'string' && rec.fullname.trim() ? { fullname: rec.fullname.trim() } : {}),
+        ...(rec.tokenType ? { tokenType: rec.tokenType } : {}),
+        isDefault: Boolean(rec.isDefault),
+        ...(typeof rec.lastVerifiedAt === 'string' ? { lastVerifiedAt: rec.lastVerifiedAt } : {}),
+        ...(typeof rec.lastVerifyOk === 'boolean' ? { lastVerifyOk: rec.lastVerifyOk } : {}),
+        ...(typeof rec.lastVerifyError === 'string' && rec.lastVerifyError.trim()
+          ? { lastVerifyError: rec.lastVerifyError.trim() }
+          : {}),
+        createdAt: typeof rec.createdAt === 'string' ? rec.createdAt : nowIso,
+        updatedAt: typeof rec.updatedAt === 'string' ? rec.updatedAt : nowIso,
+      });
+    }
+
+    if (tokens.length > 0 && !tokens.some((t) => t.isDefault)) {
+      tokens[0].isDefault = true;
+    } else if (tokens.filter((t) => t.isDefault).length > 1) {
+      let kept = false;
+      for (const t of tokens) {
+        if (t.isDefault) {
+          if (!kept) kept = true;
+          else t.isDefault = false;
+        }
+      }
+    }
+
+    return { tokens, settings };
+  }
+
+  private toPublicHubState(vault: HubVaultData): HubPublicState {
+    const tokens: HfTokenPublicView[] = vault.tokens.map(({ token: _secret, ...rest }) => ({ ...rest }));
+    const def = tokens.find((t) => t.isDefault) ?? tokens[0];
+    const verifiedCount = tokens.filter((t) => t.lastVerifyOk === true).length;
+    return {
+      tokens,
+      settings: { ...vault.settings },
+      summary: {
+        totalTokens: tokens.length,
+        verifiedCount,
+        ...(def
+          ? {
+              defaultTokenId: def.id,
+              defaultTokenLabel: def.label,
+              ...(def.username ? { defaultUsername: def.username } : {}),
+            }
+          : {}),
+        autoInjectOnExec: vault.settings.autoInjectOnExec,
+        enableHfTransfer: vault.settings.enableHfTransfer,
+        hfHomeDir: vault.settings.hfHomeDir,
+        defaultMirrorEndpoint: vault.settings.defaultMirrorEndpoint,
+      },
+    };
+  }
+
+  async getHubVaultRaw(): Promise<HubVaultData> {
+    await this.ensureInitialized();
+    const raw = readJsonSafe<Partial<HubVaultData>>(this.hubSecretsPath) ?? {};
+    return this.normalizeHubVaultRaw(raw);
+  }
+
+  async getHubPublicState(): Promise<HubPublicState> {
+    const vault = await this.getHubVaultRaw();
+    return this.toPublicHubState(vault);
+  }
+
+  async listHubSecretValues(): Promise<string[]> {
+    const vault = await this.getHubVaultRaw();
+    return vault.tokens.map((t) => t.token).filter(Boolean);
+  }
+
+  async getHfTokenRawById(id: string): Promise<HfTokenRecord | null> {
+    const vault = await this.getHubVaultRaw();
+    const target = id.trim();
+    return vault.tokens.find((t) => t.id === target) ?? null;
+  }
+
+  async resolveHfToken(selector?: string): Promise<HfTokenRecord | null> {
+    const vault = await this.getHubVaultRaw();
+    if (vault.tokens.length === 0) return null;
+    const clean = typeof selector === 'string' ? selector.trim() : '';
+    if (!clean) {
+      return vault.tokens.find((t) => t.isDefault) ?? vault.tokens[0] ?? null;
+    }
+    const lower = clean.toLowerCase();
+    return (
+      vault.tokens.find((t) => t.id === clean || t.id.toLowerCase() === lower) ??
+      vault.tokens.find((t) => t.label.toLowerCase() === lower) ??
+      null
+    );
+  }
+
+  async saveHfToken(input: {
+    id?: string;
+    label: string;
+    token?: string;
+    note?: string;
+    isDefault?: boolean;
+  }): Promise<HfTokenRecord> {
+    await this.ensureInitialized();
+    const label = input.label.trim();
+    if (!label) {
+      throw new Error('Token 名称 (label) 不能为空');
+    }
+    if (/[\r\n\0]/.test(label)) {
+      throw new Error('Token 名称包含非法换行或控制字符');
+    }
+
+    return this.withDomainLock('hub-secrets', async () => {
+      const raw = readJsonStrictForMutation<Partial<HubVaultData>>(this.hubSecretsPath) || {};
+      const vault = this.normalizeHubVaultRaw(raw);
+      const nowIso = new Date().toISOString();
+      const targetId = input.id?.trim();
+
+      let saved: HfTokenRecord;
+      if (targetId) {
+        const idx = vault.tokens.findIndex((t) => t.id === targetId);
+        if (idx === -1) {
+          throw new Error(`未找到 HuggingFace Token: ${targetId}`);
+        }
+        const existing = vault.tokens[idx];
+        const nextToken = input.token !== undefined && input.token.trim() ? input.token.trim() : existing.token;
+        if (/[\s\r\n\0]/.test(nextToken)) {
+          throw new Error('HuggingFace Token 不能包含空格或换行符');
+        }
+        const tokenChanged = nextToken !== existing.token;
+        const nextNote = input.note !== undefined ? input.note.trim() || undefined : existing.note;
+        const makeDefault = input.isDefault === true || existing.isDefault;
+
+        if (makeDefault) {
+          for (const t of vault.tokens) t.isDefault = false;
+        }
+        saved = {
+          ...existing,
+          label,
+          token: nextToken,
+          maskedToken: maskHfToken(nextToken),
+          ...(nextNote !== undefined ? { note: nextNote } : {}),
+          isDefault: makeDefault,
+          updatedAt: nowIso,
+        };
+        if (nextNote === undefined) delete saved.note;
+        if (tokenChanged) {
+          delete saved.username;
+          delete saved.fullname;
+          delete saved.tokenType;
+          delete saved.lastVerifiedAt;
+          delete saved.lastVerifyOk;
+          delete saved.lastVerifyError;
+        }
+        vault.tokens[idx] = saved;
+      } else {
+        const rawToken = (input.token ?? '').trim();
+        if (!rawToken) {
+          throw new Error('HuggingFace Token 不能为空');
+        }
+        if (/[\s\r\n\0]/.test(rawToken)) {
+          throw new Error('HuggingFace Token 不能包含空格或换行符');
+        }
+        const baseId = sanitizeId(label);
+        const existingIds = new Set(vault.tokens.map((t) => t.id));
+        let uniqueId = baseId;
+        let suffix = 2;
+        while (existingIds.has(uniqueId)) {
+          uniqueId = `${baseId}-${suffix}`;
+          suffix += 1;
+        }
+        const makeDefault = input.isDefault === true || vault.tokens.length === 0;
+        if (makeDefault) {
+          for (const t of vault.tokens) t.isDefault = false;
+        }
+        const note = input.note?.trim() || undefined;
+        saved = {
+          id: uniqueId,
+          label,
+          token: rawToken,
+          maskedToken: maskHfToken(rawToken),
+          ...(note !== undefined ? { note } : {}),
+          isDefault: makeDefault,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        vault.tokens.push(saved);
+      }
+
+      const normalized = this.normalizeHubVaultRaw(vault);
+      writeJsonAtomic(this.hubSecretsPath, normalized, { mode: 0o600 });
+      const finalRec = normalized.tokens.find((t) => t.id === saved.id) ?? saved;
+      return finalRec;
+    });
+  }
+
+  async updateHfTokenVerification(
+    id: string,
+    verification: {
+      ok: boolean;
+      username?: string;
+      fullname?: string;
+      tokenType?: HfTokenRecord['tokenType'];
+      error?: string;
+      checkedAt?: string;
+    }
+  ): Promise<HfTokenRecord | null> {
+    await this.ensureInitialized();
+    const targetId = id.trim();
+    if (!targetId) return null;
+    return this.withDomainLock('hub-secrets', async () => {
+      const raw = readJsonStrictForMutation<Partial<HubVaultData>>(this.hubSecretsPath) || {};
+      const vault = this.normalizeHubVaultRaw(raw);
+      const idx = vault.tokens.findIndex((t) => t.id === targetId);
+      if (idx === -1) return null;
+      const cur = vault.tokens[idx];
+      const nowIso = verification.checkedAt || new Date().toISOString();
+      const updated: HfTokenRecord = {
+        ...cur,
+        lastVerifiedAt: nowIso,
+        lastVerifyOk: verification.ok,
+        ...(verification.ok
+          ? {
+              ...(verification.username ? { username: verification.username } : {}),
+              ...(verification.fullname ? { fullname: verification.fullname } : {}),
+              ...(verification.tokenType ? { tokenType: verification.tokenType } : {}),
+            }
+          : {}),
+        ...(!verification.ok && verification.error ? { lastVerifyError: verification.error } : {}),
+        updatedAt: nowIso,
+      };
+      if (verification.ok) {
+        delete updated.lastVerifyError;
+      }
+      vault.tokens[idx] = updated;
+      const normalized = this.normalizeHubVaultRaw(vault);
+      writeJsonAtomic(this.hubSecretsPath, normalized, { mode: 0o600 });
+      return normalized.tokens.find((t) => t.id === targetId) ?? updated;
+    });
+  }
+
+  async deleteHfToken(id: string): Promise<boolean> {
+    await this.ensureInitialized();
+    const targetId = id.trim();
+    if (!targetId) return false;
+    return this.withDomainLock('hub-secrets', async () => {
+      const raw = readJsonStrictForMutation<Partial<HubVaultData>>(this.hubSecretsPath) || {};
+      const vault = this.normalizeHubVaultRaw(raw);
+      const before = vault.tokens.length;
+      const filtered = vault.tokens.filter((t) => t.id !== targetId);
+      if (filtered.length === before) return false;
+      const normalized = this.normalizeHubVaultRaw({
+        tokens: filtered,
+        settings: vault.settings,
+      });
+      writeJsonAtomic(this.hubSecretsPath, normalized, { mode: 0o600 });
+      return true;
+    });
+  }
+
+  async updateHubSettings(patch: Partial<HubInjectionSettings>): Promise<HubInjectionSettings> {
+    await this.ensureInitialized();
+    if (patch.hfHomeDir !== undefined) {
+      const dir = patch.hfHomeDir.trim();
+      if (!dir || /[\r\n\0]/.test(dir)) {
+        throw new Error('HF_HOME 目录路径无效');
+      }
+    }
+    if (patch.defaultMirrorEndpoint !== undefined) {
+      const m = patch.defaultMirrorEndpoint.trim();
+      if (m) {
+        let parsed: URL;
+        try {
+          parsed = new URL(m);
+        } catch {
+          throw new Error('HF_ENDPOINT 镜像地址必须是合法的 http:// 或 https:// URL');
+        }
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          throw new Error('HF_ENDPOINT 镜像地址仅支持 http:// 或 https://');
+        }
+      }
+    }
+
+    return this.withDomainLock('hub-secrets', async () => {
+      const raw = readJsonStrictForMutation<Partial<HubVaultData>>(this.hubSecretsPath) || {};
+      const vault = this.normalizeHubVaultRaw(raw);
+      const nextSettings = this.normalizeHubSettingsRaw({
+        ...vault.settings,
+        ...patch,
+      });
+      const normalized = this.normalizeHubVaultRaw({
+        tokens: vault.tokens,
+        settings: nextSettings,
+      });
+      writeJsonAtomic(this.hubSecretsPath, normalized, { mode: 0o600 });
+      return normalized.settings;
     });
   }
 }

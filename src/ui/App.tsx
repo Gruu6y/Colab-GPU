@@ -6,6 +6,7 @@ import {
   type SettingsModalTab,
 } from './components/AuthProxyModal';
 import { ConfirmDialog } from './components/ConfirmDialog';
+import { ModelHubPage } from './components/ModelHubPage';
 import { RaceArena, type StartRaceInput } from './components/RaceArena';
 import { RuntimeCard } from './components/RuntimeCard';
 import { StatusBeacon } from './components/StatusBeacon';
@@ -26,6 +27,7 @@ import type {
   AppPage,
   DashboardSnapshot,
   GpuCandidateId,
+  HubPublicSummary,
   PluginConfig,
   RuntimeView,
   UpdateCheckResult,
@@ -1458,6 +1460,7 @@ export const App: React.FC = () => {
         runningTaskCount={runningTaskCount}
         queuedTaskCount={queuedTaskCount}
         totalTaskCount={tasks.length}
+        hubSummary={dashboard.hubSummary ?? null}
         race={races[0] ?? null}
         races={races}
         racerOpen={racerExpanded}
@@ -1727,7 +1730,7 @@ export const App: React.FC = () => {
             )}
           </div>
         </main>
-      ) : (
+      ) : activePage === 'tasks' ? (
         <main className="tasks-layout">
           <div className="pool-context-strip">
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -1761,6 +1764,15 @@ export const App: React.FC = () => {
 
           <TaskPipeline tasks={tasks} runtimes={dashboard.runtimes} />
         </main>
+      ) : (
+        <ModelHubPage
+          runtimes={dashboard.runtimes}
+          hostConnected={hostConnected}
+          onNavigatePools={() => setActivePage('pools')}
+          onHubSummaryChange={(summary: HubPublicSummary) =>
+            setDashboard((prev) => ({ ...prev, hubSummary: summary }))
+          }
+        />
       )}
 
       <AuthProxyModal

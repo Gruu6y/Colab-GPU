@@ -80,6 +80,7 @@ test('Gate 4: Zero innerHTML/XSS sinks and zero private secrets or local machine
   }
 
   const secretPatterns = [
+    /\bhf_[A-Za-z0-9]{20,}\b/,
     /\bsk-[A-Za-z0-9_-]{20,}\b/,
     /\bAIza[A-Za-z0-9_-]{20,}\b/,
     /\bghp_[A-Za-z0-9]{20,}\b/,
@@ -105,6 +106,7 @@ test('Gate 4: Zero innerHTML/XSS sinks and zero private secrets or local machine
 test('Gate 5: Built MCP bundle sizes stay compact and inject build-id handshake', () => {
   const uiHtmlPath = path.join(repoRoot, 'dist', 'ui', 'index.html');
   const serverPath = path.join(repoRoot, 'dist', 'server.mjs');
+  const colabRunPath = path.join(repoRoot, 'dist', 'colab-run.mjs');
   if (!fs.existsSync(uiHtmlPath) || !fs.existsSync(serverPath)) {
     return;
   }
@@ -112,6 +114,9 @@ test('Gate 5: Built MCP bundle sizes stay compact and inject build-id handshake'
   const serverBytes = fs.statSync(serverPath).size;
   assert.ok(uiBytes < 2 * 1024 * 1024, `dist/ui/index.html too large: ${uiBytes} B`);
   assert.ok(serverBytes < 1024 * 1024, `dist/server.mjs too large: ${serverBytes} B`);
+  assert.ok(fs.existsSync(colabRunPath), 'dist/colab-run.mjs must exist after build');
+  const colabRunBytes = fs.statSync(colabRunPath).size;
+  assert.ok(colabRunBytes < 512 * 1024, `dist/colab-run.mjs too large: ${colabRunBytes} B`);
 
   const serverCode = fs.readFileSync(serverPath, 'utf8');
   assert.ok(serverCode.includes('__AGY_DISK_BUILD_ID__'), 'dist/server.mjs must inject __AGY_DISK_BUILD_ID__');

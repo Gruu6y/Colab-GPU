@@ -8,13 +8,13 @@
 
 [English](../README.md) | **简体中文 (当前)**
 
-亚秒级并发 API 抢卡 · 直连 Colab API + OAuth2 PKCE · 多出口代理池与熔断器 · 多信号防空烧雷达 · 原子卡位租约 · 中英双语 Sidecar 控制台
+亚秒级并发 API 抢卡 · 直连 Colab API + OAuth2 PKCE · 原生 GPU 数据面执行 & 零 Token CLI · 多份 HF 模型凭据库 · 多出口代理池与熔断器 · 中英双语 Sidecar 控制台
 
 [**路线图与多宿主支持**](./ROADMAP.md) · [**架构宪章**](../.github/ARCHITECTURE.md) · [**更新日志**](../CHANGELOG.md) · [**下载发布包 (Releases)**](https://github.com/Gruu6y/Colab-GPU/releases) · [**社区讨论 (Discussions)**](https://github.com/Gruu6y/Colab-GPU/discussions) · [**问题反馈 (Issues)**](https://github.com/Gruu6y/Colab-GPU/issues)
 
 <p>
   <a href="https://github.com/Gruu6y/Colab-GPU/releases"><img src="https://img.shields.io/github/v/release/Gruu6y/Colab-GPU?style=flat-square&color=3186ff&label=Release" alt="Latest Release" /></a>
-  <img src="https://img.shields.io/badge/Version-1.3.1-0f172a?style=flat-square" alt="Version 1.3.1" />
+  <img src="https://img.shields.io/badge/Version-1.3.2-0f172a?style=flat-square" alt="Version 1.3.2" />
   <img src="https://img.shields.io/badge/抢卡速度-全%20GitHub%20最快%20(亚秒级%20API%20并发)-ef4444?style=flat-square" alt="全 GitHub 最快抢卡速度" />
   <img src="https://img.shields.io/badge/Protocol-Colab%20API%20%2B%20OAuth2%20PKCE-f59e0b?style=flat-square" alt="Colab API + OAuth2 PKCE" />
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-1e293b?style=flat-square" alt="Platform" />
@@ -23,12 +23,12 @@
   <a href="../LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-2563eb?style=flat-square" alt="License: GPL-3.0" /></a>
   <a href="../NOTICE"><img src="https://img.shields.io/badge/Attribution-Required%20(NOTICE)-8b5cf6?style=flat-square" alt="Attribution Required" /></a>
 </p>
-<p><sub>🟢 <strong>v1.3.1 正式开源发布</strong> — 这个插件目前<strong>暂时只支持 Antigravity</strong>；只要有用户 <a href="https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml"><strong>提出 Issue</strong></a> 指定你想用的 Harness（如 Claude Code、Cursor、Codex、Windsurf、Cline 等），会<strong>立刻增加对用户提出的 Harness 的支持</strong>！</sub></p>
+<p><sub>🟢 <strong>v1.3.2 正式开源发布</strong> — 这个插件目前<strong>暂时只支持 Antigravity</strong>；只要有用户 <a href="https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml"><strong>提出 Issue</strong></a> 指定你想用的 Harness（如 Claude Code、Cursor、Codex、Windsurf、Cline 等），会<strong>立刻增加对用户提出的 Harness 的支持</strong>！</sub></p>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./images/hero-dark-zh.png" />
   <source media="(prefers-color-scheme: light)" srcset="./images/hero-light-zh.png" />
-  <img src="./images/hero-dark-zh.png" width="100%" alt="Colab GPU v1.3.1 中文控制台面板实机截图" />
+  <img src="./images/hero-dark-zh.png" width="100%" alt="Colab GPU v1.3.2 中文控制台面板实机截图" />
 </picture>
 
 <sub>上图为直接基于编译产物 <code>dist/ui/index.html</code> 渲染的深/浅双色真实中文控制台截图，使用虚构 <code>@example.com</code> 账号与示例任务生成，不含任何真实邮箱、代理账密、Token 或个人工作区数据；控制台右上角支持 <code>EN / 中文</code> 一键实时切换。</sub>
@@ -40,7 +40,7 @@
 > **Colab GPU (`agy-colab`) 为独立开源项目，与 Google LLC 无任何隶属、赞助或官方背书关系。**
 > 文中提及的 “Google”、“Google Colab” 与 “Antigravity” 仅作兼容性说明用途。
 >
-> **关于宿主 Harness 支持范围**：`v1.3.1` 当前**暂时只支持 Google Antigravity**；**只要有用户提交 Issue 提出想要接入其他 Harness / MCP Host**（例如 Claude Code、Cursor、Codex、Windsurf、Cline、Zed 等），我们会**立刻排期并增加对应 Harness 的适配支持**！👉 [**提交 Harness 适配需求**](https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml)
+> **关于宿主 Harness 支持范围**：`v1.3.2` 当前**暂时只支持 Google Antigravity**；**只要有用户提交 Issue 提出想要接入其他 Harness / MCP Host**（例如 Claude Code、Cursor、Codex、Windsurf、Cline、Zed 等），我们会**立刻排期并增加对应 Harness 的适配支持**！👉 [**提交 Harness 适配需求**](https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml)
 
 > **为什么做这个项目？—— `colab-cli` 实在太难用，试遍全 GitHub 开源项目都抢不到卡，无奈自研全网最快抢卡引擎**
 >
@@ -56,7 +56,8 @@
 
 ## 核心亮点
 
-- **零浪费 Agent 协作协议、服务端长轮询与原子自动认领抢卡**：`v1.3.1` 废除定时轮询抢卡与 5–8 分钟 LLM 定时汇报心跳，改为事件驱动工作流，保护 Prompt Cache 命中率并消除 >70% 空转 Token 浪费。`colab_race_start` / `colab_race_status` 新增 `waitSec`（`0..45`，服务端内 `RaceManager.waitForUpdate` 阻塞等待）与 `autoClaim`（返回前原子认领获胜待用卡）参数，`colab_status` 直接在 `[READY/待用]` 行输出 `COLAB_CLI_CONFIG_DIR`。
+- **原生 GPU 数据面执行 API 与零泄漏 Model Hub 凭据页（`v1.3.2`）**：新增 `colab_exec` / `colab_exec_logs` / `colab_files` / `colab_kernel` 四个工具与零 Token CLI `dist/colab-run.mjs`，直连 Colab Jupyter Proxy + WebSocket 执行 Python/Shell、后台任务日志长轮询及双向文件传输，纯 OAuth 账号无需外部 `colab-cli` 开箱即用；控制台新增 **`🤗 模型凭据`** 页面，支持多份 HuggingFace Token 保存与在线校验，在远端拉取受限模型前静默注入并全链路脱敏。
+- **零浪费 Agent 协作协议、服务端长轮询与原子自动认领抢卡**：废除定时轮询抢卡与 5–8 分钟 LLM 定时汇报心跳，改为事件驱动工作流，保护 Prompt Cache 命中率并消除 >70% 空转 Token 浪费。`colab_race_start` / `colab_race_status` 新增 `waitSec`（`0..45`，服务端内 `RaceManager.waitForUpdate` 阻塞等待）与 `autoClaim`（返回前原子认领获胜待用卡）参数，`colab_status` 直接在 `[READY/待用]` 行输出 `COLAB_CLI_CONFIG_DIR`。
 - **零 Token 本地任务池 CLI 与 ETA 感知防空烧**：`colab_task_create` 返回独立 `task-ping.mjs` 命令（`taskPingCommand`），长任务可在本地以 **0 LLM Token** 更新进度、步骤与 ETA（自动脱敏代理凭据）；后台自动续期 `proxyToken`（过期前约 15 分钟）并在文件锁保护下无损同步 `sessions.json`（严格保留运行中的 `kernel_id`/`session_id`/`running`）；防空烧雷达在任务 `estimatedFinishAt` 窗口内且内核忙碌时自动抑制误报。
 - **单会话多卡并行分片与亚秒级多账号并发抢卡（`AIMD 429` + `file-lock`）**：支持**单个 Agent 会话并行驱动 2–4 张 GPU**（通过 `colab_claim_card` 的 `endpoints` / `sessionNames` / `count` 原子批量 Fast-Path 认领，直出 `COLAB_CLI_CONFIG_DIR` 无需翻找文件），原生多卡任务绑定（`assignedEndpoints` + 步骤级 `assignedEndpoint` + 已完成分片提前解绑停卡），并在多卡抢卡获胜与清尾期间**自动续期前面已获胜待用卡的 `120s` 预留（`renewReadyReservations`）**；`colab_race_start` 强制要求 `owner` 并支持 `maxAccounts` 控制扫号范围，严防 `A100 80G` 隐式降级并自动清退超抢尾卡。
 - **直连 Google Colab API + 凭据冻结 / 解冻与安全删除**：原生采用 OAuth2 PKCE 授权与 Refresh Token 隔离持久化（免建 GCP 项目，支持 `AGY_COLAB_OAUTH_CLIENT_*` 覆盖与 `~/.colab-accounts` ADC 扫描导入），全程通过 `undici` 直连 Colab API。支持**一键冻结 / 解冻凭据**（原地保留配置的同时零 API 轮询、拦截 Token 刷新、移出抢卡与后台保活，并在冻结前 Fail-Closed 核验在跑卡）以及**安全删号**（同步清理本地目录、租约、FIFO 账本与 412 冷却状态）。
@@ -76,6 +77,7 @@
 | **多账号与鉴权** | 多号切换繁琐、会话管理混乱 | 共用浏览器上下文、Cookie 频繁过期重登 | **多账号隔离 OAuth2 PKCE**（自动刷新 Token、零 Cookie、零 GCP 配置） |
 | **多出口与流控** | 无代理池、无 `429` 退避隔离，一限流全阻塞 | 所有标签共用单一全局代理规则 | **`per_account` / `fastest` / `round_robin` 多出口代理池** + 指数熔断 + 孤立 `429/412` 冷却 |
 | **防空烧与长任务** | 无防空烧告警、无幽灵卡探测、无 Token 续期，CU 白烧 | 依赖假保活网页标签，长任务动辄断连 | **多信号防空烧雷达** + **`colab_refresh_card_token`** 原地热续期（>60m）+ Agent 原子租约池 |
+| **远程执行与权重拉取** | 外部 CLI 脆弱、纯 OAuth 账号无法直接运行、模型侧易泄露 `HF_TOKEN` | 依赖手动贴入 Notebook Cell；明文粘贴凭据风险高 | **`colab_exec` / `colab_exec_logs` / `colab_files` / `colab_kernel`** + 零 Token **`dist/colab-run.mjs`** + **`🤗 模型凭据`** 静默注入 |
 
 ---
 
@@ -93,6 +95,7 @@
 | **代理池与凭据管控** | 多节点高可用分流与安全冻结/删除谷歌账号 | `per_account` / `fastest` / `round_robin` 熔断 + Fail-Closed 冻结/解冻与删号清理 |
 | **防空烧与后台保活** | 杜绝卡在后台空耗 CU 并保持长任务活跃 | 多信号融合 + 紧凑 RAM/磁盘条 + 默认开启 `60s` 后台 TFE 心跳（幽灵卡豁免） |
 | **单/多卡租约与任务池** | 跨进程防冲突与单会话 2–4 卡分片透明调度 | OS `file-lock` + 批量 Fast-Path `colab_claim_card` + `assignedEndpoints` / 步骤级分片 + 强制 ETA + 零 Token `task-ping.mjs` + 后台 Token 自动续期 |
+| **原生 GPU 执行与模型凭据库** | 纯 OAuth/传统账号免依赖直连跑代码、传文件与安全拉取受限权重 | Jupyter WS/HTTP `RuntimeExecutor` + 后台 `/tmp/agy_jobs/` + 零 Token `dist/colab-run.mjs` + `hub-secrets.json`（`0600`）多份 HF Token 静默注入 |
 
 ### 2. 双可见性 MCP 架构设计
 
@@ -100,9 +103,9 @@
   <img src="./images/architecture-zh.png" width="100%" alt="Colab GPU 双可见性 MCP 架构图（中文版）" />
 </p>
 
-**严格的模型权限与前端权限隔离（`13` 个模型可见 Agent 工具 vs. `23` 个仅前端可见 UI 工具）**：
-- **模型可见 Agent 工具（`colab_*`）**：`colab_open_panel`、`colab_status`、`colab_discover_ready_cards`、`colab_claim_card`、`colab_refresh_card_token`、`colab_release_card`、`colab_race_start`、`colab_race_status`、`colab_race_stop`、`colab_task_create`、`colab_task_update`、`colab_task_list`、`colab_task_remove`。（其中 `colab_race_start` 强制要求传入 `owner`、用户确认 `userConfirmed: true`、显式指定卡型，支持跨进程互不重叠账号并行与可选 `maxAccounts` 上限，单次最多 `4` 张卡与 `30–900` 秒超时；`colab_claim_card` 支持通过 `endpoints`/`sessionNames`/`count` 一次批量 Fast-Path 认领 `1..4` 张卡并直出 `COLAB_CLI_CONFIG_DIR`。）
-- **仅前端 UI 可见工具（`app_*`，`visibility: ['app']`）**：完全隐藏在 Sidecar 面板上下文内，不占用 LLM 工具窗口，覆盖看板查询、配置热保存、多节点代理测速、OAuth 授权、凭据冻结/解冻（`app_account_set_frozen`）与删除（`app_account_remove`）、算力批次回填、手工抢停卡、Snooze 与 60s 后台保活开关（`app_set_keepalive`）以及内置插件检查/升级（`app_check_update` / `app_apply_update`）。
+**严格的模型权限与前端权限隔离（`17` 个模型可见 Agent 工具 vs. `29` 个仅前端可见 UI 工具）**：
+- **模型可见 Agent 工具（`colab_*`）**：`colab_open_panel`、`colab_status`、`colab_discover_ready_cards`、`colab_claim_card`、`colab_refresh_card_token`、`colab_release_card`、`colab_exec`、`colab_exec_logs`、`colab_files`、`colab_kernel`、`colab_race_start`、`colab_race_status`、`colab_race_stop`、`colab_task_create`、`colab_task_update`、`colab_task_list`、`colab_task_remove`。（其中 `colab_race_start` 强制要求传入 `owner`、用户确认 `userConfirmed: true`、显式指定卡型，支持跨进程互不重叠账号并行与可选 `maxAccounts` 上限，单次最多 `4` 张卡与 `30–900` 秒超时；`colab_claim_card` 支持批量 Fast-Path 认领 `1..4` 张卡并直出 `COLAB_CLI_CONFIG_DIR` 与 `colabRunCommand`；`colab_exec*` / `colab_files` / `colab_kernel` 直接在后端注入凭据并驱动卡内运行，永不回传明文 Token。）
+- **仅前端 UI 可见工具（`app_*`，`visibility: ['app']`）**：完全隐藏在 Sidecar 面板上下文内，不占用 LLM 工具窗口，覆盖看板查询、配置热保存、多节点代理测速、OAuth 授权、凭据冻结/解冻（`app_account_set_frozen`）与删除（`app_account_remove`）、算力批次回填、手工抢停卡、Snooze、60s 后台保活开关（`app_set_keepalive`）、内置插件检查/升级（`app_check_update` / `app_apply_update`）以及 **`🤗 模型凭据` 多份 HF Token 管理**（`app_hub_get`、`app_hub_save_token`、`app_hub_delete_token`、`app_hub_verify_token`、`app_hub_save_settings`、`app_hub_sync_runtime`）。
 
 <details>
 <summary><strong>技术深潜：单会话多卡分片、跨进程多会话抢卡、60s 后台保活与防分脑持久化（点击展开）</strong></summary>
@@ -111,7 +114,8 @@
 2. **默认开启 60s 后台保活与凭据冻结闭环（`src/server/colab/keepalive.ts`、`auth.ts`）**：`KeepAliveManager` 在无前端面板时持续以 60 秒间隔发送 Colab TFE 保活心跳（幽灵卡默认豁免）；执行冻结（`app_account_set_frozen`）或删号（`app_account_remove`）时执行 Fail-Closed 在跑卡校验（仅网络/鉴权异常时支持 `force: true` 覆盖），冻结后实现零 Google API 轮询与保活/412 自动清理。
 3. **多出口代理池隔离与凭据脱敏（`src/server/net/proxy-pool.ts` / `http.ts`）**：`per_account` 基于账号 ID 确定性哈希绑定同一出口 IP，单节点故障自动故障转移；`app_test_proxy_pool` 使用独立短生命周期分发器执行探针，不破坏现网长连接；所有含账密的代理 URL 均经过 `maskProxyUrl` 与 `scrubProxyCredentialsFromText` 脱敏。
 4. **多信号防空烧、单任务多卡绑定保护与紧凑型资源条（`src/server/state/dashboard-cache.ts` / `colab/runtime.ts` / `tools/dashboard.ts`）**：兼容 `0..1` 与 `0..100` GPU 利用率及 RAM/磁盘双进度条；通过 `getActiveTaskBoundEndpoints` 将单任务绑定在 `assignedEndpoint`、`assignedEndpoints` 与 `running` 步骤上的所有卡纳入 `< 10m` 心跳防空烧/防幽灵保护，提前解绑已完成分片后立刻停止保护。
-5. **跨进程文件锁、防分脑保护与分域异步锁（`src/server/state/file-lock.ts` / `store.ts` / `server/index.ts`）**：`leases`、`tasks`、`config`、`accounts`、`ledger`、`race-state` 与历史 `sessions.json` 均通过异步互斥与跨进程 OS 文件锁序列化，并借助 `pruneMissingLeases` 的 `eligibleUpdatedAt` 宽限校验与 `DashboardCache` `mutationEpoch` 消除抢卡转待用分脑；每次看板响应附带 `protocolVersion: 3` 与 `serverBuildId` 进行热重载校验。
+5. **跨进程文件锁、防分脑保护与分域异步锁（`src/server/state/file-lock.ts` / `store.ts` / `server/index.ts`）**：`leases`、`tasks`、`config`、`accounts`、`ledger`、`race-state`、`runtime-sessions`、`hub-secrets` 与历史 `sessions.json` 均通过异步互斥与跨进程 OS 文件锁序列化，并借助 `pruneMissingLeases` 的 `eligibleUpdatedAt` 宽限校验与 `DashboardCache` `mutationEpoch` 消除抢卡转待用分脑；每次看板响应附带 `protocolVersion: 3` 与 `serverBuildId` 进行热重载校验。
+6. **原生 Jupyter 数据面执行与多份 HuggingFace 凭据隔离（`runtime-exec.ts`、`hub.ts`、`cli/colab-run.ts`、`ModelHubPage.tsx`）**：基于 Colab Runtime Proxy HTTP + `undici.WebSocket` 与 `runtime-sessions.json` 持久连接表，采用 `python`（`kernelId`）与伴生 `shell`（`shellKernelId`）双内核隔离、`waitSec` 长轮询 `/tmp/agy_jobs/<jobId>/` 后台日志、超过 1.5 MiB 自动分片 `/api/contents` 上传以及 `401`/`403` 自动续签单次重试；多份 HuggingFace Token 仅存于 `0o600` 权限的 `hub-secrets.json`，由 `🤗 模型凭据` 页面独占管理并支持 `/api/whoami-v2` 在线核验，在远端静默注入后经 `scrubSecretsFromText` 全链路脱敏，绝不回流至大模型上下文或 `dist/colab-run.mjs` 输出。
 
 </details>
 
@@ -123,7 +127,7 @@
 
 ### 方式 A：下载便携发布包（推荐 · 免 `npm install`）
 
-1. 前往 [**GitHub Releases**](https://github.com/Gruu6y/Colab-GPU/releases/latest) 下载 `agy-colab-v1.3.1.zip`（Windows）或 `agy-colab-v1.3.1.tar.gz`（macOS / Linux），并核对 `SHA256SUMS.txt`。
+1. 前往 [**GitHub Releases**](https://github.com/Gruu6y/Colab-GPU/releases/latest) 下载 `agy-colab-v1.3.2.zip`（Windows）或 `agy-colab-v1.3.2.tar.gz`（macOS / Linux），并核对 `SHA256SUMS.txt`。
 2. 解压后进入 `agy-colab/` 目录执行：
 
 ```bash
@@ -157,17 +161,20 @@ npm run install:plugin
 
 插件自带 [`skills/colab-agent-workflow/SKILL.md`](../skills/colab-agent-workflow/SKILL.md) 规范，约束 Agent 安全用卡并支持单会话多卡并行：
 
-1. **查卡、确认抢卡与服务端长轮询自动认领**：先调 `colab_status`（待用卡行直接输出 `COLAB_CLI_CONFIG_DIR`）找待用卡；无合适待用卡时，先征得用户确认再传入必填 `owner` 通过 `colab_race_start`（`userConfirmed: true`，上限 4 张，可选 `maxAccounts`，传 `waitSec: 45, autoClaim: true`）使用空闲未冻结账号抢卡 —— 服务端阻塞等待并在同一调用内原子认领获胜卡；仅在仍 `active` 时继续以 `colab_race_status`（`waitSec: 45`、`knownWonCount`、`autoClaim: true`）长轮询，**严禁**用定时器或 `sleep` 循环轮询（停抢需传入匹配的 `raceId`/`owner`）；未被 `autoClaim` 覆盖时再调 `colab_claim_card`（支持单卡或批量 Fast-Path 认领 `1..4` 张卡）。
+1. **查卡、确认抢卡与服务端长轮询自动认领**：先调 `colab_status`（待用卡行直接输出 `COLAB_CLI_CONFIG_DIR`、`colabRunCommand` 与脱敏 `hubSummary`）找待用卡；无合适待用卡时，先征得用户确认再传入必填 `owner` 通过 `colab_race_start`（`userConfirmed: true`，上限 4 张，可选 `maxAccounts`，传 `waitSec: 45, autoClaim: true`）使用空闲未冻结账号抢卡 —— 服务端阻塞等待并在同一调用内原子认领获胜卡；仅在仍 `active` 时继续以 `colab_race_status`（`waitSec: 45`、`knownWonCount`、`autoClaim: true`）长轮询，**严禁**用定时器或 `sleep` 循环轮询（停抢需传入匹配的 `raceId`/`owner`）；未被 `autoClaim` 覆盖时再调 `colab_claim_card`（支持单卡或批量 Fast-Path 认领 `1..4` 张卡）。
 2. **丢入只读任务池（单卡或多卡分片 + 强制 ETA）**：用户与 Agent 协商确定任务后，调用 `colab_task_create` 上报正数 `estimatedMinutes`、步骤清单及 `assignedEndpoint` 或多卡 `assignedEndpoints` / 步骤级 `assignedEndpoint`，并保存返回的零 Token `taskPingCommand`。
-3. **零 Token 进度上报、后台热续期与分片提前释放**：运行中的任务通过 `task-ping.mjs`（`--progress`、`--text`、`--eta`、`--step`、`--status`）在本地以 **0 LLM Token** 更新任务池；Agent 仅在真实状态跳变时调用 `colab_task_update`，**严禁**设置 5–8 分钟 LLM 定时心跳（ETA 感知防空烧已在 `estimatedFinishAt` 窗口内自动保护忙碌内核）；`proxyToken` 由后台自动续期（过期前约 15 分钟），手动 `colab_refresh_card_token` 仅作兜底；多卡任务中先跑完的分片可立刻停卡并同步从 `assignedEndpoints` 移除。
-4. **善始善终放卡/停卡**：任务完结先更新状态为 `done` / `failed` 并解绑全部卡位（一次 `task-ping.mjs --status done --progress 100 --clear-gpu` 即可），随后对各卡调用 `colab_release_card`（默认 `action: "stop"` 彻底停卡停费，确认 `stopped: true`）。
+3. **直连执行、权重拉取与零 Token 进度上报**：短平快命令与后台长训练可通过 `colab_exec` / `colab_exec_logs` / `colab_files` / `colab_kernel` 直接在卡内执行；大包上传（`upload --tar`）、HF 权重拉取（`hf-pull`）与跟随日志优先交由零 Token `dist/colab-run.mjs`（支持 `--task-id <id>` 直接回写任务池，纯 OAuth 与老账号通用）；拉取 HuggingFace 私有/受限模型时传 `injectHfToken: true`（或指定 `hfTokenId`），由服务端从 **`🤗 模型凭据`** 静默注入，**严禁**将 `hf_*` Token 写入聊天或提示词。
+4. **事件驱动更新、后台热续期与分片提前释放**：运行中的任务通过 `task-ping.mjs` 或 `colab-run.mjs --task-id` 在本地以 **0 LLM Token** 更新任务池；Agent 仅在真实状态跳变时调用 `colab_task_update`，**严禁**设置 5–8 分钟 LLM 定时心跳（ETA 感知防空烧已在 `estimatedFinishAt` 窗口内自动保护忙碌内核）；`proxyToken` 由后台自动续期（过期前约 15 分钟）并同步到 `runtime-sessions.json` / `sessions.json`，手动 `colab_refresh_card_token` 仅作兜底；多卡任务中先跑完的分片可立刻停卡并同步从 `assignedEndpoints` 移除。
+5. **善始善终放卡/停卡**：任务完结先更新状态为 `done` / `failed` 并解绑全部卡位（一次 `task-ping.mjs --status done --progress 100 --clear-gpu` 即可），随后对各卡调用 `colab_release_card`（默认 `action: "stop"` 彻底停卡停费，确认 `stopped: true`）。
 
 ---
 
 ## 常见问题（FAQ）
 
 - **现在支持哪些宿主 / Harness？**
-  `v1.3.1` 当前暂时仅支持 **Google Antigravity**。由于核心服务遵循标准 MCP 协议，扩展适配难度很低 —— **只要有用户在 Issues 提出需要支持其他 Harness，就会立刻着手增加支持**。
+  `v1.3.2` 当前暂时仅支持 **Google Antigravity**。由于核心服务遵循标准 MCP 协议，扩展适配难度很低 —— **只要有用户在 Issues 提出需要支持其他 Harness，就会立刻着手增加支持**。
+- **HuggingFace Token 存在哪里、会不会泄露给大模型？**
+  在 **`🤗 模型凭据`** 页面保存的 Token 仅写入 `${PLUGIN_DATA}/hub-secrets.json`（文件权限 `0o600`），仅由 `visibility: ['app']` 的 `app_hub_*` 工具读写。大模型侧只能看到 ID、备注名称及掩码预览（`hf_ab...xyz`），且所有 MCP 工具返回与 `colab-run.mjs` 输出均经过 `scrubSecretsFromText` 全量脱敏。
 - **需要自己去 Google Cloud Console 申请 OAuth 凭据吗？**
   不需要。开箱即用 Cloud SDK 公共桌面端 OAuth + PKCE 流程；如需使用个人 GCP 凭据，可在 `mcp_config.json` 环境变量中设置 `AGY_COLAB_OAUTH_CLIENT_ID` 与 `AGY_COLAB_OAUTH_CLIENT_SECRET`。
 - **更新插件或开关重载会导致已有卡位或账号丢失吗？**

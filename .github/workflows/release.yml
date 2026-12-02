@@ -129,10 +129,10 @@ jobs:
           shopt -s nullglob
           ASSETS=(release/agy-colab-*.zip release/agy-colab-*.tar.gz release/SHA256SUMS.txt)
           PRERELEASE_CREATE_ARGS=()
-          PRERELEASE_EDIT_ARGS=(--prerelease=false)
+          PRERELEASE_EDIT_ARGS=(--prerelease=false --draft=false --latest)
           if [[ "${TAG_NAME#v}" == *-* ]]; then
             PRERELEASE_CREATE_ARGS=(--prerelease)
-            PRERELEASE_EDIT_ARGS=(--prerelease)
+            PRERELEASE_EDIT_ARGS=(--prerelease --draft=false)
           fi
           if gh release view "${TAG_NAME}" --repo "${REPO_SLUG}" >/dev/null 2>&1; then
             gh release upload "${TAG_NAME}" \

@@ -8,6 +8,7 @@ import { ColabApiClient } from './colab/api.js';
 import { AuthManager } from './colab/auth.js';
 import { KeepAliveManager } from './colab/keepalive.js';
 import { RaceManager } from './colab/racer.js';
+import { RuntimeExecutor } from './colab/runtime-exec.js';
 import { globalProxyPool } from './net/proxy-pool.js';
 import { DashboardCache } from './state/dashboard-cache.js';
 import { PluginStore } from './state/store.js';
@@ -85,7 +86,7 @@ async function main(): Promise<void> {
   const racer = new RaceManager(store, api, cache, { keepAlive });
   const updater = new PluginUpdater({
     pluginRoot: PLUGIN_ROOT,
-    currentVersion: resolveBootVersion('1.3.1'),
+    currentVersion: resolveBootVersion('1.3.2'),
     store,
     racer,
   });
@@ -125,7 +126,7 @@ async function main(): Promise<void> {
   const server = new McpServer(
     {
       name: 'agy-colab',
-      version: '1.3.1',
+      version: '1.3.2',
     },
     {
       capabilities: {
@@ -158,10 +159,26 @@ async function main(): Promise<void> {
     })
   );
 
+  const executor = new RuntimeExecutor(store, api, keepAlive);
+
   registerAgentTools(server, APP_URI, store, auth, api, cache, racer, SERVER_BOOT_BUILD_ID, updater, keepAlive, {
     taskPingScriptPath: path.join(__dirname, 'task-ping.mjs'),
+    colabRunScriptPath: path.join(__dirname, 'colab-run.mjs'),
+    executor,
   });
-  registerAppOnlyTools(server, APP_URI, store, auth, api, cache, racer, SERVER_BOOT_BUILD_ID, updater, keepAlive);
+  registerAppOnlyTools(
+    server,
+    APP_URI,
+    store,
+    auth,
+    api,
+    cache,
+    racer,
+    SERVER_BOOT_BUILD_ID,
+    updater,
+    keepAlive,
+    executor
+  );
 
   keepAlive.start();
   const transport = new StdioServerTransport();

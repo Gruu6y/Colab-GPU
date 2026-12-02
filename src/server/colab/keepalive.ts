@@ -541,6 +541,15 @@ export class KeepAliveManager {
           ? doneMs + refreshed.tokenExpiresInSeconds * 1000
           : doneMs + 3600_000;
 
+      await this.store
+        .upsertRuntimeSession(endpoint, {
+          accountId: entry.accountId,
+          proxyUrl: refreshed.proxyUrl,
+          proxyToken: refreshed.proxyToken,
+          tokenExpiresAt: new Date(current.tokenExpiresAtMs).toISOString(),
+        })
+        .catch(() => {});
+
       const meta = await this.store.getAccountMeta(entry.accountId).catch(() => null);
       if (meta?.legacySessionsPath) {
         const leases = await this.store.getLeases().catch(() => ({} as Record<string, { sessionName?: string; accelerator?: string; machineShape?: 'High-RAM' | 'Standard' }>));

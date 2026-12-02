@@ -8,7 +8,8 @@ import type { AuthManager } from '../colab/auth.js';
 import type { KeepAliveManager } from '../colab/keepalive.js';
 import type { RaceJobSnapshot, RaceManager } from '../colab/racer.js';
 import { extractRegionFromProxyUrl, formatShapeLabel } from '../colab/runtime.js';
-import { scrubProxyCredentialsFromText } from '../net/proxy-pool.js';
+import type { RuntimeExecutor } from '../colab/runtime-exec.js';
+import { scrubProxyCredentialsFromText, scrubSecretsFromText } from '../net/proxy-pool.js';
 import type { DashboardCache } from '../state/dashboard-cache.js';
 import {
   readLegacySessionMap,
@@ -34,9 +35,12 @@ export const AGENT_RACE_MAX_WAIT_SEC = 45;
 
 export interface RegisterAgentToolsOptions {
   taskPingScriptPath?: string;
+  colabRunScriptPath?: string;
+  executor?: RuntimeExecutor;
 }
 
 const DEFAULT_TASK_PING_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), 'task-ping.mjs');
+const DEFAULT_COLAB_RUN_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), 'colab-run.mjs');
 
 const raceGpuSpecSchema = z.enum(['T4', 'L4', 'A100_40', 'A100_80', 'H100', 'G4']);
 
@@ -157,6 +161,8 @@ export function registerAgentTools(
   options?: RegisterAgentToolsOptions
 ): void {
   const taskPingScriptPath = options?.taskPingScriptPath || DEFAULT_TASK_PING_PATH;
+  const colabRunScriptPath = options?.colabRunScriptPath || DEFAULT_COLAB_RUN_PATH;
+  const executor = options?.executor;
 
   interface ClaimReadyCardsInput {
     endpoint?: string;
@@ -184,6 +190,7 @@ export function registerAgentTools(
     tokenExpiresInSeconds: number;
     legacyConfigDir: string | null;
     owner: string;
+    colabRunCommand?: string;
   }
 
   const formatClaimLine = (card: ClaimedCardResult): string => {
@@ -503,6 +510,22 @@ export function registerAgentTools(
       });
 
       const meta = metaById.get(target.accountId) ?? (await store.getAccountMeta(target.accountId));
+      if (proxyUrl && proxyToken) {
+        await store
+          .upsertRuntimeSession(target.endpoint, {
+            accountId: target.accountId,
+            proxyUrl,
+            proxyToken,
+            tokenExpiresAt:
+              tokenExpiresInSeconds > 0
+                ? new Date(Date.now() + tokenExpiresInSeconds * 1000).toISOString()
+                : undefined,
+            accelerator: liveAccelerator,
+            machineShape: liveShape,
+            sessionName: target.sessionName,
+          })
+          .catch(() => {});
+      }
       if (meta?.legacySessionsPath && proxyUrl && proxyToken) {
         try {
           await upsertLegacySessionAsync(meta.legacySessionsPath, {
@@ -520,6 +543,7 @@ export function registerAgentTools(
       }
 
       const legacyConfigDir = meta?.legacySessionsPath ? path.dirname(meta.legacySessionsPath) : null;
+      const colabRunCommand = `node "${colabRunScriptPath}" exec --endpoint ${target.endpoint} --shell "nvidia-smi"`;
       claimedCards.push({
         endpoint: target.endpoint,
         sessionName: target.sessionName,
@@ -534,6 +558,7 @@ export function registerAgentTools(
         tokenExpiresInSeconds,
         legacyConfigDir,
         owner: cleanOwner,
+        colabRunCommand,
       });
     }
 
@@ -841,6 +866,20 @@ export function registerAgentTools(
         );
       }
 
+      const hubSummary = data.hubSummary ?? (await store.getHubPublicState()).summary;
+      if (hubSummary.totalTokens > 0) {
+        const defPart = hubSummary.defaultTokenLabel
+          ? `default=${hubSummary.defaultTokenLabel}${hubSummary.defaultUsername ? ` (@${hubSummary.defaultUsername})` : ''}`
+          : 'no-default';
+        lines.push(
+          `Model Hub: ${hubSummary.totalTokens} HF token(s) (${hubSummary.verifiedCount} verified, ${defPart}, autoInject=${hubSummary.autoInjectOnExec ? 'ON' : 'OFF'}, hfTransfer=${hubSummary.enableHfTransfer ? 'ON' : 'OFF'}).`
+        );
+      } else {
+        lines.push(
+          'Model Hub: 未配置 HuggingFace Token（如需拉取 gated/private 模型，请在面板「🤗 模型凭据」页添加；普通执行可直接调用 colab_exec 或 zero-token CLI）。'
+        );
+      }
+
       return {
         content: [{ type: 'text', text: lines.join('\n') }],
         structuredContent: {
@@ -850,6 +889,8 @@ export function registerAgentTools(
           totals,
           activeRace,
           activeRaces,
+          hubSummary,
+          colabRunScriptPath,
           fetchedAt: data.fetchedAt,
         } as unknown as Record<string, unknown>,
       };
@@ -965,14 +1006,23 @@ export function registerAgentTools(
       },
     },
     async (args) => {
-      const { claimedCards, requestedCount, failed, textLines } = await claimReadyCardsInternal(args);
+      const [{ claimedCards, requestedCount, failed, textLines }, hubState] = await Promise.all([
+        claimReadyCardsInternal(args),
+        store.getHubPublicState(),
+      ]);
+      const lines = [...textLines];
+      if (claimedCards[0]?.colabRunCommand) {
+        lines.push(`Data-plane ready: 使用 colab_exec/colab_files 或零 Token CLI: ${claimedCards[0].colabRunCommand}`);
+      }
       return {
-        content: [{ type: 'text', text: textLines.join('\n') }],
+        content: [{ type: 'text', text: lines.join('\n') }],
         structuredContent: {
           card: claimedCards[0],
           cards: claimedCards,
           claimedCount: claimedCards.length,
           requestedCount,
+          hubSummary: hubState.summary,
+          colabRunScriptPath,
           ...(failed.length > 0 ? { failed } : {}),
         } as unknown as Record<string, unknown>,
       };
@@ -1041,6 +1091,20 @@ export function registerAgentTools(
         store.getLeases(),
       ]);
       const leaseEntry = leasesMap[refreshed.endpoint];
+      await store
+        .upsertRuntimeSession(refreshed.endpoint, {
+          accountId: refreshed.accountId,
+          proxyUrl: refreshed.proxyUrl,
+          proxyToken: refreshed.proxyToken,
+          tokenExpiresAt:
+            refreshed.tokenExpiresInSeconds > 0
+              ? new Date(Date.now() + refreshed.tokenExpiresInSeconds * 1000).toISOString()
+              : undefined,
+          sessionName: leaseEntry?.sessionName,
+          accelerator: leaseEntry?.accelerator,
+          machineShape: leaseEntry?.machineShape,
+        })
+        .catch(() => {});
       let legacySynced = false;
       if (accountMeta?.legacySessionsPath) {
         legacySynced = await refreshLegacySessionTokenAsync(accountMeta.legacySessionsPath, {
@@ -1162,6 +1226,7 @@ export function registerAgentTools(
       if (stopped.stopped) {
         keepAlive?.untrackEndpoint(args.endpoint);
         await store.removeLease(args.endpoint);
+        await store.removeRuntimeSession(args.endpoint);
         const meta = await store.getAccountMeta(accountId);
         if (meta?.legacySessionsPath) {
           await removeLegacySessionByEndpointAsync(meta.legacySessionsPath, args.endpoint);
@@ -1765,6 +1830,316 @@ export function registerAgentTools(
         ],
         structuredContent: { removed, id: args.id } as unknown as Record<string, unknown>,
       };
+    }
+  );
+
+  // ---- Native Colab Data-Plane Tools (v1.3.2) ----
+
+  server.registerTool(
+    'colab_exec',
+    {
+      title: 'Execute Python or Shell on Colab GPU',
+      description:
+        'Execute Python or bash shell code directly inside an active claimed Colab GPU runtime over the Colab Jupyter proxy/WebSocket data plane (no colab-cli required). Supports persistent stateful Python variables, isolated shell execution on a companion kernel, detached background jobs (background=true returning jobId/logPath), and silent HuggingFace credential injection (never exposing raw HF tokens).',
+      inputSchema: {
+        endpoint: z.string().min(1).describe('Colab GPU runtime endpoint (e.g. m-s-xxxxx).'),
+        code: z.string().min(1).describe('Python code (mode="python") or bash command (mode="shell") to execute.'),
+        mode: z.enum(['python', 'shell']).optional().describe('Execution mode: "python" (default) or "shell".'),
+        background: z
+          .boolean()
+          .optional()
+          .describe('Launch detached in /tmp/agy_jobs/<jobId>/ on the runtime and return immediately with jobId & logPath.'),
+        timeoutSec: z
+          .number()
+          .int()
+          .min(5)
+          .max(300)
+          .optional()
+          .describe('Synchronous execution timeout in seconds (5-300, default 120).'),
+        cwd: z.string().optional().describe('Working directory inside the runtime (default "/content").'),
+        env: z.record(z.string(), z.string()).optional().describe('Additional environment variables.'),
+        jobId: z.string().optional().describe('Custom jobId when background=true.'),
+        injectHf: z
+          .boolean()
+          .optional()
+          .describe('Whether to silently inject saved HuggingFace token (defaults to Model Hub autoInjectOnExec setting).'),
+        hfProfile: z
+          .string()
+          .optional()
+          .describe('Optional HuggingFace token ID or label from Model Hub (uses default token when omitted).'),
+        maxOutputChars: z
+          .number()
+          .int()
+          .min(512)
+          .max(64000)
+          .optional()
+          .describe('Max stdout/stderr characters returned (default 16000).'),
+      },
+    },
+    async (args) => {
+      if (!executor) {
+        throw new Error('RuntimeExecutor 尚未初始化，无法执行远端代码。');
+      }
+      const secrets = await store.listHubSecretValues().catch(() => []);
+      try {
+        const result = await executor.exec(args);
+        const parts: string[] = [];
+        if (result.background) {
+          parts.push(result.stdout);
+        } else {
+          const header = `[${result.endpoint}] ${result.mode}${result.timedOut ? ' [TIMEOUT]' : result.ok ? ' [OK]' : ` [EXIT ${result.exitCode ?? 1}]`} (${result.durationMs}ms${result.hfProfileLabel ? `, HF=${result.hfProfileLabel}` : ''})`;
+          parts.push(header);
+          if (result.stdout) parts.push(`--- stdout ---\n${result.stdout}`);
+          if (result.resultText) parts.push(`--- result ---\n${result.resultText}`);
+          if (result.stderr) parts.push(`--- stderr ---\n${result.stderr}`);
+          if (result.errorName || result.errorValue) {
+            parts.push(`--- error ---\n${result.errorName || 'Error'}: ${result.errorValue || ''}`);
+          }
+          if (result.traceback && result.traceback.length > 0) {
+            parts.push(result.traceback.join('\n'));
+          }
+        }
+        return {
+          content: [{ type: 'text', text: scrubSecretsFromText(parts.join('\n'), secrets) }],
+          structuredContent: result as unknown as Record<string, unknown>,
+        };
+      } catch (err) {
+        throw new Error(scrubSecretsFromText(err instanceof Error ? err.message : String(err), secrets));
+      }
+    }
+  );
+
+  server.registerTool(
+    'colab_exec_logs',
+    {
+      title: 'Inspect or Stop Background Colab Job',
+      description:
+        'Read incremental or tailed logs from a background job launched with colab_exec(background=true), long-poll (waitSec 0-45) until new bytes or exit without timer sleeps, or terminate the background process group with kill=true.',
+      inputSchema: {
+        endpoint: z.string().min(1),
+        jobId: z.string().min(1),
+        tailLines: z.number().int().min(1).max(2000).optional(),
+        offsetBytes: z.number().int().min(0).optional(),
+        waitSec: z.number().int().min(0).max(45).optional(),
+        kill: z.boolean().optional(),
+      },
+    },
+    async (args) => {
+      if (!executor) {
+        throw new Error('RuntimeExecutor 尚未初始化。');
+      }
+      const secrets = await store.listHubSecretValues().catch(() => []);
+      try {
+        if (args.kill) {
+          const res = await executor.killJob(args.endpoint, args.jobId);
+          return {
+            content: [{ type: 'text', text: `[${res.jobId}] ${res.message} (status=${res.status}${res.pid ? `, pid=${res.pid}` : ''})` }],
+            structuredContent: res as unknown as Record<string, unknown>,
+          };
+        }
+        const logs = await executor.getJobLogs(args.endpoint, args.jobId, {
+          tailLines: args.tailLines,
+          offsetBytes: args.offsetBytes,
+          waitSec: args.waitSec,
+        });
+        const header = `[${logs.jobId}] status=${logs.status}${logs.exitCode != null ? ` exitCode=${logs.exitCode}` : ''} bytes=${logs.offsetBytes}..${logs.nextOffsetBytes}/${logs.totalBytes}`;
+        const text = logs.text ? `${header}\n${logs.text}` : `${header}\n(无新增日志输出)`;
+        return {
+          content: [{ type: 'text', text: scrubSecretsFromText(text, secrets) }],
+          structuredContent: logs as unknown as Record<string, unknown>,
+        };
+      } catch (err) {
+        throw new Error(scrubSecretsFromText(err instanceof Error ? err.message : String(err), secrets));
+      }
+    }
+  );
+
+  server.registerTool(
+    'colab_files',
+    {
+      title: 'Manage Files on Colab GPU',
+      description:
+        'List directories, read/write remote text or base64 files, chunk-upload large local files, stream-download remote checkpoints/artifacts to local paths, mkdir, or delete files inside an active Colab GPU via Jupyter /api/contents & /files.',
+      inputSchema: {
+        endpoint: z.string().min(1),
+        action: z.enum(['ls', 'read', 'write', 'upload', 'download', 'delete', 'mkdir']),
+        remotePath: z.string().min(1).describe('Path inside the Colab container (e.g. "/content/train.py").'),
+        localPath: z.string().optional().describe('Required local file path for action="upload" or "download".'),
+        content: z.string().optional().describe('File content for action="write".'),
+        encoding: z.enum(['utf8', 'base64']).optional().describe('Encoding for "read" or "write" (default "utf8").'),
+        maxBytes: z.number().int().min(1024).max(4194304).optional().describe('Max bytes to read (default 262144).'),
+      },
+    },
+    async (args) => {
+      if (!executor) {
+        throw new Error('RuntimeExecutor 尚未初始化。');
+      }
+      const secrets = await store.listHubSecretValues().catch(() => []);
+      try {
+        switch (args.action) {
+          case 'ls': {
+            const entries = await executor.listDir(args.endpoint, args.remotePath);
+            const lines =
+              entries.length === 0
+                ? [`${args.remotePath}: (空目录)`]
+                : entries.map(
+                    (e) =>
+                      `${e.type === 'directory' ? '[DIR] ' : '[FILE]'} ${e.path}${e.size != null ? ` (${e.size} B)` : ''}`
+                  );
+            return {
+              content: [{ type: 'text', text: lines.join('\n') }],
+              structuredContent: { action: 'ls', remotePath: args.remotePath, entries } as unknown as Record<string, unknown>,
+            };
+          }
+          case 'read': {
+            const res = await executor.readFile(args.endpoint, args.remotePath, {
+              maxBytes: args.maxBytes,
+              encoding: args.encoding,
+            });
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: `[${res.path}] (${res.size} B, ${res.encoding}${res.truncated ? ', truncated' : ''})\n${res.content}`,
+                },
+              ],
+              structuredContent: { action: 'read', ...res } as unknown as Record<string, unknown>,
+            };
+          }
+          case 'write': {
+            if (args.content === undefined) {
+              throw new Error('action="write" 必须提供 content');
+            }
+            const res = await executor.writeFile(args.endpoint, args.remotePath, args.content, args.encoding);
+            return {
+              content: [{ type: 'text', text: `已写入 ${res.path} (${res.bytesWritten} B)` }],
+              structuredContent: { action: 'write', ...res } as unknown as Record<string, unknown>,
+            };
+          }
+          case 'upload': {
+            if (!args.localPath) {
+              throw new Error('action="upload" 必须提供 localPath');
+            }
+            const res = await executor.uploadLocalFile(args.endpoint, args.localPath, args.remotePath);
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: `已上传 ${res.localPath} -> ${res.remotePath} (${res.bytes} B, ${res.chunks} chunk${res.chunks > 1 ? 's' : ''})`,
+                },
+              ],
+              structuredContent: { action: 'upload', ...res } as unknown as Record<string, unknown>,
+            };
+          }
+          case 'download': {
+            if (!args.localPath) {
+              throw new Error('action="download" 必须提供 localPath');
+            }
+            const res = await executor.downloadToLocalFile(args.endpoint, args.remotePath, args.localPath);
+            return {
+              content: [{ type: 'text', text: `已下载 ${res.remotePath} -> ${res.localPath} (${res.bytes} B)` }],
+              structuredContent: { action: 'download', ...res } as unknown as Record<string, unknown>,
+            };
+          }
+          case 'delete': {
+            await executor.deletePath(args.endpoint, args.remotePath);
+            return {
+              content: [{ type: 'text', text: `已删除远端路径 ${args.remotePath}` }],
+              structuredContent: { action: 'delete', remotePath: args.remotePath, deleted: true } as unknown as Record<string, unknown>,
+            };
+          }
+          case 'mkdir': {
+            await executor.mkdir(args.endpoint, args.remotePath);
+            return {
+              content: [{ type: 'text', text: `已创建远端目录 ${args.remotePath}` }],
+              structuredContent: { action: 'mkdir', remotePath: args.remotePath, ok: true } as unknown as Record<string, unknown>,
+            };
+          }
+        }
+      } catch (err) {
+        throw new Error(scrubSecretsFromText(err instanceof Error ? err.message : String(err), secrets));
+      }
+    }
+  );
+
+  server.registerTool(
+    'colab_kernel',
+    {
+      title: 'Manage Colab Jupyter Kernels & HF Sync',
+      description:
+        'List active Jupyter kernels on a Colab GPU runtime, ensure main/shell kernels exist, interrupt stuck execution, restart kernels, or force silent sync of Model Hub HuggingFace credentials into the runtime.',
+      inputSchema: {
+        endpoint: z.string().min(1),
+        action: z.enum(['list', 'interrupt', 'restart', 'ensure', 'sync_hf']),
+        target: z.enum(['python', 'shell', 'all']).optional(),
+        hfProfile: z.string().optional().describe('Optional HuggingFace token ID or label for action="sync_hf".'),
+      },
+    },
+    async (args) => {
+      if (!executor) {
+        throw new Error('RuntimeExecutor 尚未初始化。');
+      }
+      const secrets = await store.listHubSecretValues().catch(() => []);
+      try {
+        switch (args.action) {
+          case 'list': {
+            const kernels = await executor.listKernels(args.endpoint);
+            const lines =
+              kernels.length === 0
+                ? [`[${args.endpoint}] 当前没有活跃 Kernel。`]
+                : kernels.map(
+                    (k) =>
+                      `- ${k.id} (${k.name}) | role=${k.role} | state=${k.executionState || 'unknown'}`
+                  );
+            return {
+              content: [{ type: 'text', text: lines.join('\n') }],
+              structuredContent: { action: 'list', endpoint: args.endpoint, kernels } as unknown as Record<string, unknown>,
+            };
+          }
+          case 'ensure': {
+            const role = args.target === 'shell' ? 'shell' : 'python';
+            const kernelId = await executor.ensureKernel(args.endpoint, role);
+            return {
+              content: [{ type: 'text', text: `[${args.endpoint}] ${role} kernel ready: ${kernelId}` }],
+              structuredContent: { action: 'ensure', endpoint: args.endpoint, role, kernelId } as unknown as Record<string, unknown>,
+            };
+          }
+          case 'interrupt': {
+            const ids = await executor.interruptKernel(args.endpoint, args.target ?? 'python');
+            return {
+              content: [{ type: 'text', text: `[${args.endpoint}] 已中断 Kernel: ${ids.join(', ') || 'none'}` }],
+              structuredContent: { action: 'interrupt', endpoint: args.endpoint, interruptedIds: ids } as unknown as Record<string, unknown>,
+            };
+          }
+          case 'restart': {
+            const ids = await executor.restartKernel(args.endpoint, args.target ?? 'python');
+            return {
+              content: [{ type: 'text', text: `[${args.endpoint}] 已重启 Kernel: ${ids.join(', ') || 'none'}` }],
+              structuredContent: { action: 'restart', endpoint: args.endpoint, restartedIds: ids } as unknown as Record<string, unknown>,
+            };
+          }
+          case 'sync_hf': {
+            const res = await executor.syncHfToRuntime(args.endpoint, {
+              hfProfile: args.hfProfile,
+              force: true,
+            });
+            if (!res.ok) {
+              throw new Error(res.error || '同步 HuggingFace 凭据失败');
+            }
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: `[${res.endpoint}] 已静默注入 HF 凭据「${res.tokenLabel}」${res.username ? ` (@${res.username})` : ''} -> ${res.hfHome}`,
+                },
+              ],
+              structuredContent: { action: 'sync_hf', ...res } as unknown as Record<string, unknown>,
+            };
+          }
+        }
+      } catch (err) {
+        throw new Error(scrubSecretsFromText(err instanceof Error ? err.message : String(err), secrets));
+      }
     }
   );
 }

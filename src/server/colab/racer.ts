@@ -2015,6 +2015,24 @@ export class RaceManager {
             );
           }
 
+          try {
+            await this.store.upsertRuntimeSession(result.endpoint, {
+              accountId,
+              proxyUrl: result.runtimeProxyInfo.url,
+              proxyToken: result.runtimeProxyInfo.token,
+              tokenExpiresAt:
+                result.runtimeProxyInfo.tokenExpiresInSeconds > 0
+                  ? new Date(this.nowFn() + result.runtimeProxyInfo.tokenExpiresInSeconds * 1000).toISOString()
+                  : undefined,
+              accelerator: result.accelerator,
+              machineShape: result.machineShape,
+              sessionName,
+            });
+          } catch (err) {
+            const errMsg = err instanceof Error ? err.message : String(err || '未知错误');
+            addWarning(`同步 runtime-sessions.json 失败 (${result.endpoint}): ${errMsg}`);
+          }
+
           if (acct.meta.legacySessionsPath) {
             try {
               await upsertLegacySessionAsync(acct.meta.legacySessionsPath, {
