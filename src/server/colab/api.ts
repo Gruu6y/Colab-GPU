@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { httpRequest, stripXssi } from '../net/http.js';
+import { scrubProxyCredentialsFromText } from '../net/proxy-pool.js';
 import type { PluginStore } from '../state/store.js';
 import type { AuthManager } from './auth.js';
 
@@ -108,6 +109,13 @@ export interface ListedAssignment {
   runtimeProxyInfo: RuntimeProxyInfo;
 }
 
+export interface KeepAlivePingResult {
+  ok: boolean;
+  status: number;
+  notFound?: boolean;
+  error?: string;
+}
+
 function parseAcceleratorList(raw: unknown): string[] | undefined {
   if (!Array.isArray(raw)) return undefined;
   const set = new Set<string>();
@@ -122,10 +130,12 @@ function parseAcceleratorList(raw: unknown): string[] | undefined {
 export class ColabApiClient {
   private readonly store: PluginStore;
   private readonly auth: AuthManager;
+  private readonly colabDomain: string;
 
-  constructor(store: PluginStore, auth: AuthManager) {
+  constructor(store: PluginStore, auth: AuthManager, options?: { colabDomain?: string }) {
     this.store = store;
     this.auth = auth;
+    this.colabDomain = (options?.colabDomain || COLAB_DOMAIN).replace(/\/+$/, '');
   }
 
   async getCcuInfo(accountId: string): Promise<CcuInfo> {
@@ -376,6 +386,75 @@ export class ColabApiClient {
     }
   }
 
+  /**
+   * Send a Google Colab Tunnel Frontend (TFE) 60s keep-alive heartbeat without
+   * disturbing the Jupyter kernel or idle-burn watchdog signals.
+   */
+  async sendKeepAlive(
+    accountId: string,
+    endpoint: string,
+    options?: { signal?: AbortSignal }
+  ): Promise<KeepAlivePingResult> {
+    const targetEndpoint = endpoint.trim();
+    if (!targetEndpoint) {
+      return { ok: false, status: 400, error: 'endpoint 不能为空' };
+    }
+    try {
+      const res = await this.requestAssignRaw(
+        accountId,
+        `${TUN_ENDPOINT}/${encodeURIComponent(targetEndpoint)}/keep-alive/`,
+        {
+          method: 'GET',
+          headers: {
+            'X-Colab-Tunnel': 'Google',
+          },
+          timeoutMs: 10_000,
+          signal: options?.signal,
+        }
+      );
+      if (res.ok) {
+        return { ok: true, status: res.status };
+      }
+      if (res.status === 404 || res.status === 410) {
+        return {
+          ok: false,
+          status: res.status,
+          notFound: true,
+          error: `Runtime not found (${res.status})`,
+        };
+      }
+      if (res.status === 401) {
+        return {
+          ok: false,
+          status: 401,
+          error: '账号授权已失效 (401)',
+        };
+      }
+      if (res.status === 429) {
+        return {
+          ok: false,
+          status: 429,
+          error: 'Keep-alive 请求触发限流 (429)',
+        };
+      }
+      return {
+        ok: false,
+        status: res.status,
+        error: scrubProxyCredentialsFromText(res.text.slice(0, 180) || `HTTP ${res.status}`),
+      };
+    } catch (err) {
+      if (options?.signal?.aborted) {
+        return { ok: false, status: 0, error: '已取消' };
+      }
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        status: 0,
+        error: scrubProxyCredentialsFromText(rawMsg),
+      };
+    }
+  }
+
   private async requestAssignRaw(
     accountId: string,
     pathWithQuery: string,
@@ -383,7 +462,7 @@ export class ColabApiClient {
   ): Promise<{ ok: boolean; status: number; text: string; retryAfterMs?: number | null }> {
     const config = await this.store.getConfig();
     const sep = pathWithQuery.includes('?') ? '&' : '?';
-    const url = `${COLAB_DOMAIN}${pathWithQuery}${sep}authuser=0`;
+    const url = `${this.colabDomain}${pathWithQuery}${sep}authuser=0`;
 
     for (let retry = 0; retry < 2; retry += 1) {
       const accessToken = await this.auth.getAccessToken(accountId, retry > 0);
@@ -420,7 +499,7 @@ export class ColabApiClient {
   ): Promise<T> {
     const config = await this.store.getConfig();
     const sep = pathWithQuery.includes('?') ? '&' : '?';
-    const url = `${COLAB_DOMAIN}${pathWithQuery}${sep}authuser=0`;
+    const url = `${this.colabDomain}${pathWithQuery}${sep}authuser=0`;
     const method = (options.method ?? 'GET').toUpperCase();
     const retries = method === 'GET' ? 2 : 0;
 

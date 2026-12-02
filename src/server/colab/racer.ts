@@ -1,4 +1,5 @@
 import type { ColabApiClient, GpuAccelerator } from './api.js';
+import type { KeepAliveManager } from './keepalive.js';
 import { fetchRuntimeResources } from './runtime.js';
 import type { DashboardCache } from '../state/dashboard-cache.js';
 import { upsertLegacySession } from '../state/legacy-sync.js';
@@ -68,6 +69,7 @@ export interface RaceManagerOptions {
   aimdRecoveryStreak?: number;
   launchStaggerMaxMs?: number;
   maxDurationMs?: number;
+  keepAlive?: KeepAliveManager;
 }
 
 export const RACE_GPU_SPECS: Record<RaceGpuSpecId, RaceGpuSpec> = {
@@ -280,6 +282,7 @@ export class RaceManager {
   private readonly aimdRecoveryStreak: number;
   private readonly launchStaggerMaxMs: number;
   private readonly maxDurationMs: number;
+  private readonly keepAlive?: KeepAliveManager;
 
   private snapshot: RaceJobSnapshot | null = null;
   private abortController: AbortController | null = null;
@@ -315,6 +318,7 @@ export class RaceManager {
     this.aimdRecoveryStreak = Math.max(2, options.aimdRecoveryStreak ?? 12);
     this.launchStaggerMaxMs = Math.max(0, options.launchStaggerMaxMs ?? 180);
     this.maxDurationMs = options.maxDurationMs ?? 15 * 60 * 1000;
+    this.keepAlive = options.keepAlive;
   }
 
   getSnapshot(): RaceJobSnapshot | null {
@@ -1067,6 +1071,11 @@ export class RaceManager {
               machineShape: result.machineShape,
               vramGb: resolvedVram,
               note: cardNote,
+            });
+            void this.keepAlive?.onLeaseUpdated({
+              endpoint: result.endpoint,
+              accountId,
+              isGhost: false,
             });
           } catch (err) {
             const errMsg = err instanceof Error ? err.message : String(err || '未知错误');

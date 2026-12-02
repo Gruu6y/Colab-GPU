@@ -247,10 +247,17 @@ export function normalizeDashboardSnapshot(
     ? raw.config.proxyPool
     : fallbackConfig.proxyPool;
 
+  const rawDefaultKeepAlive = raw?.config?.defaultKeepAlive;
   const config: PluginConfig = {
     ...fallbackConfig,
     ...(raw?.config || {}),
     uiMode: 'live',
+    defaultKeepAlive:
+      typeof rawDefaultKeepAlive === 'boolean'
+        ? rawDefaultKeepAlive
+        : typeof fallbackConfig.defaultKeepAlive === 'boolean'
+          ? fallbackConfig.defaultKeepAlive
+          : true,
     ...(rawProxyPool !== undefined ? { proxyPool: rawProxyPool } : {}),
     pollIntervalSec: normalizedPoll,
     ...(raw?.config?.proxyPoolStrategy
@@ -683,6 +690,14 @@ export function mergeLiveSnapshotWithGuard(
       idleMinutes,
       snoozeUntil,
       keepConfirmed,
+      keepAliveEnabled:
+        typeof rt.keepAliveEnabled === 'boolean' ? rt.keepAliveEnabled : prevRt?.keepAliveEnabled,
+      lastHeartbeatSecAgo:
+        rt.lastHeartbeatSecAgo !== undefined ? rt.lastHeartbeatSecAgo : prevRt?.lastHeartbeatSecAgo,
+      lastHeartbeatAt:
+        rt.lastHeartbeatAt !== undefined ? rt.lastHeartbeatAt : prevRt?.lastHeartbeatAt,
+      keepAliveError:
+        rt.keepAliveError !== undefined ? rt.keepAliveError : prevRt?.keepAliveError,
     };
   });
 

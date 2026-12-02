@@ -4,6 +4,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { ColabApiClient, RefreshedProxyToken } from '../colab/api.js';
 import type { AuthManager } from '../colab/auth.js';
+import type { KeepAliveManager } from '../colab/keepalive.js';
 import type { RaceJobSnapshot, RaceManager } from '../colab/racer.js';
 import { scrubProxyCredentialsFromText } from '../net/proxy-pool.js';
 import type { DashboardCache } from '../state/dashboard-cache.js';
@@ -83,7 +84,8 @@ export function registerAgentTools(
   cache?: DashboardCache,
   racer?: RaceManager,
   serverBuildId?: string,
-  updater?: PluginUpdater
+  updater?: PluginUpdater,
+  keepAlive?: KeepAliveManager
 ): void {
   registerAppTool(
     server,
@@ -91,13 +93,12 @@ export function registerAgentTools(
     {
       title: 'Colab GPU',
       description:
-        'Open or refresh the interactive Colab GPU monitor and control panel in the Antigravity side pane or global view.',
+        'Open or refresh the interactive Colab GPU monitor and control panel in the Antigravity global view.',
       inputSchema: {},
       _meta: {
         ui: { resourceUri: appUri },
         'com.google.antigravity/ui': {
           entrypoints: [
-            { type: 'aux_pane', title: 'Colab GPU' },
             { type: 'global', title: 'Colab GPU' },
           ],
         },
@@ -108,6 +109,7 @@ export function registerAgentTools(
         serverBuildId,
         pluginVersion: updater?.getCurrentVersion(),
         updatePendingVersion: updater?.getAppliedVersion() ?? null,
+        keepAlive,
       });
       const summary =
         data.accounts.length === 0
@@ -133,7 +135,10 @@ export function registerAgentTools(
       },
     },
     async (args) => {
-      const data = await buildLiveDashboard(store, auth, api, cache, racer, { serverBuildId });
+      const data = await buildLiveDashboard(store, auth, api, cache, racer, {
+        serverBuildId,
+        keepAlive,
+      });
       const filterAccountId = args.accountId?.trim() || undefined;
       const filteredAccounts = filterAccountId
         ? data.accounts.filter((a) => a.id === filterAccountId)
@@ -255,6 +260,7 @@ export function registerAgentTools(
       const data = await buildLiveDashboard(store, auth, api, cache, racer, {
         force: true,
         serverBuildId,
+        keepAlive,
       });
       const [metas, leases] = await Promise.all([store.listAccounts(), store.getLeases()]);
       const metaById = new Map(metas.map((m) => [m.id, m]));
@@ -330,6 +336,7 @@ export function registerAgentTools(
       const data = await buildLiveDashboard(store, auth, api, cache, racer, {
         force: true,
         serverBuildId,
+        keepAlive,
       });
       const leases = await store.getLeases();
       const readyRuntimes = data.runtimes.filter((r) => r.leaseState === 'ready');
@@ -365,6 +372,7 @@ export function registerAgentTools(
         const assignments = await api.listAssignments(target.accountId);
         const liveAssignment = assignments.find((a) => a.endpoint === target.endpoint);
         if (!liveAssignment) {
+          keepAlive?.untrackEndpoint(target.endpoint);
           await store.removeLease(target.endpoint);
           cache?.invalidateAll();
           lastErr = new Error(`目标显卡已不在远端存活 (${target.endpoint})，请重新发现其他待用卡。`);
@@ -391,6 +399,12 @@ export function registerAgentTools(
           continue;
         }
 
+        void keepAlive?.onLeaseUpdated({
+          endpoint: target.endpoint,
+          accountId: target.accountId,
+          isGhost: false,
+          leaseKeepAlive: leases[target.endpoint]?.keepAliveEnabled,
+        });
         cache?.invalidateAll();
 
         const meta = await store.getAccountMeta(target.accountId);
@@ -541,6 +555,7 @@ export function registerAgentTools(
 
       const stopped = await api.stopAndVerify(accountId, args.endpoint);
       if (stopped.stopped) {
+        keepAlive?.untrackEndpoint(args.endpoint);
         await store.removeLease(args.endpoint);
         const meta = await store.getAccountMeta(accountId);
         if (meta?.legacySessionsPath) {

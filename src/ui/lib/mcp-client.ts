@@ -192,8 +192,8 @@ class McpBridgeClient {
     if (!this.app || !this.connected) {
       throw new Error(
         getCurrentLocale() === 'en'
-          ? 'Not connected to Antigravity MCP Host. Please open the panel inside Antigravity Sidecar.'
-          : '未连接到 Antigravity MCP Host，请在 Antigravity Sidecar 中打开插件面板'
+          ? 'Not connected to Antigravity MCP Host. Please open the Colab GPU panel inside Antigravity.'
+          : '未连接到 Antigravity MCP Host，请在 Antigravity 全局面板中打开插件'
       );
     }
     const res = await this.app.callServerTool({ name, arguments: args });

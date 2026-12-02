@@ -36,6 +36,7 @@ const DEFAULT_LIVE_CONFIG: PluginConfig = {
   uiMode: 'live',
   pollIntervalSec: 30,
   idleAlertMinutes: 15,
+  defaultKeepAlive: true,
   defaultStrategy: 'worry_free',
   defaultUrgency: 'normal',
 };
@@ -164,6 +165,7 @@ export const App: React.FC = () => {
   const [updateApplying, setUpdateApplying] = useState(false);
   const updateCheckedOnBootRef = useRef(false);
   const toastTimer = useRef<number | null>(null);
+  const keepAliveRefreshTimersRef = useRef<Set<number>>(new Set());
   const syncTrackerRef = useRef(createClientSyncTracker());
   const lastLiveSnapRef = useRef<DashboardSnapshot | null>(null);
   const pollBackoffRef = useRef(0);
@@ -178,8 +180,13 @@ export const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    const timers = keepAliveRefreshTimersRef.current;
     return () => {
       if (toastTimer.current) window.clearTimeout(toastTimer.current);
+      for (const timerId of timers) {
+        window.clearTimeout(timerId);
+      }
+      timers.clear();
     };
   }, []);
 
@@ -671,6 +678,69 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleToggleKeepAlive = async (endpoint: string, nextValue: boolean) => {
+    if (!hostConnected) {
+      showToast(
+        pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
+      );
+      return;
+    }
+    const target = dashboard.runtimes.find((r) => r.endpoint === endpoint);
+    const targetName = target?.sessionName || endpoint;
+    fetchSeqRef.current += 1;
+
+    const patchRuntime = (snap: DashboardSnapshot): DashboardSnapshot => ({
+      ...snap,
+      runtimes: snap.runtimes.map((r) =>
+        r.endpoint === endpoint
+          ? {
+              ...r,
+              keepAliveEnabled: nextValue,
+              keepAliveError: null,
+              lastHeartbeatSecAgo: nextValue ? r.lastHeartbeatSecAgo : null,
+            }
+          : r
+      ),
+    });
+    setDashboard((prev) => patchRuntime(prev));
+    if (lastLiveSnapRef.current) {
+      lastLiveSnapRef.current = patchRuntime(lastLiveSnapRef.current);
+    }
+
+    try {
+      await mcpClient.callTool('app_set_keepalive', {
+        endpoint,
+        enabled: nextValue,
+        accountId: target?.accountId,
+      });
+      showToast(
+        nextValue
+          ? isEn
+            ? `Enabled 60s background keep-alive for ${targetName}`
+            : `已为 ${targetName} 开启 60s 后台保活`
+          : isEn
+            ? `Disabled background keep-alive for ${targetName}`
+            : `已为 ${targetName} 关闭后台保活`
+      );
+      void fetchLive({ silent: true });
+      if (nextValue) {
+        const timerId = window.setTimeout(() => {
+          keepAliveRefreshTimersRef.current.delete(timerId);
+          void fetchLive({ silent: true });
+        }, 2000);
+        keepAliveRefreshTimersRef.current.add(timerId);
+      }
+    } catch (err) {
+      const errStr = err instanceof Error ? err.message : String(err);
+      showToast(
+        isEn
+          ? `Failed to update keep-alive, syncing state: ${errStr}`
+          : `保活设置写入失败，正在同步真实状态: ${errStr}`
+      );
+      void fetchLive({ silent: true });
+    }
+  };
+
   const handleRefresh = async () => {
     if (!hostConnected) {
       if (isEmbeddedHost) {
@@ -678,8 +748,8 @@ export const App: React.FC = () => {
       } else {
         showToast(
           pick(
-            '尚未连接到 Antigravity 宿主，请在 Antigravity 插件侧边栏打开',
-            'Not connected to Antigravity host; open this panel inside Antigravity Sidecar'
+            '尚未连接到 Antigravity 宿主，请在 Antigravity 全局面板打开',
+            'Not connected to Antigravity host; open the Colab GPU panel inside Antigravity'
           )
         );
       }
@@ -1108,8 +1178,8 @@ export const App: React.FC = () => {
               <strong>{pick('ℹ 未连接到 Antigravity MCP 宿主', 'ℹ Not Connected to Antigravity MCP Host')}</strong>
               <span>
                 {pick(
-                  '当前在独立浏览器中打开，无法调用真实后端服务；请在 Antigravity 插件侧边栏内打开以管理 Colab 账号与卡池。',
-                  'Running in a standalone browser without MCP backend access. Open this panel inside the Antigravity Sidecar to manage Colab accounts and GPUs.'
+                  '当前在独立浏览器中打开，无法调用真实后端服务；请在 Antigravity 全局面板内打开以管理 Colab 账号与卡池。',
+                  'Running in a standalone browser without MCP backend access. Open the global Colab GPU panel inside Antigravity to manage Colab accounts and GPUs.'
                 )}
               </span>
             </div>
@@ -1324,6 +1394,7 @@ export const App: React.FC = () => {
                     idleAlertMinutes={dashboard.config?.idleAlertMinutes}
                     onRequestStop={(target) => setConfirmRuntime(target)}
                     onUpdateLease={(ep, owner) => void handleUpdateLease(ep, owner)}
+                    onToggleKeepAlive={(ep, next) => void handleToggleKeepAlive(ep, next)}
                     onToggleKeepConfirmed={(ep, keep, mins) =>
                       void handleToggleKeepConfirmed(ep, keep, mins)
                     }

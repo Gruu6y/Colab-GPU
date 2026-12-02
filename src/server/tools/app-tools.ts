@@ -3,6 +3,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { ColabApiClient, ListedAssignment } from '../colab/api.js';
 import type { AuthManager } from '../colab/auth.js';
+import type { KeepAliveManager } from '../colab/keepalive.js';
 import type { RaceManager } from '../colab/racer.js';
 import { testProxyConnectivity } from '../net/http.js';
 import {
@@ -57,7 +58,8 @@ export function registerAppOnlyTools(
   cache?: DashboardCache,
   racer?: RaceManager,
   serverBuildId?: string,
-  updater?: PluginUpdater
+  updater?: PluginUpdater,
+  keepAlive?: KeepAliveManager
 ): void {
   const appMeta = {
     ui: {
@@ -80,6 +82,7 @@ export function registerAppOnlyTools(
         serverBuildId,
         pluginVersion: updater?.getCurrentVersion(),
         updatePendingVersion: updater?.getAppliedVersion() ?? null,
+        keepAlive,
       });
       return {
         content: [{ type: 'text', text: `Live dashboard: ${data.accounts.length} accounts, ${data.runtimes.length} runtimes` }],
@@ -106,6 +109,7 @@ export function registerAppOnlyTools(
         serverBuildId,
         pluginVersion: updater?.getCurrentVersion(),
         updatePendingVersion: updater?.getAppliedVersion() ?? null,
+        keepAlive,
       });
       return {
         content: [
@@ -135,6 +139,7 @@ export function registerAppOnlyTools(
         proxyPoolStrategy: proxyPoolStrategySchema.optional(),
         pollIntervalSec: z.number().optional(),
         idleAlertMinutes: z.number().optional(),
+        defaultKeepAlive: z.boolean().optional(),
         defaultStrategy: z.enum(['worry_free', 'economy']).optional(),
         defaultUrgency: z.enum(['urgent', 'normal', 'relaxed']).optional(),
       },
@@ -153,6 +158,7 @@ export function registerAppOnlyTools(
       if (args.proxyEnabled === false) {
         globalProxyPool.recycleNode();
       }
+      keepAlive?.applyDefaultKeepAlive(config.defaultKeepAlive);
       cache?.invalidateAll();
       const proxyPoolStatus = globalProxyPool.getSnapshot(config);
       return {
@@ -492,6 +498,7 @@ export function registerAppOnlyTools(
     async (args) => {
       const result = await api.stopAndVerify(args.accountId, args.endpoint);
       if (result.stopped) {
+        keepAlive?.untrackEndpoint(args.endpoint);
         await store.removeLease(args.endpoint);
         const meta = await store.getAccountMeta(args.accountId);
         if (meta?.legacySessionsPath) {
@@ -574,6 +581,57 @@ export function registerAppOnlyTools(
           endpoint: args.endpoint,
           snoozeUntil: res.snoozeUntil,
           keepConfirmed: Boolean(res.snoozeUntil),
+        } as unknown as Record<string, unknown>,
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
+    'app_set_keepalive',
+    {
+      title: 'Toggle Runtime Background Keep-Alive',
+      description: 'Enable or disable backend 60s Colab TFE keep-alive heartbeats for an endpoint (UI-only).',
+      inputSchema: {
+        endpoint: z.string().min(1),
+        enabled: z.boolean(),
+        accountId: z.string().optional(),
+      },
+      _meta: appMeta,
+    },
+    async (args) => {
+      const endpoint = args.endpoint.trim();
+      const leases = await store.getLeases();
+      const existingLease = leases[endpoint];
+      const resolvedAccountId = args.accountId?.trim() || existingLease?.accountId?.trim() || undefined;
+      const isGhost = !Boolean(
+        existingLease && (existingLease.state || existingLease.sessionName || existingLease.owner)
+      );
+
+      const res = await store.setLeaseKeepAlive(endpoint, args.enabled, {
+        accountId: resolvedAccountId,
+      });
+      keepAlive?.setEndpointEnabled(
+        endpoint,
+        resolvedAccountId ?? res.lease.accountId,
+        args.enabled,
+        { isGhost }
+      );
+      cache?.invalidateAll();
+
+      return {
+        content: [
+          {
+            type: 'text',
+            text: res.keepAliveEnabled
+              ? `已为 ${endpoint} 开启 60s 后台保活心跳`
+              : `已为 ${endpoint} 关闭后台保活心跳`,
+          },
+        ],
+        structuredContent: {
+          endpoint,
+          keepAliveEnabled: res.keepAliveEnabled,
+          status: keepAlive?.getStatus(endpoint) ?? null,
         } as unknown as Record<string, unknown>,
       };
     }

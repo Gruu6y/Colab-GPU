@@ -49,6 +49,7 @@ export interface PluginConfig {
   uiMode: UiMode;
   pollIntervalSec: number;
   idleAlertMinutes: number;
+  defaultKeepAlive?: boolean;
   defaultStrategy: GpuStrategy;
   defaultUrgency: TaskUrgency;
 }
@@ -133,6 +134,8 @@ export interface RuntimeView {
   hourlyRate?: number;
   keepAliveEnabled?: boolean;
   lastHeartbeatSecAgo?: number | null;
+  lastHeartbeatAt?: string | null;
+  keepAliveError?: string | null;
   watchdogHours?: number | null;
   logPath?: string;
   logLines?: string[];

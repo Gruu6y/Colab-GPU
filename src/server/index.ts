@@ -6,6 +6,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { ColabApiClient } from './colab/api.js';
 import { AuthManager } from './colab/auth.js';
+import { KeepAliveManager } from './colab/keepalive.js';
 import { RaceManager } from './colab/racer.js';
 import { globalProxyPool } from './net/proxy-pool.js';
 import { DashboardCache } from './state/dashboard-cache.js';
@@ -80,7 +81,8 @@ async function main(): Promise<void> {
   const auth = new AuthManager(store);
   const api = new ColabApiClient(store, auth);
   const cache = new DashboardCache();
-  const racer = new RaceManager(store, api, cache);
+  const keepAlive = new KeepAliveManager(store, api);
+  const racer = new RaceManager(store, api, cache, { keepAlive });
   const updater = new PluginUpdater({
     pluginRoot: PLUGIN_ROOT,
     currentVersion: resolveBootVersion('1.2.1'),
@@ -93,6 +95,7 @@ async function main(): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
     try {
+      keepAlive.stop();
       await racer.stopAndWait(8000);
     } catch (err) {
       console.error(`[agy-colab] Shutdown cleanup error (${reason}):`, err);
@@ -155,9 +158,10 @@ async function main(): Promise<void> {
     })
   );
 
-  registerAgentTools(server, APP_URI, store, auth, api, cache, racer, SERVER_BOOT_BUILD_ID, updater);
-  registerAppOnlyTools(server, APP_URI, store, auth, api, cache, racer, SERVER_BOOT_BUILD_ID, updater);
+  registerAgentTools(server, APP_URI, store, auth, api, cache, racer, SERVER_BOOT_BUILD_ID, updater, keepAlive);
+  registerAppOnlyTools(server, APP_URI, store, auth, api, cache, racer, SERVER_BOOT_BUILD_ID, updater, keepAlive);
 
+  keepAlive.start();
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }
