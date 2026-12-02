@@ -592,6 +592,51 @@ button {
 .meter-fill.warn { background: var(--st-run); }
 .meter-fill.ok { background: var(--st-idle); }
 .meter-fill.crit { background: var(--st-crit); }
+.meter-fill.secondary { background: #64748b; }
+
+[data-theme='dark'] .meter-fill.secondary {
+  background: #7c8ea6;
+}
+
+.meter-subgrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(168px, 1fr));
+  gap: 6px 10px;
+  padding-top: 2px;
+}
+
+.meter-row.compact {
+  min-width: 0;
+  gap: 3px;
+}
+
+.meter-row.compact .meter-label {
+  font-size: 11px;
+  gap: 6px;
+  align-items: baseline;
+}
+
+.meter-row.compact .meter-label strong {
+  font-weight: 600;
+  color: var(--text-1);
+  white-space: nowrap;
+}
+
+.meter-row.compact .meter-label strong.meter-val-warn {
+  color: #b45309;
+}
+
+[data-theme='dark'] .meter-row.compact .meter-label strong.meter-val-warn {
+  color: #fbbf24;
+}
+
+.meter-row.compact .meter-label strong.meter-val-crit {
+  color: var(--st-crit);
+}
+
+.meter-track.compact {
+  height: 5px;
+}
 
 .proc-bar {
   display: flex;
