@@ -1,6 +1,6 @@
 {
   "name": "agy-colab-plugin",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "description": "Colab GPU (agy-colab) — Fastest Colab GPU Racer on GitHub via Direct Google Colab API + Isolated PKCE OAuth, Multi-Exit Proxy Pool, Idle-Burn Watchdog & Bilingual EN/ZH Cockpit for Antigravity.",
   "license": "GPL-3.0-only",
   "author": "Gruu6y",

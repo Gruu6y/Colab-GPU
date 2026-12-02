@@ -6,7 +6,7 @@ abstract: "Direct Google Colab GPU Orchestrator, Multi-Exit Proxy Pool, Multi-Si
 authors:
   - name: "Gruu6y"
     website: "https://github.com/Gruu6y"
-version: 1.1.1
+version: 1.2.0
 date-released: "2026-12-02"
 license: GPL-3.0-only
 repository-code: "https://github.com/Gruu6y/Colab-GPU"
