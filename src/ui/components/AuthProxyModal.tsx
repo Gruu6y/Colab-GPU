@@ -288,6 +288,7 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
   const [probedPool, setProbedPool] = useState<ProxyPoolSnapshot | null>(null);
   const [idleMinsDraft, setIdleMinsDraft] = useState(() => String(config.idleAlertMinutes ?? 15));
   const [pollSec, setPollSec] = useState(() => normalizePollChoice(config.pollIntervalSec));
+  const [defaultKeepAlive, setDefaultKeepAlive] = useState<boolean>(config.defaultKeepAlive ?? true);
   const wasOpenRef = useRef(false);
 
   useEffect(() => {
@@ -313,6 +314,7 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
       setProxyUrl(config.proxyUrl);
       setIdleMinsDraft(String(config.idleAlertMinutes ?? 15));
       setPollSec(normalizePollChoice(config.pollIntervalSec));
+      setDefaultKeepAlive(config.defaultKeepAlive ?? true);
       const nextDrafts: Record<string, string> = {};
       for (const a of accounts) {
         nextDrafts[a.id] = a.note || '';
@@ -396,8 +398,8 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
     if (!mcpClient.isHostConnected()) {
       setErrMsg(
         pick(
-          '尚未连接到 Antigravity 宿主，请在 Antigravity 插件侧边栏打开后重连宿主',
-          'Not connected to Antigravity host; open inside Antigravity Sidecar and reconnect'
+          '尚未连接到 Antigravity 宿主，请在 Antigravity 全局面板打开后重连宿主',
+          'Not connected to Antigravity host; open the Colab GPU panel inside Antigravity and reconnect'
         )
       );
       return;
@@ -420,8 +422,8 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
     if (!mcpClient.isHostConnected()) {
       setErrMsg(
         pick(
-          '尚未连接到 Antigravity 宿主，请在 Antigravity 插件侧边栏打开后重连宿主',
-          'Not connected to Antigravity host; open inside Antigravity Sidecar and reconnect'
+          '尚未连接到 Antigravity 宿主，请在 Antigravity 全局面板打开后重连宿主',
+          'Not connected to Antigravity host; open the Colab GPU panel inside Antigravity and reconnect'
         )
       );
       return;
@@ -882,12 +884,13 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
       proxyPoolStrategy: proxyStrategy,
       idleAlertMinutes: parsedIdle,
       pollIntervalSec: pollSec,
+      defaultKeepAlive,
     };
 
     if (!mcpClient.isHostConnected()) {
       setErrMsg(
         pick(
-          '尚未连接到 Antigravity 宿主，无法保存配置；请在 Antigravity 侧边栏重连宿主后再试',
+          '尚未连接到 Antigravity 宿主，无法保存配置；请在 Antigravity 全局面板重连宿主后再试',
           'Not connected to Antigravity host; reconnect before saving settings'
         )
       );
@@ -903,6 +906,7 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
         proxyPoolStrategy: next.proxyPoolStrategy,
         idleAlertMinutes: next.idleAlertMinutes,
         pollIntervalSec: next.pollIntervalSec,
+        defaultKeepAlive: next.defaultKeepAlive,
       });
       onConfigUpdated(res.config);
       onAccountAdded(pick('配置已保存并立即生效', 'Settings saved and applied'));
@@ -1608,6 +1612,33 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
                   )}
                 </span>
               </div>
+            </div>
+
+            <div className="field" style={{ gap: 6 }}>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={defaultKeepAlive}
+                className="switch"
+                style={{ justifyContent: 'flex-start' }}
+                onClick={() => setDefaultKeepAlive((v) => !v)}
+              >
+                <span className={`switch-track ${defaultKeepAlive ? 'on' : ''}`}>
+                  <span className="switch-thumb" />
+                </span>
+                <span>
+                  {pick(
+                    '新卡 / 已知 GPU 默认开启 60s 后台保活',
+                    'Auto-enable 60s background keep-alive for non-ghost GPUs'
+                  )}
+                </span>
+              </button>
+              <span className="field-hint">
+                {pick(
+                  '关闭面板后仍由 MCP 服务端持续发送 Colab TFE 保活心跳，防止约 90 分钟无交互回收；幽灵卡 [?] 默认不自动开启。',
+                  'Sends Colab TFE keep-alive pings from the MCP server even when the panel is closed; ghost GPUs [?] stay OFF unless toggled manually.'
+                )}
+              </span>
             </div>
 
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>

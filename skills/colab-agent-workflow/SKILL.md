@@ -18,7 +18,7 @@ Follow this protocol whenever you allocate, run jobs on, monitor, or release Goo
 
 | Tool | Purpose | Key Inputs |
 | :--- | :--- | :--- |
-| `colab_open_panel` | Open or refresh the Colab GPU side pane / global UI | *(none)* |
+| `colab_open_panel` | Open or refresh the global Colab GPU UI panel | *(none)* |
 | `colab_status` | Live CU balances, burn rate, active GPUs, VRAM/GPU util, `[READY/待用]`, `[GHOST]` | `accountId?` |
 | `colab_discover_ready_cards` | List pre-allocated `READY` GPUs available to claim | `minVramGb?`, `accountId?` |
 | `colab_race_start` | Start an async concurrent GPU race (requires explicit user confirmation; hard cap `<= 4` cards & `30–900s` timeout) | `userConfirmed` **(req: `true`)**, `specs?` / `minVramGb?` *(one req)*, `count?` (`1..4`), `accountId?`, `maxDurationSec?` (`30..900`) |
@@ -61,7 +61,7 @@ Only invoke `colab_race_start` **after** `colab_discover_ready_cards` confirmed 
 Rules for `colab_race_start` / `colab_race_status` / `colab_race_stop`:
 - **Pure async**: `colab_race_start` returns immediately with a race snapshot (`status: "running"`). Do not assume the GPU is ready yet.
 - **Hard caps**: Agent races are capped at **`count <= 4`** (default `1`) and **`maxDurationSec` in `30..900` seconds** (default `300`s / 5 min), and must specify `specs` or `minVramGb` explicitly so you never race high-tier GPUs by accident. Only one race can run globally at a time.
-- **Calm polling**: Poll `colab_race_status` periodically (e.g., every 10–20 seconds) until `active: false` (`completed`, `stopped`, or `failed`), or call `colab_race_stop` immediately if the user cancels or asks to stop early. The Sidecar panel reflects the exact same live race so the user can also click **■ 停抢** at any time.
+- **Calm polling**: Poll `colab_race_status` periodically (e.g., every 10–20 seconds) until `active: false` (`completed`, `stopped`, or `failed`), or call `colab_race_stop` immediately if the user cancels or asks to stop early. The Colab GPU panel reflects the exact same live race so the user can also click **■ 停抢** at any time.
 - **Still claim atomically**: Cards listed in `wonCards` enter the `READY` standby pool. You **must** still call `colab_claim_card` to atomically claim an endpoint (`ready -> in_use`) and obtain its `proxyUrl` / `proxyToken`.
 - **Inspect `cleanupWarnings`**: If a finished/stopped race reports non-empty `cleanupWarnings`, surface them to the user and check `colab_status` immediately to ensure no excess GPUs remain billing.
 

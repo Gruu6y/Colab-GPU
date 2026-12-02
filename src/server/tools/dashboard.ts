@@ -1,5 +1,10 @@
 import type { ColabApiClient, CcuInfo, ListedAssignment } from '../colab/api.js';
 import type { AuthManager } from '../colab/auth.js';
+import {
+  resolveEffectiveKeepAlive,
+  type KeepAliveManager,
+  type ObservedKeepAliveRuntime,
+} from '../colab/keepalive.js';
 import type { RaceManager } from '../colab/racer.js';
 import {
   extractRegionFromProxyUrl,
@@ -21,6 +26,7 @@ export interface BuildLiveDashboardOptions {
   serverBuildId?: string;
   pluginVersion?: string;
   updatePendingVersion?: string | null;
+  keepAlive?: KeepAliveManager;
 }
 
 export interface AccountDashboardView {
@@ -72,6 +78,10 @@ export interface RuntimeDashboardView {
   lastKernelActivityAt?: string | null;
   snoozeUntil?: string | null;
   keepConfirmed?: boolean;
+  keepAliveEnabled?: boolean;
+  lastHeartbeatSecAgo?: number | null;
+  lastHeartbeatAt?: string | null;
+  keepAliveError?: string | null;
 }
 
 export interface DashboardAlert {
@@ -240,6 +250,11 @@ export async function buildLiveDashboard(
             const snoozeTs = lease?.snoozeUntil ? Date.parse(lease.snoozeUntil) : NaN;
             const snoozeUntil =
               Number.isFinite(snoozeTs) && snoozeTs > Date.now() ? lease!.snoozeUntil! : null;
+            const keepAliveEnabled = resolveEffectiveKeepAlive({
+              isGhost,
+              leaseKeepAlive: lease?.keepAliveEnabled,
+              defaultKeepAlive: config.defaultKeepAlive,
+            });
 
             return {
               endpoint: a.endpoint,
@@ -265,6 +280,7 @@ export async function buildLiveDashboard(
               lastKernelActivityAt: telemetry.lastKernelActivityAt,
               snoozeUntil,
               keepConfirmed: Boolean(snoozeUntil),
+              keepAliveEnabled,
             };
           })
         );
@@ -284,6 +300,13 @@ export async function buildLiveDashboard(
           meta.id,
           new Set(assignmentsSettled.value.map((a) => a.endpoint))
         );
+        const observedForAccount: ObservedKeepAliveRuntime[] = reconciled.runtimes.map((rt) => ({
+          endpoint: rt.endpoint,
+          accountId: rt.accountId,
+          isGhost: rt.isGhost,
+          leaseKeepAlive: leases[rt.endpoint]?.keepAliveEnabled,
+        }));
+        options?.keepAlive?.syncAccountRuntimes(meta.id, observedForAccount, config.defaultKeepAlive);
       }
 
       const runtimes = reconciled.assignmentsFresh
@@ -451,8 +474,23 @@ export async function buildLiveDashboard(
   });
 
   const rawTasks = await store.listTasks();
+  const runtimesWithKeepAlive = options?.keepAlive
+    ? base.runtimes.map((rt) => {
+        const status = options.keepAlive!.getStatus(rt.endpoint);
+        if (!status) return rt;
+        return {
+          ...rt,
+          keepAliveEnabled: status.enabled,
+          lastHeartbeatSecAgo: status.lastHeartbeatSecAgo,
+          lastHeartbeatAt: status.lastHeartbeatAt,
+          keepAliveError: status.lastError,
+        };
+      })
+    : base.runtimes;
+
   return {
     ...base,
+    runtimes: runtimesWithKeepAlive,
     protocolVersion: PROTOCOL_VERSION,
     serverBuildId,
     ...(options?.pluginVersion ? { pluginVersion: options.pluginVersion } : {}),
@@ -460,6 +498,6 @@ export async function buildLiveDashboard(
       ? { updatePendingVersion: options.updatePendingVersion }
       : {}),
     proxyPoolStatus: globalProxyPool.getSnapshot(base.config),
-    tasks: enrichTasksWithRuntimes(rawTasks, base.runtimes),
+    tasks: enrichTasksWithRuntimes(rawTasks, runtimesWithKeepAlive),
   };
 }

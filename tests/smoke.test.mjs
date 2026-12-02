@@ -91,10 +91,19 @@ test('MCP stdio server initializes, serves ui:// resource, and enforces visibili
     const entrypoints = byName.colab_open_panel._meta?.['com.google.antigravity/ui']?.entrypoints || [];
     assert.deepEqual(
       entrypoints.map((e) => e.type),
-      ['aux_pane', 'global']
+      ['global']
     );
     assert.equal(byName.colab_open_panel._meta?.ui?.resourceUri, 'ui://agy-colab/panel.html');
     assert.deepEqual(Object.keys(byName.colab_open_panel.inputSchema?.properties || {}), []);
+
+    // Verify no model-visible keepalive tool exists and app_set_keepalive stays app-only
+    for (const toolName of Object.keys(byName)) {
+      if (toolName.startsWith('colab_')) {
+        assert.ok(!toolName.includes('keepalive'), `Keep-alive must stay UI-only, found ${toolName}`);
+      }
+    }
+    assert.ok(byName.app_set_keepalive, 'app_set_keepalive must exist');
+    assert.deepEqual(byName.app_set_keepalive._meta?.ui?.visibility, ['app']);
 
     assert.ok(byName.app_get_dashboard, 'app_get_dashboard must exist');
     assert.deepEqual(byName.app_get_dashboard._meta?.ui?.visibility, ['app']);
@@ -160,6 +169,7 @@ test('MCP stdio server initializes, serves ui:// resource, and enforces visibili
     assert.equal(dashRes.structuredContent.mode, 'live');
     assert.equal(dashRes.structuredContent.protocolVersion, 3);
     assert.equal(dashRes.structuredContent.serverBuildId, diskBuildId);
+    assert.equal(dashRes.structuredContent.config.defaultKeepAlive, true);
     assert.ok(typeof dashRes.structuredContent.pluginVersion === 'string' && dashRes.structuredContent.pluginVersion.length > 0);
     assert.ok(dashRes.structuredContent.proxyPoolStatus);
 
@@ -256,6 +266,39 @@ test('MCP stdio server initializes, serves ui:// resource, and enforces visibili
     const serialized = JSON.stringify(scanRes.structuredContent);
     assert.ok(!serialized.includes('refresh_token'));
     assert.ok(!serialized.includes('client_secret'));
+
+    // Verify app_set_config persists defaultKeepAlive toggle
+    const disableDefaultRes = await client.request('tools/call', {
+      name: 'app_set_config',
+      arguments: { defaultKeepAlive: false },
+    });
+    assert.ok(!disableDefaultRes.isError);
+    assert.equal(disableDefaultRes.structuredContent.config.defaultKeepAlive, false);
+
+    const enableDefaultRes = await client.request('tools/call', {
+      name: 'app_set_config',
+      arguments: { defaultKeepAlive: true },
+    });
+    assert.ok(!enableDefaultRes.isError);
+    assert.equal(enableDefaultRes.structuredContent.config.defaultKeepAlive, true);
+
+    // Verify app_set_keepalive toggles per-endpoint keepalive and persists to leases.json
+    const setKaRes = await client.request('tools/call', {
+      name: 'app_set_keepalive',
+      arguments: {
+        endpoint: 'm-s-smoke-test',
+        enabled: true,
+        accountId: 'acct-smoke',
+      },
+    });
+    assert.ok(!setKaRes.isError);
+    assert.equal(setKaRes.structuredContent.endpoint, 'm-s-smoke-test');
+    assert.equal(setKaRes.structuredContent.keepAliveEnabled, true);
+    const leasesDisk = JSON.parse(fs.readFileSync(path.join(tempDataDir, 'leases.json'), 'utf8'));
+    assert.equal(leasesDisk['m-s-smoke-test']?.keepAliveEnabled, true);
+    assert.equal(leasesDisk['m-s-smoke-test']?.accountId, 'acct-smoke');
+    assert.equal(leasesDisk['m-s-smoke-test']?.owner, '');
+    assert.equal(leasesDisk['m-s-smoke-test']?.state, undefined);
   } finally {
     proc.kill();
     fs.rmSync(tempDataDir, { recursive: true, force: true });

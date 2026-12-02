@@ -434,6 +434,23 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
             role="switch"
             aria-checked={keepAlive}
             className="switch"
+            title={
+              keepAlive && runtime.keepAliveError
+                ? isEn
+                  ? `Keep-alive heartbeat error: ${runtime.keepAliveError}`
+                  : `保活心跳异常：${runtime.keepAliveError}`
+                : keepAlive
+                  ? isEn
+                    ? `60s backend TFE keep-alive ON${runtime.lastHeartbeatAt ? ` (last OK: ${new Date(runtime.lastHeartbeatAt).toLocaleTimeString()})` : ''}; prevents ~90m Colab idle reclaim without disturbing the idle-burn watchdog.`
+                    : `已开启 60s 后台 TFE 保活心跳${runtime.lastHeartbeatAt ? `（最近成功：${new Date(runtime.lastHeartbeatAt).toLocaleTimeString()}）` : ''}，可防止 ~90 分钟无交互回收，且不影响空烧检测。`
+                  : runtime.isGhost
+                    ? isEn
+                      ? 'Ghost GPUs are not auto-enabled for keep-alive by default; click to enable manually.'
+                      : '幽灵卡默认不自动开启保活；点击可手动开启。'
+                    : isEn
+                      ? 'Keep-alive OFF — Colab typically reclaims inactive runtimes after ~90 minutes; click to enable.'
+                      : '保活已关闭 — Colab 长时间无交互约 90 分钟后可能由平台自动回收；点击可开启。'
+            }
             onClick={() => onToggleKeepAlive(runtime.endpoint, !keepAlive)}
           >
             <span className={`switch-track ${keepAlive ? 'on' : ''}`}>
@@ -443,9 +460,21 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
               {pick('♥ 60s 保活 ', '♥ 60s Keepalive ')}
               <strong>{keepAlive ? 'ON' : 'OFF'}</strong>
             </span>
-            {keepAlive && runtime.lastHeartbeatSecAgo != null && (
+            {keepAlive && runtime.keepAliveError ? (
+              <span className="tabular" style={{ color: 'var(--st-crit)' }}>
+                {pick('(心跳异常 ⚠)', '(Heartbeat err ⚠)')}
+              </span>
+            ) : keepAlive && runtime.lastHeartbeatSecAgo != null ? (
               <span className="tabular" style={{ color: 'var(--st-idle)' }}>
                 {isEn ? `(${runtime.lastHeartbeatSecAgo}s ago ✓)` : `(${runtime.lastHeartbeatSecAgo}s前✓)`}
+              </span>
+            ) : keepAlive ? (
+              <span className="tabular" style={{ color: 'var(--text-3)' }}>
+                {pick('(心跳中…)', '(Pinging…)')}
+              </span>
+            ) : (
+              <span className="tabular" style={{ color: 'var(--text-3)' }}>
+                {pick('(~90m无交互回收)', '(~90m idle reclaim)')}
               </span>
             )}
           </button>

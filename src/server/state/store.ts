@@ -26,6 +26,7 @@ export interface PluginConfig {
   uiMode: UiMode;
   pollIntervalSec: number;
   idleAlertMinutes: number;
+  defaultKeepAlive: boolean;
   defaultStrategy: GpuStrategy;
   defaultUrgency: TaskUrgency;
 }
@@ -62,6 +63,7 @@ export interface LeaseEntry {
   machineShape?: 'High-RAM' | 'Standard';
   vramGb?: number | null;
   snoozeUntil?: string | null;
+  keepAliveEnabled?: boolean;
   readySince?: string;
   createdAt?: string;
   updatedAt: string;
@@ -695,6 +697,7 @@ export class PluginStore {
           uiMode: 'live',
           pollIntervalSec: 30,
           idleAlertMinutes: 15,
+          defaultKeepAlive: true,
           defaultStrategy: 'worry_free',
           defaultUrgency: 'normal',
         };
@@ -727,6 +730,7 @@ export class PluginStore {
         typeof raw.idleAlertMinutes === 'number' && raw.idleAlertMinutes >= 1 && raw.idleAlertMinutes <= 180
           ? raw.idleAlertMinutes
           : 15,
+      defaultKeepAlive: typeof raw.defaultKeepAlive === 'boolean' ? raw.defaultKeepAlive : true,
       defaultStrategy: raw.defaultStrategy === 'economy' ? 'economy' : 'worry_free',
       defaultUrgency:
         raw.defaultUrgency === 'urgent' || raw.defaultUrgency === 'relaxed' ? raw.defaultUrgency : 'normal',
@@ -773,6 +777,8 @@ export class PluginStore {
           typeof patch.idleAlertMinutes === 'number' && Number.isFinite(patch.idleAlertMinutes)
             ? Math.min(180, Math.max(1, Math.round(patch.idleAlertMinutes)))
             : current.idleAlertMinutes,
+        defaultKeepAlive:
+          typeof patch.defaultKeepAlive === 'boolean' ? patch.defaultKeepAlive : current.defaultKeepAlive,
         defaultStrategy:
           patch.defaultStrategy === 'economy' || patch.defaultStrategy === 'worry_free'
             ? patch.defaultStrategy
@@ -960,6 +966,7 @@ export class PluginStore {
   }): Promise<LeaseEntry> {
     return this.withDomainLock('leases', async () => {
       const leases = await this.getLeases();
+      const existing = leases[params.endpoint];
       const now = new Date().toISOString();
       const entry: LeaseEntry = {
         owner: '待用 · 等待 Agent 认领',
@@ -970,8 +977,11 @@ export class PluginStore {
         accelerator: params.accelerator,
         machineShape: params.machineShape,
         vramGb: params.vramGb ?? null,
+        ...(existing?.keepAliveEnabled !== undefined
+          ? { keepAliveEnabled: existing.keepAliveEnabled }
+          : {}),
         readySince: now,
-        createdAt: leases[params.endpoint]?.createdAt || now,
+        createdAt: existing?.createdAt || now,
         updatedAt: now,
       };
       leases[params.endpoint] = entry;
@@ -1106,6 +1116,47 @@ export class PluginStore {
       }
 
       return { snoozeUntil: null, lease: null };
+    });
+  }
+
+  /**
+   * Persist per-endpoint keep-alive preference in leases.json without mutating
+   * ownership/state markers so Ghost GPUs preserve their [?] ghost identity.
+   */
+  async setLeaseKeepAlive(
+    endpoint: string,
+    enabled: boolean,
+    fallbackMeta?: Partial<Pick<LeaseEntry, 'accountId'>>
+  ): Promise<{ keepAliveEnabled: boolean; lease: LeaseEntry }> {
+    const cleanEndpoint = endpoint.trim();
+    if (!cleanEndpoint) {
+      throw new Error('endpoint 不能为空');
+    }
+    return this.withDomainLock('leases', async () => {
+      const leases = await this.getLeases();
+      const existing = leases[cleanEndpoint];
+      const nowIso = new Date().toISOString();
+      const cleanAccount = fallbackMeta?.accountId?.trim() || undefined;
+
+      const updated: LeaseEntry = existing
+        ? {
+            ...existing,
+            ...(cleanAccount && !existing.accountId ? { accountId: cleanAccount } : {}),
+            keepAliveEnabled: enabled,
+            updatedAt: nowIso,
+          }
+        : {
+            owner: '',
+            note: '',
+            ...(cleanAccount ? { accountId: cleanAccount } : {}),
+            keepAliveEnabled: enabled,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          };
+
+      leases[cleanEndpoint] = updated;
+      writeJsonAtomic(this.leasesPath, leases);
+      return { keepAliveEnabled: enabled, lease: updated };
     });
   }
 
