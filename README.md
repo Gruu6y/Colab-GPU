@@ -23,12 +23,12 @@ Sub-Second API GPU Racing · Direct Colab API + OAuth2 PKCE · Multi-Exit Proxy 
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-2563eb?style=flat-square" alt="License: GPL-3.0" /></a>
   <a href="./NOTICE"><img src="https://img.shields.io/badge/Attribution-Required%20(NOTICE)-8b5cf6?style=flat-square" alt="Attribution Required" /></a>
 </p>
-<p><sub>🟢 <strong>v1.3.0 Stable Release</strong> — Currently supports <strong>Google Antigravity</strong> first. Need another host/harness (Claude Code, Cursor, Codex, Windsurf, Cline, Zed, etc.)? <a href="https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml"><strong>Open an Issue</strong></a> and support for your requested harness will be added right away!</sub></p>
+<p><sub>🟢 <strong>v1.3.1 Stable Release</strong> — Currently supports <strong>Google Antigravity</strong> first. Need another host/harness (Claude Code, Cursor, Codex, Windsurf, Cline, Zed, etc.)? <a href="https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml"><strong>Open an Issue</strong></a> and support for your requested harness will be added right away!</sub></p>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-dark.png" />
   <source media="(prefers-color-scheme: light)" srcset="docs/images/hero-light.png" />
-  <img src="docs/images/hero-dark.png" width="100%" alt="Colab GPU v1.3.0 Bilingual Sidecar Console (Real UI Screenshot)" />
+  <img src="docs/images/hero-dark.png" width="100%" alt="Colab GPU v1.3.1 Bilingual Sidecar Console (Real UI Screenshot)" />
 </picture>
 
 <sub>Real dark &amp; light screenshots captured directly from the compiled <code>dist/ui/index.html</code> bundle using fictional <code>@example.com</code> accounts and sample tasks — zero real credentials, tokens, or user workspaces exposed. Switch <code>EN / 中文</code> anytime from the top-right header toggle.</sub>
@@ -40,7 +40,7 @@ Sub-Second API GPU Racing · Direct Colab API + OAuth2 PKCE · Multi-Exit Proxy 
 > **Colab GPU (`agy-colab`) is an independent open-source project and is not affiliated with or endorsed by Google LLC.**
 > References to “Google”, “Google Colab”, and “Antigravity” are strictly for compatibility and descriptive purposes.
 >
-> **Host Harness Scope**: `v1.3.0` currently targets **Google Antigravity** first. **As soon as any user opens an Issue requesting another harness or MCP host**, support for that harness will be implemented promptly — [Request a Harness](https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml).
+> **Host Harness Scope**: `v1.3.1` currently targets **Google Antigravity** first. **As soon as any user opens an Issue requesting another harness or MCP host**, support for that harness will be implemented promptly — [Request a Harness](https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml).
 
 > **Why I Built This — Because `colab-cli` Is Awful, and Every Open-Source Tool I Tried Still Couldn't Land a GPU**
 >
@@ -56,13 +56,15 @@ Sub-Second API GPU Racing · Direct Colab API + OAuth2 PKCE · Multi-Exit Proxy 
 
 ## Highlights
 
+- **Zero-Waste Agent Collaboration, Server-Side Long-Polling & Atomic Auto-Claim Racing**: `v1.3.1` replaces high-frequency timer polling and 5–8 minute LLM heartbeat loops with an event-driven workflow that preserves Prompt Cache locality and eliminates >70% idle orchestration token waste. `colab_race_start` / `colab_race_status` accept optional `waitSec` (`0..45`, blocking inside the MCP server via `RaceManager.waitForUpdate`) and `autoClaim` (atomically claiming won `READY` cards before returning), while `colab_status` exposes `COLAB_CLI_CONFIG_DIR` directly on `READY` lines.
+- **Zero-Token Local Task Pool CLI & ETA-Aware Idle-Burn Watchdog**: `colab_task_create` surfaces a standalone `task-ping.mjs` CLI (`taskPingCommand`) so long-running jobs update progress, steps, ETA and status locally at **0 LLM tokens** (with proxy secret redaction). Background `proxyToken` auto-renewal (~15 minutes before expiry) refreshes leases and `sessions.json` under file locks while preserving live `kernel_id` / `session_id` / `running` state, and the idle-burn watchdog suppresses false `keepalive_idle` alerts while a bound kernel is busy within the Task Pool `estimatedFinishAt` window.
 - **Single-Session Multi-Card Sharding & Sub-Second Concurrent Racer (`AIMD 429` + `file-lock`)**: Drive **2–4 GPUs in parallel from a single Agent session** with batch & fast-path atomic claiming (`colab_claim_card` with `endpoints` / `sessionNames` / `count`, direct `COLAB_CLI_CONFIG_DIR` handoff), native multi-card Task Pool binding (`assignedEndpoints` + step-level `assignedEndpoint` + early shard release), and **auto-renewed 120s owner reservations** across already-won cards during multi-card races (`renewReadyReservations`). Arm multiple GPU tiers (`G4 96G`, `H100`, `A100 80G`, `A100 40G`, `V100 16G`, `L4 24G`, `T4 16G`), enforce `owner` & optional `maxAccounts` bounds on `colab_race_start`, guard against silent `A100 80G -> 40G` downgrades, and auto-clean excess grabs (`stopAndVerify`).
 - **Direct Google Colab API + Isolated PKCE OAuth + Credential Freeze / Safe Delete**: Authenticates Google accounts with isolated OAuth2 PKCE tokens (zero GCP setup required; optional `AGY_COLAB_OAUTH_CLIENT_*` overrides supported; scans existing `~/.colab-accounts` ADC files) and calls Colab endpoints directly over `undici`. Supports **freezing/unfreezing credentials** in-place (suspending all API calls, OAuth refreshes, racing, background keep-alive, and dashboard polling with fail-closed active-GPU checks) and **safe account deletion** (pruning local keys, leases, ledger entries, and 412 rate limits).
 - **Default-On 60s Backend Keep-Alive + Compact Runtime Telemetry (`EN / 中文` Single Global Console)**: `KeepAliveManager` sends background `60s` Colab TFE heartbeats even when the panel is closed (enabled by default for non-ghost GPUs, exempt for `[GHOST]` GPUs, with global & per-card overrides). Runtime cards show primary GPU/VRAM meters alongside **compact secondary RAM and Disk progress bars**, rendered inside a unified global Sidecar console with instant `EN / 中文` & dark/light switching.
 - **Multi-Exit Proxy Pool & Circuit Breaker**: Route Colab control-plane traffic via `direct`, `single`, or a multi-node `pool` with `per_account` deterministic affinity (+ automatic failover), `fastest` EMA latency routing, or `round_robin` rotation. Every node keeps an isolated `ProxyAgent`, backs off exponentially on failure / `429`, recovers cleanly via half-open probing, performs single transparent failover even when `retries === 0`, and scrubs all `user:pass` credentials from logs and responses.
 - **90-Day FIFO CU Ledger & API Glitch Protection**: Track manual compute-unit refill batches with FIFO 90-day expiration estimates, real-time hourly burn rates, and single-sample zero-balance API glitch protection across every connected account.
 - **Multi-Signal Idle-Burn Watchdog, Ghost Radar & Persistent Snooze**: Evaluates GPU utilization, VRAM deltas, host RAM/disk motion, keepalive Python sleep loops (`vram_resident` fallback when GPU telemetry probes fail), cold-start grace windows, and multi-card Task Pool heartbeats (`< 10m`, protecting every active shard endpoint) before alerting — with per-runtime persisted Snooze and pure-OAuth `[GHOST]` detection.
-- **Cross-Process Atomic Lease Pool & Zero-Downtime Token Renewal**: Cross-process OS file locks (`withFileLock`) + domain-locked `PluginStore` prevent lost updates across parallel MCP servers (`pruneMissingLeases` grace-window protection + `DashboardCache` `mutationEpoch` split-brain guards); AI agents batch-claim `1..4` `READY` cards (`colab_claim_card`), track sharded tasks with mandatory ETA (`colab_task_create`), pulse heartbeats every `5–8` minutes (`colab_task_update`), renew expiring 60-minute proxy tokens without stopping kernels (`colab_refresh_card_token`), and cleanly return or stop billing (`colab_release_card`).
+- **Cross-Process Atomic Lease Pool & Zero-Downtime Token Renewal**: Cross-process OS file locks (`withFileLock`) + domain-locked `PluginStore` prevent lost updates across parallel MCP servers (`pruneMissingLeases` grace-window protection + `DashboardCache` `mutationEpoch` split-brain guards); AI agents batch-claim `1..4` `READY` cards (`colab_claim_card`), track sharded tasks with mandatory ETA (`colab_task_create`), update progress locally at zero tokens (`task-ping.mjs`) or event-driven `colab_task_update` calls, auto-renew expiring 60-minute proxy tokens in the background without stopping kernels, and cleanly return or stop billing (`colab_release_card`).
 - **One-Click Verified Self-Updater (Sidecar UI + Standalone CLI)**: Check and apply GitHub Releases directly from **Settings → Updates** (or via `node update-plugin.mjs` / `npm run update:plugin`), with mandatory `SHA256SUMS.txt` verification, Zip-Slip/symlink protection, junction-safe atomic rollback, and zero impact on `${PLUGIN_DATA}` accounts, leases, or tasks.
 
 ### Why Colab GPU Instead of `colab-cli` or Browser / Cookie Scripts?
@@ -87,10 +89,10 @@ Sub-Second API GPU Racing · Direct Colab API + OAuth2 PKCE · Multi-Exit Proxy 
 
 | Pillar | What It Handles | Key Mechanism |
 | :--- | :--- | :--- |
-| **Concurrent GPU Racer** | Grab exact counts across multi-spec picks & disjoint-account sessions | Persisted `race-state.json` + baseline diff + AIMD `429` throttle + auto-renewed `120s` owner reservation + `maxAccounts` + `stopAndVerify` |
+| **Concurrent GPU Racer** | Grab exact counts across multi-spec picks & disjoint-account sessions | Persisted `race-state.json` + server-side `waitSec` long-polling + `autoClaim` + baseline diff + AIMD `429` throttle + auto-renewed `120s` owner reservation + `maxAccounts` + `stopAndVerify` |
 | **Multi-Exit Proxy Pool & Auth** | Resilient multi-region routing, isolated PKCE OAuth & credential freeze/delete | `per_account` / `fastest` / `round_robin` breaker + fail-closed `app_account_set_frozen` & `app_account_remove` |
 | **Idle-Burn & Keep-Alive** | Stop silent CU waste while keeping active kernels alive | Multi-signal telemetry + compact RAM/Disk bars + default-on `60s` backend TFE heartbeats (`[GHOST]` exempt) |
-| **Multi-Card Lease & Task Cockpit** | Cross-process & single-session 2–4 GPU sharding with live ETA board | OS `file-lock` + batch fast-path `colab_claim_card` + `assignedEndpoints` / step shards + mandatory ETA + `5–8m` heartbeats + live token renewal |
+| **Multi-Card Lease & Task Cockpit** | Cross-process & single-session 2–4 GPU sharding with live ETA board | OS `file-lock` + batch fast-path `colab_claim_card` + `assignedEndpoints` / step shards + mandatory ETA + zero-token `task-ping.mjs` + background token auto-renewal |
 
 ### 2. Dual-Visibility MCP Architecture
 
@@ -136,7 +138,7 @@ Sub-Second API GPU Racing · Direct Colab API + OAuth2 PKCE · Multi-Exit Proxy 
 
 ### Option A: Portable Release Bundle (Recommended · Zero `npm install`)
 
-1. Download **`agy-colab-v1.3.0.zip`** (Windows) or **`agy-colab-v1.3.0.tar.gz`** (macOS / Linux) from [**GitHub Releases**](https://github.com/Gruu6y/Colab-GPU/releases/latest) (verify checksums against `SHA256SUMS.txt`).
+1. Download **`agy-colab-v1.3.1.zip`** (Windows) or **`agy-colab-v1.3.1.tar.gz`** (macOS / Linux) from [**GitHub Releases**](https://github.com/Gruu6y/Colab-GPU/releases/latest) (verify checksums against `SHA256SUMS.txt`).
 2. Extract the archive and run the bundled installer from the extracted `agy-colab/` folder:
 
 ```bash
@@ -162,7 +164,7 @@ npm run install:plugin
 
 ### Need Another Harness? (Claude Code / Cursor / Codex / Windsurf / Cline / etc.)
 
-`v1.3.0` temporarily supports **Google Antigravity** first (MCP Stdio + `ui://` MCP App global sidecar panel).
+`v1.3.1` temporarily supports **Google Antigravity** first (MCP Stdio + `ui://` MCP App global sidecar panel).
 If you want **Colab GPU** running on another coding harness or MCP client, please **[open a Harness Support Issue](https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml)** naming your harness — we will add native adapter/UI/skill support right away!
 
 ---
@@ -171,20 +173,20 @@ If you want **Colab GPU** running on another coding harness or MCP client, pleas
 
 The bundled skill [`skills/colab-agent-workflow/SKILL.md`](./skills/colab-agent-workflow/SKILL.md) teaches Antigravity agents to coordinate safely on single- and multi-GPU workloads:
 
-1. **Inspect & Discover**: `colab_status` -> `colab_discover_ready_cards` (`minVramGb`). Never steal another agent's `in_use` GPU or another session's `reservedFor` card.
-2. **Confirmation-Guarded Multi-Session Async Racing (When Needed)**: If no suitable `READY` card exists, confirm target GPU specs, count (`<= 4`), and CU billing with the user, then run `colab_race_start` (`owner` **required**, `userConfirmed: true`, optional `maxAccounts`, pure async) across free/unfrozen accounts -> poll `colab_race_status` (claim won cards immediately even during `cleaning`, or abort via `colab_race_stop` with matching `raceId` / `owner`).
-3. **Single or Batch Fast-Path Atomic Claim**: `colab_claim_card` (`owner`, `endpoint` or batch `endpoints`/`sessionNames`/`count` `1..4`) returns `endpoint`, `region`, `accountId`, `tokenTTL`, and `COLAB_CLI_CONFIG_DIR` directly in its summary (never leaking `proxyToken`).
-4. **Register Single or Sharded Task with Mandatory ETA**: `colab_task_create` (`estimatedMinutes > 0`, `assignedEndpoint` or multi-card `assignedEndpoints` + step `assignedEndpoint`s) drops a read-only progress card onto the user's panel.
-5. **Heartbeat Every 5–8 Minutes**: `colab_task_update` keeps ETA accurate and protects every active shard endpoint from tripping `IDLE_BURN`.
-6. **Renew Long-Job Tokens (>50m) & Release Early**: `colab_refresh_card_token` refreshes expiring `proxyToken`s live per endpoint without killing running kernels; release finished shards immediately via `colab_release_card` (`action: "stop"`) while updating `assignedEndpoints` on the remaining shards.
-7. **Clean Closeout**: Finalize task (`done` / `failed`), clear GPU bindings (`assignedEndpoint: null`, `assignedEndpoints: []`), and verify every finished card is stopped (`action: "stop"`).
+1. **Inspect & Discover**: `colab_status` (which now prints `COLAB_CLI_CONFIG_DIR` directly on `READY` lines) -> `colab_discover_ready_cards` (`minVramGb`) only if more detail is needed. Never steal another agent's `in_use` GPU or another session's `reservedFor` card.
+2. **Confirmation-Guarded Server-Side Long-Poll Racing (When Needed)**: If no suitable `READY` card exists, confirm target GPU specs, count (`<= 4`), and CU billing with the user, then run `colab_race_start` (`owner` **required**, `userConfirmed: true`, optional `maxAccounts`, `waitSec: 45`, `autoClaim: true`) — the server blocks on `RaceManager.waitForUpdate` and atomically claims won `READY` cards in the same call. Only continue `colab_race_status` (`waitSec: 45`, `knownWonCount`, `autoClaim: true`) if still active — **never** poll with `schedule` timers or shell `sleep` loops (abort via `colab_race_stop` with matching `raceId` / `owner`).
+3. **Single or Batch Fast-Path Atomic Claim**: `colab_claim_card` (`owner`, `endpoint` or batch `endpoints`/`sessionNames`/`count` `1..4`) returns `endpoint`, `region`, `accountId`, `tokenTTL`, and `COLAB_CLI_CONFIG_DIR` directly in its summary (never leaking `proxyToken`) — unnecessary when `autoClaim` already did it.
+4. **Register Single or Sharded Task with Mandatory ETA**: `colab_task_create` (`estimatedMinutes > 0`, `assignedEndpoint` or multi-card `assignedEndpoints` + step `assignedEndpoint`s) drops a read-only progress card onto the user's panel and returns a zero-token `taskPingCommand`.
+5. **Event-Driven, Zero-Token Progress Updates**: The running job updates the Task Pool locally via `task-ping.mjs` (`--progress`, `--text`, `--eta`, `--step`, `--status`) at **0 LLM tokens**; the Agent itself only calls `colab_task_update` on real state transitions — **never** schedule 5–8 minute LLM heartbeat loops, because the ETA-aware idle-burn watchdog already protects busy kernels inside the `estimatedFinishAt` window.
+6. **Background Token Renewal & Early Shard Release**: `proxyToken`s are auto-renewed in the background (~15 minutes before expiry) and `sessions.json` is synced under file locks without touching live kernels — manual `colab_refresh_card_token` is only needed as a fallback; release finished shards immediately via `colab_release_card` (`action: "stop"`) while updating `assignedEndpoints` on the remaining shards.
+7. **Clean Closeout**: Finalize task (`done` / `failed` — one `task-ping.mjs --status done --progress 100 --clear-gpu` call is enough), and verify every finished card is stopped (`action: "stop"`).
 
 ---
 
 ## FAQ
 
 - **Which host harnesses are currently supported?**
-  **Google Antigravity** is fully supported out of the box in `v1.3.0`. Because this plugin speaks standard MCP (`@modelcontextprotocol/sdk` + `@modelcontextprotocol/ext-apps`), adapting to other harnesses (Claude Code, Cursor, Codex, Windsurf, Cline, Zed, etc.) is straightforward — **open an Issue and we will add support immediately**.
+  **Google Antigravity** is fully supported out of the box in `v1.3.1`. Because this plugin speaks standard MCP (`@modelcontextprotocol/sdk` + `@modelcontextprotocol/ext-apps`), adapting to other harnesses (Claude Code, Cursor, Codex, Windsurf, Cline, Zed, etc.) is straightforward — **open an Issue and we will add support immediately**.
 - **Do I need to configure my own Google Cloud OAuth app?**
   No. `src/server/colab/auth.ts` uses Google's public installed desktop OAuth client parameters (RFC 8252 + PKCE) out of the box, or you can set `AGY_COLAB_OAUTH_CLIENT_ID` and `AGY_COLAB_OAUTH_CLIENT_SECRET` in `mcp_config.json` to use your own GCP OAuth client. Credentials stay strictly inside `~/.gemini/antigravity/plugin_data/agy-colab` (or your `${PLUGIN_DATA}` directory).
 - **Will updating or toggling the plugin delete my active GPU leases or credentials?**
@@ -260,7 +262,7 @@ Any fork, modification, port, or redistribution must comply with all three requi
   author       = {Gruu6y},
   title        = {{Colab GPU (agy-colab): Direct Google Colab GPU Orchestrator, Multi-Exit Proxy Pool & Agent Task Cockpit}},
   year         = {2026},
-  version      = {1.3.0},
+  version      = {1.3.1},
   license      = {GPL-3.0-only},
   url          = {https://github.com/Gruu6y/Colab-GPU}
 }
