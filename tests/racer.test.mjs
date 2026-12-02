@@ -2355,6 +2355,16 @@ test('Bug #3 regression: ColabApiClient.assignGpu classifies 403/outcome quota, 
         res.end('<html><body>sorry unusual traffic captcha</body></html>');
         return;
       }
+      if (mode === 'html_login') {
+        res.writeHead(200, { 'Content-Type': 'text/html' });
+        res.end('<html><body><a href="https://accounts.google.com/v3/auth">redirect</a></body></html>');
+        return;
+      }
+      if (mode === 'html_spoofed_host') {
+        res.writeHead(200, { 'Content-Type': 'text/html' });
+        res.end('<html><body><a href="https://evil.example/?next=accounts.google.com">err</a></body></html>');
+        return;
+      }
       if (mode === 'get_outcome_1') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(")]}'\n" + JSON.stringify({ outcome: 1 }));
@@ -2414,6 +2424,16 @@ test('Bug #3 regression: ColabApiClient.assignGpu classifies 403/outcome quota, 
     const rCaptcha = await client.assignGpu('acct-c', { accelerator: 'A100' });
     assert.equal(rCaptcha.ok, false);
     assert.equal(rCaptcha.code, 'RATE_LIMITED');
+
+    mode = 'html_login';
+    const rLogin = await client.assignGpu('acct-c', { accelerator: 'A100' });
+    assert.equal(rLogin.ok, false);
+    assert.equal(rLogin.code, 'AUTH_ERROR');
+
+    mode = 'html_spoofed_host';
+    const rSpoof = await client.assignGpu('acct-c', { accelerator: 'A100' });
+    assert.equal(rSpoof.ok, false);
+    assert.equal(rSpoof.code, 'ERROR');
 
     // Simulate GET ok then POST AbortError timeout without caller abort -> UPSTREAM_TIMEOUT
     const timeoutClient = new apiMod.ColabApiClient(store, mockAuth, { colabDomain: `http://127.0.0.1:${port}` });

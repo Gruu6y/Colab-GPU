@@ -147,6 +147,21 @@ function classifyAssignOutcome(
   return null;
 }
 
+function containsHostname(text: string, expectedHost: string): boolean {
+  const matches = text.match(/https?:\/\/[^\s"'<>]+/gi);
+  if (!matches) return false;
+  for (const rawUrl of matches) {
+    try {
+      if (new URL(rawUrl).hostname.toLowerCase() === expectedHost) {
+        return true;
+      }
+    } catch {
+      // Ignore malformed URL fragments in HTML responses
+    }
+  }
+  return false;
+}
+
 function parseAssignResponseJson(
   rawText: string,
   status: number
@@ -170,7 +185,12 @@ function parseAssignResponseJson(
         message: 'Google 触发人机/频控验证，请稍后重试',
       };
     }
-    if (lower.includes('accounts.google.com') || lower.includes('signin') || lower.includes('sign in')) {
+    if (
+      containsHostname(cleaned, 'accounts.google.com') ||
+      lower.includes('servicelogin') ||
+      lower.includes('signin') ||
+      lower.includes('sign in')
+    ) {
       return {
         ok: false,
         code: 'AUTH_ERROR',
