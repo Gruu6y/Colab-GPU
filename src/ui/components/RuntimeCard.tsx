@@ -30,6 +30,28 @@ function formatDuration(sec?: number): string | null {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
+function calcUsagePct(
+  used: number | null | undefined,
+  total: number | null | undefined
+): number {
+  if (
+    typeof used !== 'number' ||
+    typeof total !== 'number' ||
+    !Number.isFinite(used) ||
+    !Number.isFinite(total) ||
+    total <= 0
+  ) {
+    return 0;
+  }
+  return Math.min(100, Math.max(0, Math.round((used / total) * 100)));
+}
+
+function getCapacityTone(pct: number, hasData: boolean): 'secondary' | 'warn' | 'crit' {
+  if (!hasData || pct < 85) return 'secondary';
+  if (pct < 95) return 'warn';
+  return 'crit';
+}
+
 function formatIdleVerdict(rt: RuntimeView, isEn: boolean): string {
   const mins = rt.idleMinutes ? ` ${rt.idleMinutes}m` : '';
   const util = rt.resources?.gpuUtilPct;
@@ -132,24 +154,32 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
     res?.vramUsedGb != null &&
     res?.vramTotalGb != null &&
     Number.isFinite(res.vramUsedGb) &&
-    Number.isFinite(res.vramTotalGb);
-  const vramPct =
-    hasVram && res!.vramTotalGb! > 0
-      ? Math.min(100, Math.round((res!.vramUsedGb! / res!.vramTotalGb!) * 100))
-      : 0;
+    Number.isFinite(res.vramTotalGb) &&
+    res.vramTotalGb > 0;
+  const vramPct = hasVram ? calcUsagePct(res!.vramUsedGb, res!.vramTotalGb) : 0;
   const hasRam =
     res?.ramUsedGb != null &&
     res?.ramTotalGb != null &&
     Number.isFinite(res.ramUsedGb) &&
-    Number.isFinite(res.ramTotalGb);
+    Number.isFinite(res.ramTotalGb) &&
+    res.ramTotalGb > 0;
+  const ramPct = hasRam ? calcUsagePct(res!.ramUsedGb, res!.ramTotalGb) : 0;
+  const ramTone = getCapacityTone(ramPct, hasRam);
   const hasDisk =
     res?.diskUsedGb != null &&
     res?.diskTotalGb != null &&
     Number.isFinite(res.diskUsedGb) &&
-    Number.isFinite(res.diskTotalGb);
+    Number.isFinite(res.diskTotalGb) &&
+    res.diskTotalGb > 0;
+  const diskPct = hasDisk ? calcUsagePct(res!.diskUsedGb, res!.diskTotalGb) : 0;
+  const diskTone = getCapacityTone(diskPct, hasDisk);
 
   const gpuUtil =
     res?.gpuUtilPct != null && Number.isFinite(res.gpuUtilPct) ? res.gpuUtilPct : null;
+  const tokenTtlMin =
+    typeof runtime.tokenExpiresInSeconds === 'number' && runtime.tokenExpiresInSeconds > 0
+      ? Math.max(1, Math.round(runtime.tokenExpiresInSeconds / 60))
+      : null;
   const uptimeText = formatDuration(runtime.uptimeSec);
   const keepAlive = runtime.keepAliveEnabled ?? false;
   const usage = classifyRuntimeUsage(runtime, idleAlertMinutes);
@@ -380,7 +410,14 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
                 : pick('实时探针等待中', 'Waiting for probe')}
             </strong>
           </div>
-          <div className="meter-track">
+          <div
+            className="meter-track"
+            role="progressbar"
+            aria-label={pick('VRAM 显存', 'VRAM')}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={hasVram ? vramPct : undefined}
+          >
             <div
               className={`meter-fill ${vramPct > 90 ? 'warn' : ''}`}
               style={{ width: `${vramPct}%` }}
@@ -402,7 +439,14 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
                   : '--'}
             </strong>
           </div>
-          <div className="meter-track">
+          <div
+            className="meter-track"
+            role="progressbar"
+            aria-label={pick('GPU 利用率', 'GPU Util')}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={gpuUtil !== null ? Math.min(100, Math.max(0, gpuUtil)) : undefined}
+          >
             <div
               className={`meter-fill ${showLowUtilWarn ? 'crit' : 'ok'}`}
               style={{ width: `${Math.min(100, Math.max(0, gpuUtil ?? 0))}%` }}
@@ -410,19 +454,78 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
           </div>
         </div>
 
-        <div className="rt-meta tabular" style={{ justifyContent: 'space-between' }}>
-          <span>
-            RAM: {hasRam ? `${res!.ramUsedGb}/${res!.ramTotalGb} GB` : '--'}
-          </span>
-          <span>
-            Disk: {hasDisk ? `${res!.diskUsedGb}/${res!.diskTotalGb} GB` : '--'}
-          </span>
-          <span>
-            {pick('Token有效期:', 'Token TTL:')}{' '}
-            {typeof runtime.tokenExpiresInSeconds === 'number' && runtime.tokenExpiresInSeconds > 0
-              ? `${Math.max(1, Math.round(runtime.tokenExpiresInSeconds / 60))}m`
-              : '--'}
-          </span>
+        <div className="meter-subgrid">
+          <div
+            className="meter-row compact"
+            title={
+              res?.stale
+                ? pick('RAM 内存 (缓存)', 'System RAM (Cached)')
+                : pick('RAM 内存', 'System RAM')
+            }
+          >
+            <div className="meter-label tabular">
+              <span>RAM</span>
+              <strong
+                className={
+                  ramTone === 'crit'
+                    ? 'meter-val-crit'
+                    : ramTone === 'warn'
+                      ? 'meter-val-warn'
+                      : undefined
+                }
+              >
+                {hasRam
+                  ? `${Math.max(0, res!.ramUsedGb!).toFixed(1)}/${res!.ramTotalGb!.toFixed(1)} GB (${ramPct}%)`
+                  : '--'}
+              </strong>
+            </div>
+            <div
+              className="meter-track compact"
+              role="progressbar"
+              aria-label={pick('系统内存 (RAM)', 'System RAM')}
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={hasRam ? ramPct : undefined}
+            >
+              <div className={`meter-fill ${ramTone}`} style={{ width: `${ramPct}%` }} />
+            </div>
+          </div>
+
+          <div
+            className="meter-row compact"
+            title={
+              res?.stale
+                ? pick('磁盘空间 (Disk) (缓存)', 'Disk Storage (Cached)')
+                : pick('磁盘空间 (Disk)', 'Disk Storage')
+            }
+          >
+            <div className="meter-label tabular">
+              <span>Disk</span>
+              <strong
+                className={
+                  diskTone === 'crit'
+                    ? 'meter-val-crit'
+                    : diskTone === 'warn'
+                      ? 'meter-val-warn'
+                      : undefined
+                }
+              >
+                {hasDisk
+                  ? `${Math.max(0, res!.diskUsedGb!).toFixed(1)}/${res!.diskTotalGb!.toFixed(1)} GB (${diskPct}%)`
+                  : '--'}
+              </strong>
+            </div>
+            <div
+              className="meter-track compact"
+              role="progressbar"
+              aria-label={pick('磁盘空间 (Disk)', 'Disk Storage')}
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={hasDisk ? diskPct : undefined}
+            >
+              <div className={`meter-fill ${diskTone}`} style={{ width: `${diskPct}%` }} />
+            </div>
+          </div>
         </div>
       </div>
 
@@ -506,6 +609,12 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
                 : pick('无前台进程', 'No Foreground PID')}
             </span>
           )}
+          <span
+            className={`badge tabular ${tokenTtlMin !== null && tokenTtlMin <= 5 ? 'run' : 'muted'}`}
+            title={pick('Runtime Proxy Token 剩余有效期', 'Remaining Runtime Proxy Token TTL')}
+          >
+            {pick('Token有效期:', 'Token TTL:')} {tokenTtlMin !== null ? `${tokenTtlMin}m` : '--'}
+          </span>
         </div>
       </div>
 
