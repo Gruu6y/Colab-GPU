@@ -71,6 +71,7 @@ export interface ExpiringBatchSummary {
 }
 
 export type AccountSyncState = 'fresh' | 'stale' | 'error' | 'frozen';
+export type DriveAutoMountStatus = 'mounting' | 'mounted' | 'auth_required' | 'failed';
 
 export interface AccountView {
   id: string;
@@ -78,6 +79,7 @@ export interface AccountView {
   email: string;
   note: string;
   tierTag?: string;
+  autoMountDrive?: boolean;
   frozen?: boolean;
   frozenAt?: string;
   activeGpuCount: number;
@@ -154,6 +156,8 @@ export interface RuntimeView {
   driveMounted?: boolean;
   driveMountPath?: string | null;
   driveMountedAt?: string | null;
+  driveAutoMountStatus?: DriveAutoMountStatus | null;
+  driveAutoMountNote?: string | null;
 }
 
 export interface DashboardAlert {

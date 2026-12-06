@@ -133,6 +133,14 @@ test('MCP stdio server initializes, serves ui:// resource, and enforces visibili
     assert.ok(byName.app_account_set_frozen, 'app_account_set_frozen must exist');
     assert.deepEqual(byName.app_account_set_frozen._meta?.ui?.visibility, ['app']);
 
+    assert.ok(byName.app_account_update, 'app_account_update must exist');
+    assert.deepEqual(byName.app_account_update._meta?.ui?.visibility, ['app']);
+    assert.equal(
+      byName.app_account_update.inputSchema?.properties?.autoMountDrive?.type,
+      'boolean',
+      'app_account_update must expose boolean autoMountDrive preference'
+    );
+
     // Dual-visibility boundary: no model-visible colab_* tool may expose credential delete or freeze
     for (const tool of toolsRes.tools) {
       if (tool._meta?.ui?.visibility === undefined) {

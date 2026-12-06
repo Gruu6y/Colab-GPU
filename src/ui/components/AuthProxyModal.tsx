@@ -40,6 +40,7 @@ interface AuthProxyModalProps {
   onConfigUpdated: (next: PluginConfig) => void;
   onUpdateAccountNote: (accountId: string, note: string) => Promise<void> | void;
   onRenameAccount: (accountId: string, label: string) => Promise<void> | void;
+  onToggleAutoMountDrive?: (accountId: string, enabled: boolean) => Promise<void> | void;
   onToggleFreezeAccount: (accountId: string, frozen: boolean, force?: boolean) => Promise<void> | void;
   onRemoveAccount: (accountId: string, force?: boolean) => Promise<void> | void;
   onAccountAdded: (msg: string) => void;
@@ -256,6 +257,7 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
   onConfigUpdated,
   onUpdateAccountNote,
   onRenameAccount,
+  onToggleAutoMountDrive,
   onToggleFreezeAccount,
   onRemoveAccount,
   onAccountAdded,
@@ -576,6 +578,19 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
       await onRenameAccount(accountId, trimmed);
       setRenamingId(null);
       setLabelDraft('');
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleToggleAutoMountDrive = async (accountId: string, nextValue: boolean) => {
+    if (!onToggleAutoMountDrive) return;
+    setErrMsg(null);
+    setBusy(true);
+    try {
+      await onToggleAutoMountDrive(accountId, nextValue);
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -1451,6 +1466,43 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
                               </div>
                             </>
                           )}
+                        </div>
+                      )}
+
+                      {onToggleAutoMountDrive && (
+                        <div className="acct-drive-pref-row">
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={Boolean(acct.autoMountDrive)}
+                            className="switch"
+                            disabled={busy || isFrozen}
+                            title={
+                              isFrozen
+                                ? pick(
+                                    '账号已冻结，解冻后可调整自动挂载设置',
+                                    'Account is frozen; unfreeze to change auto-mount'
+                                  )
+                                : pick(
+                                    '开启后，该账号每次新抢到 GPU 时将在后台静默挂载其原生 Google Drive（/content/drive）。仅对已完成首次授权的账号生效，未授权账号会安全跳过且不阻塞内核。',
+                                    'When enabled, newly acquired GPUs on this account silently mount its Google Drive (/content/drive) in the background. Applies to previously authorized accounts only; unauthorized accounts skip cleanly without blocking the kernel.'
+                                  )
+                            }
+                            onClick={() =>
+                              void handleToggleAutoMountDrive(acct.id, !acct.autoMountDrive)
+                            }
+                          >
+                            <span className={`switch-track ${acct.autoMountDrive ? 'on' : ''}`}>
+                              <span className="switch-thumb" />
+                            </span>
+                            <span>
+                              {pick('📁 开卡自动静默挂载 Drive ', '📁 Auto-Mount Drive on Startup ')}
+                              <strong>{acct.autoMountDrive ? 'ON' : 'OFF'}</strong>
+                            </span>
+                          </button>
+                          <span className="acct-drive-pref-hint">
+                            {pick('仅对已完成首次授权的账号生效', 'Authorized accounts only')}
+                          </span>
                         </div>
                       )}
 

@@ -83,8 +83,13 @@ async function main(): Promise<void> {
   const api = new ColabApiClient(store, auth);
   const cache = new DashboardCache();
   const keepAlive = new KeepAliveManager(store, api);
-  const racer = new RaceManager(store, api, cache, { keepAlive });
   const executor = new RuntimeExecutor(store, api, keepAlive);
+  const racer = new RaceManager(store, api, cache, {
+    keepAlive,
+    autoMountDriveFn: async (card) => {
+      await executor.trySilentAutoMountDrive(card.endpoint);
+    },
+  });
   const updater = new PluginUpdater({
     pluginRoot: PLUGIN_ROOT,
     currentVersion: resolveBootVersion('1.3.3'),

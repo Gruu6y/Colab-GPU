@@ -20,11 +20,13 @@ import { readLegacySessionMap } from '../state/legacy-sync.js';
 import {
   getActiveTaskBoundEndpoints,
   type AccountMeta,
+  type DriveAutoMountStatus,
   type HubPublicSummary,
   type LeaseEntry,
   type PluginConfig,
   type PluginStore,
   type PoolTask,
+  type RuntimeSessionRecord,
 } from '../state/store.js';
 
 function resolveActiveLeaseReservation(
@@ -56,6 +58,7 @@ export interface AccountDashboardView {
   email: string;
   note: string;
   tierTag?: string;
+  autoMountDrive?: boolean;
   frozen?: boolean;
   frozenAt?: string;
   activeGpuCount: number;
@@ -110,6 +113,8 @@ export interface RuntimeDashboardView {
   driveMounted?: boolean;
   driveMountPath?: string | null;
   driveMountedAt?: string | null;
+  driveAutoMountStatus?: DriveAutoMountStatus | null;
+  driveAutoMountNote?: string | null;
 }
 
 export interface DashboardAlert {
@@ -214,7 +219,7 @@ export async function buildLiveDashboard(
       store.getConfig(),
       store.listAccounts(),
       store.listTasks('running'),
-      store.listRuntimeSessions().catch(() => ({} as Record<string, { driveMounted?: boolean; driveMountPath?: string; driveMountedAt?: string }>)),
+      store.listRuntimeSessions().catch(() => ({} as Record<string, RuntimeSessionRecord>)),
     ]);
 
     const rateLimitedIds = racer?.getRateLimitedAccounts();
@@ -250,6 +255,7 @@ export async function buildLiveDashboard(
           email: meta.email,
           note: typeof meta.note === 'string' ? meta.note : '',
           tierTag: meta.tierTag,
+          autoMountDrive: Boolean(meta.autoMountDrive),
           frozen: true,
           ...(meta.frozenAt ? { frozenAt: meta.frozenAt } : {}),
           activeGpuCount: 0,
@@ -370,6 +376,14 @@ export async function buildLiveDashboard(
                     driveMountedAt: rtSession.driveMountedAt || null,
                   }
                 : {}),
+              ...(rtSession?.driveAutoMountStatus
+                ? {
+                    driveAutoMountStatus: rtSession.driveAutoMountStatus,
+                    ...(rtSession.driveAutoMountNote
+                      ? { driveAutoMountNote: rtSession.driveAutoMountNote }
+                      : {}),
+                  }
+                : {}),
             };
           })
         );
@@ -435,6 +449,14 @@ export async function buildLiveDashboard(
                     driveMountedAt: rtSession.driveMountedAt || null,
                   }
                 : {}),
+              ...(rtSession?.driveAutoMountStatus
+                ? {
+                    driveAutoMountStatus: rtSession.driveAutoMountStatus,
+                    ...(rtSession.driveAutoMountNote
+                      ? { driveAutoMountNote: rtSession.driveAutoMountNote }
+                      : {}),
+                  }
+                : {}),
               resources: rt.resources ? { ...rt.resources, stale: true } : null,
             };
           });
@@ -457,6 +479,7 @@ export async function buildLiveDashboard(
         email: meta.email,
         note: typeof meta.note === 'string' ? meta.note : '',
         tierTag: meta.tierTag,
+        autoMountDrive: Boolean(meta.autoMountDrive),
         frozen: false,
         activeGpuCount,
         rateLimited412: rateLimitedIds?.has(meta.id) ?? false,

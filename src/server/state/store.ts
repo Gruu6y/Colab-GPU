@@ -38,6 +38,7 @@ export interface AccountMeta {
   email: string;
   note?: string;
   tierTag?: string;
+  autoMountDrive?: boolean;
   frozen?: boolean;
   frozenAt?: string;
   source: 'oauth' | 'imported';
@@ -74,6 +75,8 @@ export interface LeaseEntry {
   updatedAt: string;
 }
 
+export type DriveAutoMountStatus = 'mounting' | 'mounted' | 'auth_required' | 'failed';
+
 export interface RuntimeSessionRecord {
   endpoint: string;
   accountId: string;
@@ -90,6 +93,8 @@ export interface RuntimeSessionRecord {
   driveMounted?: boolean;
   driveMountPath?: string;
   driveMountedAt?: string;
+  driveAutoMountStatus?: DriveAutoMountStatus;
+  driveAutoMountNote?: string;
   updatedAt: string;
 }
 
@@ -1069,7 +1074,7 @@ export class PluginStore {
 
   async updateAccountMeta(
     accountId: string,
-    patch: Partial<Pick<AccountMeta, 'label' | 'note' | 'email' | 'tierTag'>>
+    patch: Partial<Pick<AccountMeta, 'label' | 'note' | 'email' | 'tierTag' | 'autoMountDrive'>>
   ): Promise<AccountMeta | null> {
     const safeId = sanitizeId(accountId);
     return this.withDomainLock(`account:${safeId}`, async () => {
@@ -1077,12 +1082,15 @@ export class PluginStore {
       if (!existing) return null;
       const nextTierTag =
         patch.tierTag !== undefined ? normalizeOptionalString(patch.tierTag) : existing.tierTag;
+      const nextAutoMountDrive =
+        typeof patch.autoMountDrive === 'boolean' ? patch.autoMountDrive : existing.autoMountDrive;
       const next: AccountMeta = {
         ...existing,
         label: typeof patch.label === 'string' && patch.label.trim() ? patch.label.trim() : existing.label,
         note: typeof patch.note === 'string' ? patch.note.trim() : existing.note ?? '',
         email: typeof patch.email === 'string' && patch.email.trim() ? patch.email.trim() : existing.email,
         ...(nextTierTag !== undefined ? { tierTag: nextTierTag } : {}),
+        ...(typeof nextAutoMountDrive === 'boolean' ? { autoMountDrive: nextAutoMountDrive } : {}),
       };
       if (patch.tierTag !== undefined && nextTierTag === undefined) {
         delete next.tierTag;
@@ -1884,7 +1892,13 @@ export class PluginStore {
 
   async upsertRuntimeSession(
     endpoint: string,
-    patch: Partial<Omit<RuntimeSessionRecord, 'endpoint' | 'updatedAt'>> & { accountId?: string }
+    patch: Partial<
+      Omit<RuntimeSessionRecord, 'endpoint' | 'updatedAt' | 'driveAutoMountStatus' | 'driveAutoMountNote'>
+    > & {
+      accountId?: string;
+      driveAutoMountStatus?: DriveAutoMountStatus | '' | null;
+      driveAutoMountNote?: string | null;
+    }
   ): Promise<RuntimeSessionRecord> {
     await this.ensureInitialized();
     const cleanEndpoint = endpoint.trim();
@@ -1979,6 +1993,20 @@ export class PluginStore {
             : {}
           : existing?.driveMountedAt
             ? { driveMountedAt: existing.driveMountedAt }
+            : {}),
+        ...(patch.driveAutoMountStatus !== undefined
+          ? patch.driveAutoMountStatus
+            ? { driveAutoMountStatus: patch.driveAutoMountStatus }
+            : {}
+          : existing?.driveAutoMountStatus
+            ? { driveAutoMountStatus: existing.driveAutoMountStatus }
+            : {}),
+        ...(patch.driveAutoMountNote !== undefined
+          ? patch.driveAutoMountNote
+            ? { driveAutoMountNote: patch.driveAutoMountNote }
+            : {}
+          : existing?.driveAutoMountNote
+            ? { driveAutoMountNote: existing.driveAutoMountNote }
             : {}),
         updatedAt: new Date().toISOString(),
       };
