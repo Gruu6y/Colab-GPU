@@ -151,6 +151,9 @@ export interface RuntimeView {
   idleReason?: IdleReason | null;
   kernelBusy?: boolean;
   lastKernelActivityAt?: string | null;
+  driveMounted?: boolean;
+  driveMountPath?: string | null;
+  driveMountedAt?: string | null;
 }
 
 export interface DashboardAlert {
@@ -395,4 +398,27 @@ export interface UpdateApplyResult {
   restartRequired: boolean;
   appliedAt: string;
   message: string;
+}
+
+export type DriveMountStatus = 'mounted' | 'auth_required' | 'failed' | 'cancelled';
+
+export interface DriveMountResult {
+  ok: boolean;
+  status: DriveMountStatus;
+  endpoint: string;
+  accountId: string;
+  accountEmail?: string;
+  mountPath: string;
+  alreadyMounted?: boolean;
+  myDriveExists?: boolean;
+  sampleEntries?: string[];
+  authSessionId?: string;
+  authUrl?: string;
+  expiresInSec?: number;
+  retryable?: boolean;
+  message: string;
+  stdout?: string;
+  stderr?: string;
+  error?: string;
+  durationMs: number;
 }

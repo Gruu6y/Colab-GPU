@@ -8,6 +8,7 @@ import { getCurrentLocale } from './i18n';
 import type {
   AccountView,
   DashboardSnapshot,
+  DriveMountResult,
   HfTokenPublicView,
   HubInjectionSettings,
   HubPublicState,
@@ -101,7 +102,7 @@ class McpBridgeClient {
         await oldApp.close().catch(() => {});
       }
 
-      const app = new App({ name: 'Colab GPU', version: '1.3.2' }, {});
+      const app = new App({ name: 'Colab GPU', version: '1.3.3' }, {});
 
       app.ontoolresult = (result) => {
         const sc = result?.structuredContent as Partial<DashboardSnapshot> | undefined;
@@ -415,6 +416,71 @@ class McpBridgeClient {
     hfProfile?: string;
   }): Promise<{ results: HubSyncResultItem[]; hub: HubPublicState }> {
     return this.callTool('app_hub_sync_runtime', (input ?? {}) as Record<string, unknown>);
+  }
+
+  async startDriveMount(input: {
+    endpoint: string;
+    mountPath?: string;
+    forceRemount?: boolean;
+    timeoutSec?: number;
+  }): Promise<DriveMountResult> {
+    try {
+      return await this.callTool<DriveMountResult>(
+        'app_drive_mount_start',
+        input as Record<string, unknown>
+      );
+    } catch (err) {
+      if (isUnknownToolError(err)) {
+        throw new Error(
+          getCurrentLocale() === 'en'
+            ? 'Backend server not yet reloaded (Drive mount unavailable). Toggle agy-colab off/on in Plugins Manager.'
+            : '后端进程尚未重载（暂不支持原生 Drive 挂载），请在 Plugins Manager 重载 agy-colab 后重试'
+        );
+      }
+      throw err;
+    }
+  }
+
+  async confirmDriveMount(input: {
+    authSessionId: string;
+    timeoutSec?: number;
+  }): Promise<DriveMountResult> {
+    try {
+      return await this.callTool<DriveMountResult>(
+        'app_drive_mount_confirm',
+        input as Record<string, unknown>
+      );
+    } catch (err) {
+      if (isUnknownToolError(err)) {
+        throw new Error(
+          getCurrentLocale() === 'en'
+            ? 'Backend server not yet reloaded (Drive mount confirmation unavailable). Toggle agy-colab off/on in Plugins Manager.'
+            : '后端进程尚未重载（暂不支持确认 Drive 挂载），请在 Plugins Manager 重载 agy-colab 后重试'
+        );
+      }
+      throw err;
+    }
+  }
+
+  async cancelDriveMount(authSessionId: string): Promise<DriveMountResult> {
+    try {
+      return await this.callTool<DriveMountResult>('app_drive_mount_cancel', {
+        authSessionId,
+      });
+    } catch (err) {
+      if (isUnknownToolError(err)) {
+        return {
+          ok: true,
+          status: 'cancelled',
+          endpoint: '',
+          accountId: '',
+          mountPath: '/content/drive',
+          message: 'Cancelled',
+          durationMs: 0,
+        };
+      }
+      throw err;
+    }
   }
 
   async openExternalUrl(url: string): Promise<boolean> {

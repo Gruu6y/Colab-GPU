@@ -14,7 +14,7 @@
 
 <p>
   <a href="https://github.com/Gruu6y/Colab-GPU/releases"><img src="https://img.shields.io/github/v/release/Gruu6y/Colab-GPU?style=flat-square&color=3186ff&label=Release" alt="Latest Release" /></a>
-  <img src="https://img.shields.io/badge/Version-1.3.2-0f172a?style=flat-square" alt="Version 1.3.2" />
+  <img src="https://img.shields.io/badge/Version-1.3.3-0f172a?style=flat-square" alt="Version 1.3.3" />
   <img src="https://img.shields.io/badge/抢卡速度-全%20GitHub%20最快%20(亚秒级%20API%20并发)-ef4444?style=flat-square" alt="全 GitHub 最快抢卡速度" />
   <img src="https://img.shields.io/badge/Protocol-Colab%20API%20%2B%20OAuth2%20PKCE-f59e0b?style=flat-square" alt="Colab API + OAuth2 PKCE" />
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-1e293b?style=flat-square" alt="Platform" />
@@ -23,12 +23,12 @@
   <a href="../LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-2563eb?style=flat-square" alt="License: GPL-3.0" /></a>
   <a href="../NOTICE"><img src="https://img.shields.io/badge/Attribution-Required%20(NOTICE)-8b5cf6?style=flat-square" alt="Attribution Required" /></a>
 </p>
-<p><sub>🟢 <strong>v1.3.2 正式开源发布</strong> — 这个插件目前<strong>暂时只支持 Antigravity</strong>；只要有用户 <a href="https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml"><strong>提出 Issue</strong></a> 指定你想用的 Harness（如 Claude Code、Cursor、Codex、Windsurf、Cline 等），会<strong>立刻增加对用户提出的 Harness 的支持</strong>！</sub></p>
+<p><sub>🟢 <strong>v1.3.3 正式开源发布</strong> — 这个插件目前<strong>暂时只支持 Antigravity</strong>；只要有用户 <a href="https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml"><strong>提出 Issue</strong></a> 指定你想用的 Harness（如 Claude Code、Cursor、Codex、Windsurf、Cline 等），会<strong>立刻增加对用户提出的 Harness 的支持</strong>！</sub></p>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./images/hero-dark-zh.png" />
   <source media="(prefers-color-scheme: light)" srcset="./images/hero-light-zh.png" />
-  <img src="./images/hero-dark-zh.png" width="100%" alt="Colab GPU v1.3.2 中文控制台面板实机截图" />
+  <img src="./images/hero-dark-zh.png" width="100%" alt="Colab GPU v1.3.3 中文控制台面板实机截图" />
 </picture>
 
 <sub>上图为直接基于编译产物 <code>dist/ui/index.html</code> 渲染的深/浅双色真实中文控制台截图，使用虚构 <code>@example.com</code> 账号与示例任务生成，不含任何真实邮箱、代理账密、Token 或个人工作区数据；控制台右上角支持 <code>EN / 中文</code> 一键实时切换。</sub>
@@ -40,7 +40,7 @@
 > **Colab GPU (`agy-colab`) 为独立开源项目，与 Google LLC 无任何隶属、赞助或官方背书关系。**
 > 文中提及的 “Google”、“Google Colab” 与 “Antigravity” 仅作兼容性说明用途。
 >
-> **关于宿主 Harness 支持范围**：`v1.3.2` 当前**暂时只支持 Google Antigravity**；**只要有用户提交 Issue 提出想要接入其他 Harness / MCP Host**（例如 Claude Code、Cursor、Codex、Windsurf、Cline、Zed 等），我们会**立刻排期并增加对应 Harness 的适配支持**！👉 [**提交 Harness 适配需求**](https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml)
+> **关于宿主 Harness 支持范围**：`v1.3.3` 当前**暂时只支持 Google Antigravity**；**只要有用户提交 Issue 提出想要接入其他 Harness / MCP Host**（例如 Claude Code、Cursor、Codex、Windsurf、Cline、Zed 等），我们会**立刻排期并增加对应 Harness 的适配支持**！👉 [**提交 Harness 适配需求**](https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml)
 
 > **为什么做这个项目？—— `colab-cli` 实在太难用，试遍全 GitHub 开源项目都抢不到卡，无奈自研全网最快抢卡引擎**
 >
@@ -56,6 +56,7 @@
 
 ## 核心亮点
 
+- **原生 Google Drive 一键挂载（`v1.3.3`）**：通过 `colab_mount_drive` MCP 工具、零 Token CLI `dist/colab-run.mjs drive-mount` 或 Sidecar 显卡卡片上的 **`📁 挂载 Drive`** 弹窗，直接将实例所属 Google 账号的原生 Drive 挂载至 `/content/drive`；自动注入 `login_hint` 防多账号串号，同一账号首次授权后后续开卡静默免弹窗挂载，支持 400 校验重试与 `MyDrive` 目录预览。
 - **原生 GPU 数据面执行 API 与零泄漏 Model Hub 凭据页（`v1.3.2`）**：新增 `colab_exec` / `colab_exec_logs` / `colab_files` / `colab_kernel` 四个工具与零 Token CLI `dist/colab-run.mjs`，直连 Colab Jupyter Proxy + WebSocket 执行 Python/Shell、后台任务日志长轮询及双向文件传输，纯 OAuth 账号无需外部 `colab-cli` 开箱即用；控制台新增 **`🤗 模型凭据`** 页面，支持多份 HuggingFace Token 保存与在线校验，在远端拉取受限模型前静默注入并全链路脱敏。
 - **零浪费 Agent 协作协议、服务端长轮询与原子自动认领抢卡**：废除定时轮询抢卡与 5–8 分钟 LLM 定时汇报心跳，改为事件驱动工作流，保护 Prompt Cache 命中率并消除 >70% 空转 Token 浪费。`colab_race_start` / `colab_race_status` 新增 `waitSec`（`0..45`，服务端内 `RaceManager.waitForUpdate` 阻塞等待）与 `autoClaim`（返回前原子认领获胜待用卡）参数，`colab_status` 直接在 `[READY/待用]` 行输出 `COLAB_CLI_CONFIG_DIR`。
 - **零 Token 本地任务池 CLI 与 ETA 感知防空烧**：`colab_task_create` 返回独立 `task-ping.mjs` 命令（`taskPingCommand`），长任务可在本地以 **0 LLM Token** 更新进度、步骤与 ETA（自动脱敏代理凭据）；后台自动续期 `proxyToken`（过期前约 15 分钟）并在文件锁保护下无损同步 `sessions.json`（严格保留运行中的 `kernel_id`/`session_id`/`running`）；防空烧雷达在任务 `estimatedFinishAt` 窗口内且内核忙碌时自动抑制误报。
@@ -127,7 +128,7 @@
 
 ### 方式 A：下载便携发布包（推荐 · 免 `npm install`）
 
-1. 前往 [**GitHub Releases**](https://github.com/Gruu6y/Colab-GPU/releases/latest) 下载 `agy-colab-v1.3.2.zip`（Windows）或 `agy-colab-v1.3.2.tar.gz`（macOS / Linux），并核对 `SHA256SUMS.txt`。
+1. 前往 [**GitHub Releases**](https://github.com/Gruu6y/Colab-GPU/releases/latest) 下载 `agy-colab-v1.3.3.zip`（Windows）或 `agy-colab-v1.3.3.tar.gz`（macOS / Linux），并核对 `SHA256SUMS.txt`。
 2. 解压后进入 `agy-colab/` 目录执行：
 
 ```bash
@@ -172,7 +173,7 @@ npm run install:plugin
 ## 常见问题（FAQ）
 
 - **现在支持哪些宿主 / Harness？**
-  `v1.3.2` 当前暂时仅支持 **Google Antigravity**。由于核心服务遵循标准 MCP 协议，扩展适配难度很低 —— **只要有用户在 Issues 提出需要支持其他 Harness，就会立刻着手增加支持**。
+  `v1.3.3` 当前暂时仅支持 **Google Antigravity**。由于核心服务遵循标准 MCP 协议，扩展适配难度很低 —— **只要有用户在 Issues 提出需要支持其他 Harness，就会立刻着手增加支持**。
 - **HuggingFace Token 存在哪里、会不会泄露给大模型？**
   在 **`🤗 模型凭据`** 页面保存的 Token 仅写入 `${PLUGIN_DATA}/hub-secrets.json`（文件权限 `0o600`），仅由 `visibility: ['app']` 的 `app_hub_*` 工具读写。大模型侧只能看到 ID、备注名称及掩码预览（`hf_ab...xyz`），且所有 MCP 工具返回与 `colab-run.mjs` 输出均经过 `scrubSecretsFromText` 全量脱敏。
 - **需要自己去 Google Cloud Console 申请 OAuth 凭据吗？**

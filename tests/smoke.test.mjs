@@ -168,8 +168,14 @@ test('MCP stdio server initializes, serves ui:// resource, and enforces visibili
       assert.deepEqual(byName[raceAppTool]._meta?.ui?.visibility, ['app']);
     }
 
-    // Verify v1.3.2 data-plane colab_* tools & UI-only app_hub_* tools
-    for (const execTool of ['colab_exec', 'colab_exec_logs', 'colab_files', 'colab_kernel']) {
+    // Verify v1.3.2 data-plane colab_* tools & UI-only app_hub_* / app_drive_mount_* tools
+    for (const execTool of [
+      'colab_exec',
+      'colab_exec_logs',
+      'colab_files',
+      'colab_kernel',
+      'colab_mount_drive',
+    ]) {
       assert.ok(byName[execTool], `${execTool} must exist`);
       assert.equal(byName[execTool]._meta?.ui?.visibility, undefined, `${execTool} must be model-visible`);
     }
@@ -180,6 +186,9 @@ test('MCP stdio server initializes, serves ui:// resource, and enforces visibili
       'app_hub_verify_token',
       'app_hub_save_settings',
       'app_hub_sync_runtime',
+      'app_drive_mount_start',
+      'app_drive_mount_confirm',
+      'app_drive_mount_cancel',
     ]) {
       assert.ok(byName[hubTool], `${hubTool} must exist`);
       assert.deepEqual(byName[hubTool]._meta?.ui?.visibility, ['app'], `${hubTool} must stay app-only`);
@@ -187,8 +196,8 @@ test('MCP stdio server initializes, serves ui:// resource, and enforces visibili
 
     const colabTools = toolsRes.tools.filter((t) => t.name.startsWith('colab_'));
     const appTools = toolsRes.tools.filter((t) => t.name.startsWith('app_'));
-    assert.equal(colabTools.length, 17, `Expected 17 colab_* tools, got ${colabTools.length}`);
-    assert.equal(appTools.length, 29, `Expected 29 app_* tools, got ${appTools.length}`);
+    assert.equal(colabTools.length, 18, `Expected 18 colab_* tools, got ${colabTools.length}`);
+    assert.equal(appTools.length, 32, `Expected 32 app_* tools, got ${appTools.length}`);
 
     const resRead = await client.request('resources/read', { uri: 'ui://agy-colab/panel.html' });
     assert.equal(resRead.contents[0].mimeType, 'text/html;profile=mcp-app');

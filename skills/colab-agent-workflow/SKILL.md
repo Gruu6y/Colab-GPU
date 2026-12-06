@@ -3,7 +3,7 @@ name: colab-agent-workflow
 description: Use this skill whenever an Agent works with Google Colab GPUs via the agy-colab MCP plugin — checking CU balances and READY runtimes in minimal turns, racing GPUs with server-side long-polling (waitSec + autoClaim) instead of timer polling, updating the Colab Task Pool via event-driven transitions and the zero-token task-ping.mjs CLI (no 5-8m LLM heartbeats), relying on background proxyToken auto-renewal, and releasing GPUs cleanly when finished.
 ---
 
-# Colab GPU Zero-Waste Agent Workflow (`agy-colab` v1.3.2+)
+# Colab GPU Zero-Waste Agent Workflow (`agy-colab` v1.3.3+)
 
 Follow this protocol whenever using `agy-colab` MCP tools (`colab_*`). Every step is designed to minimize LLM turns and token waste while keeping CU accounting, Task Pool tracking, and multi-session isolation strict.
 
@@ -62,8 +62,9 @@ You do **not** need external `colab-cli` to run code or pull weights on claimed 
    - `colab_exec_logs({ endpoint, jobId, tailLines?, offsetBytes?, waitSec?, kill? })`: Incremental or tailed log inspection with `waitSec` (`0..45`) server-side long-polling (no timer sleeps).
    - `colab_files({ endpoint, action: 'ls'|'read'|'write'|'upload'|'download'|'delete'|'mkdir', remotePath, localPath?, content? })`: Bidirectional transfer and remote filesystem inspection.
    - `colab_kernel({ endpoint, action: 'list'|'interrupt'|'restart'|'ensure'|'sync_hf', target?, hfProfile? })`: Kernel inspection/control or manual HuggingFace credential sync.
+   - `colab_mount_drive({ endpoint, mountPath?, forceRemount?, authSessionId?, cancel? })`: Mount the owning Google account's native Google Drive onto the runtime (default `/content/drive`). Mounts silently with zero interaction once that Google account has authorized Colab Drive access; on first-time auth, returns `status: "auth_required"` with `authUrl`, `accountEmail` (the exact Google account that must approve), and `authSessionId` — ask the user to approve in their browser (or click `📁 挂载 Drive` on the Sidecar GPU card) and then call `colab_mount_drive({ endpoint, authSessionId })` to finish mounting.
 2. **Zero-Token CLI (`colab-run.mjs`)**:
-   - Both `colab_status` and `colab_claim_card` surface `colabRunCommand` / `colabRunScriptPath`. Use `node "<dist/colab-run.mjs>" exec|logs|kill|upload --tar|download|ls|kernel|hf-pull` from shell/scripts when transferring folders (`--tar`), streaming live logs (`--follow`), or pulling weights at zero LLM token cost.
+   - Both `colab_status` and `colab_claim_card` surface `colabRunCommand` / `colabRunScriptPath`. Use `node "<dist/colab-run.mjs>" exec|logs|kill|upload --tar|download|ls|kernel|hf-pull|drive-mount` from shell/scripts when transferring folders (`--tar`), streaming live logs (`--follow`), pulling weights, or mounting Google Drive at zero LLM token cost.
 3. **Zero-Leak HuggingFace Tokens**:
    - **Never ask the user to paste an `hf_...` token into chat.** Direct them to open the Sidecar UI tab **`🤗 模型凭据` / `🤗 Model Hub`** to save and verify one or more named tokens in `hub-secrets.json`.
    - When `autoInjectOnExec` is on (default), `colab_exec` and `colab-run.mjs` silently write `~/.cache/huggingface/token` (`0600`) and set `HF_TOKEN` inside the runtime without ever exposing the secret in MCP outputs. If the user stored multiple tokens, pass `hfProfile: "<label-or-id>"` by name only.

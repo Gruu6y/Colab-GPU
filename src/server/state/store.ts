@@ -87,6 +87,9 @@ export interface RuntimeSessionRecord {
   shellKernelId?: string;
   hfInjectedHash?: string;
   hfInjectedAt?: string;
+  driveMounted?: boolean;
+  driveMountPath?: string;
+  driveMountedAt?: string;
   updatedAt: string;
 }
 
@@ -1955,6 +1958,27 @@ export class PluginStore {
             : {}
           : existing?.hfInjectedAt
             ? { hfInjectedAt: existing.hfInjectedAt }
+            : {}),
+        ...(patch.driveMounted !== undefined
+          ? patch.driveMounted
+            ? { driveMounted: true }
+            : {}
+          : existing?.driveMounted
+            ? { driveMounted: true }
+            : {}),
+        ...(patch.driveMountPath !== undefined
+          ? patch.driveMountPath
+            ? { driveMountPath: patch.driveMountPath }
+            : {}
+          : existing?.driveMountPath
+            ? { driveMountPath: existing.driveMountPath }
+            : {}),
+        ...(patch.driveMountedAt !== undefined
+          ? patch.driveMountedAt
+            ? { driveMountedAt: patch.driveMountedAt }
+            : {}
+          : existing?.driveMountedAt
+            ? { driveMountedAt: existing.driveMountedAt }
             : {}),
         updatedAt: new Date().toISOString(),
       };

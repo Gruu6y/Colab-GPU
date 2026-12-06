@@ -13,6 +13,7 @@ interface RuntimeCardProps {
   onToggleKeepAlive?: (endpoint: string, nextValue: boolean) => void;
   onRefreshLog?: (endpoint: string) => void;
   onRestartKernel?: (runtime: RuntimeView) => void;
+  onMountDrive?: (runtime: RuntimeView) => void;
 }
 
 const SNOOZE_CHOICES = [
@@ -117,6 +118,7 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
   onToggleKeepAlive,
   onRefreshLog,
   onRestartKernel,
+  onMountDrive,
 }) => {
   const { isEn, pick } = useI18n();
   const [showLogs, setShowLogs] = useState<boolean>(
@@ -216,7 +218,7 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
     }
   };
 
-  const hasSecondaryActions = Boolean(onRefreshLog || onRestartKernel);
+  const hasSecondaryActions = Boolean(onMountDrive || onRefreshLog || onRestartKernel);
 
   return (
     <article className={`rt-card ${runtime.isGhost ? 'ghost' : isUnconfirmedIdle ? 'idle-burn' : ''}`}>
@@ -342,6 +344,18 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
             {runtime.isGhost && <span className="badge crit">{pick('☠ 幽灵卡 [?]', '☠ Ghost [?]')}</span>}
             <span className="badge">{runtime.accountLabel}</span>
             <span className="badge">{runtime.region}</span>
+            {runtime.driveMounted && (
+              <span
+                className="badge ok"
+                title={
+                  isEn
+                    ? `Google Drive mounted at ${runtime.driveMountPath || '/content/drive'}`
+                    : `Google Drive 已挂载至 ${runtime.driveMountPath || '/content/drive'}`
+                }
+              >
+                📁 Drive
+              </span>
+            )}
           </div>
 
           <div className="rt-meta" style={{ marginTop: 4 }}>
@@ -725,7 +739,27 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
       {/* Action Footer */}
       <div className="rt-actions" style={hasSecondaryActions ? undefined : { justifyContent: 'flex-end' }}>
         {hasSecondaryActions && (
-          <div style={{ display: 'flex', gap: 6 }}>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            {onMountDrive && (
+              <button
+                type="button"
+                className="btn"
+                title={
+                  runtime.driveMounted
+                    ? isEn
+                      ? `Google Drive mounted at ${runtime.driveMountPath || '/content/drive'} — click to inspect or remount`
+                      : `Google Drive 已挂载至 ${runtime.driveMountPath || '/content/drive'}，点击查看或重新挂载`
+                    : isEn
+                      ? 'Mount owning account Google Drive onto this runtime (/content/drive)'
+                      : '挂载该实例所属 Google 账号的原生 Google Drive（默认 /content/drive）'
+                }
+                onClick={() => onMountDrive(runtime)}
+              >
+                {runtime.driveMounted
+                  ? pick('📁 Drive 已挂', '📁 Drive Ready')
+                  : pick('📁 挂载 Drive', '📁 Mount Drive')}
+              </button>
+            )}
             {onRefreshLog && (
               <button type="button" className="btn" onClick={() => setShowLogs((v) => !v)}>
                 {showLogs ? pick('收起日志', 'Hide Logs') : pick('查看日志', 'View Logs')}

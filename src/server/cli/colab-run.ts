@@ -1,9 +1,10 @@
 #!/usr/bin/env node
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { ColabApiClient } from '../colab/api.js';
+import readline from 'node:readline';
+import { ColabApiClient, sanitizeDriveAuthRedirectUri } from '../colab/api.js';
 import { AuthManager } from '../colab/auth.js';
 import { RuntimeExecutor, normalizeRemoteLinuxPath } from '../colab/runtime-exec.js';
 import { scrubSecretsFromText } from '../net/proxy-pool.js';
@@ -11,22 +12,23 @@ import { PluginStore, resolveDataDir } from '../state/store.js';
 
 function printHelp(): void {
   const lines = [
-    'agy-colab-run — Zero-token Colab GPU data-plane CLI (v1.3.2)',
+    'agy-colab-run — Zero-token Colab GPU data-plane CLI (v1.3.3)',
     '',
     'Usage:',
     '  node colab-run.mjs <subcommand> [options]',
     '',
     'Subcommands:',
-    '  exec     --endpoint <ep> (--py <code> | --shell <cmd> | --file <path>)',
-    '           [--bg] [--job <id>] [--cwd <dir>] [--timeout <sec>] [--hf-profile <sel>] [--no-hf] [--task-id <id>] [--json]',
-    '  logs     --endpoint <ep> --job <id> [--tail <n>] [--offset <bytes>] [--wait <sec>] [--follow] [--task-id <id>] [--json]',
-    '  kill     --endpoint <ep> --job <id> [--json]',
-    '  upload   --endpoint <ep> --local <path> --remote <path> [--tar] [--json]',
-    '  download --endpoint <ep> --remote <path> --local <path> [--json]',
-    '  ls       --endpoint <ep> [--remote </content>] [--json]',
-    '  kernel   --endpoint <ep> <list|interrupt|restart|sync-hf> [--target python|shell|all] [--hf-profile <sel>] [--json]',
-    '  hf-pull  --endpoint <ep> --repo <org/model> [--local-dir </content/models/...>] [--revision <rev>]',
-    '           [--allow <glob>] [--ignore <glob>] [--hf-profile <sel>] [--bg] [--job <id>] [--task-id <id>] [--json]',
+    '  exec        --endpoint <ep> (--py <code> | --shell <cmd> | --file <path>)',
+    '              [--bg] [--job <id>] [--cwd <dir>] [--timeout <sec>] [--hf-profile <sel>] [--no-hf] [--task-id <id>] [--json]',
+    '  logs        --endpoint <ep> --job <id> [--tail <n>] [--offset <bytes>] [--wait <sec>] [--follow] [--task-id <id>] [--json]',
+    '  kill        --endpoint <ep> --job <id> [--json]',
+    '  upload      --endpoint <ep> --local <path> --remote <path> [--tar] [--json]',
+    '  download    --endpoint <ep> --remote <path> --local <path> [--json]',
+    '  ls          --endpoint <ep> [--remote </content>] [--json]',
+    '  kernel      --endpoint <ep> <list|interrupt|restart|sync-hf> [--target python|shell|all] [--hf-profile <sel>] [--json]',
+    '  hf-pull     --endpoint <ep> --repo <org/model> [--local-dir </content/models/...>] [--revision <rev>]',
+    '              [--allow <glob>] [--ignore <glob>] [--hf-profile <sel>] [--bg] [--job <id>] [--task-id <id>] [--json]',
+    '  drive-mount --endpoint <ep> [--path </content/drive>] [--force] [--timeout <sec>] [--no-open] [--no-wait] [--task-id <id>] [--json]',
     '',
     'Global Options:',
     '  --data-dir <dir>   Override plugin data directory (default ~/.gemini/config/plugin_data/agy-colab)',
@@ -34,6 +36,52 @@ function printHelp(): void {
     '  --help             Show this help message',
   ];
   process.stdout.write(`${lines.join('\n')}\n`);
+}
+
+function tryOpenBrowserUrl(rawUrl: string): boolean {
+  const safeUrl = sanitizeDriveAuthRedirectUri(rawUrl);
+  if (!safeUrl) return false;
+  try {
+    let command: string;
+    let args: string[];
+    if (process.platform === 'win32') {
+      command = 'rundll32.exe';
+      args = ['url.dll,FileProtocolHandler', safeUrl];
+    } else if (process.platform === 'darwin') {
+      command = 'open';
+      args = [safeUrl];
+    } else {
+      command = 'xdg-open';
+      args = [safeUrl];
+    }
+    const child = spawn(command, args, {
+      detached: true,
+      stdio: 'ignore',
+      shell: false,
+    });
+    child.unref();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function promptLine(promptText: string): Promise<string | null> {
+  return new Promise((resolve) => {
+    const rl = readline.createInterface({
+      input: process.stdin,
+      output: process.stderr,
+    });
+    let done = false;
+    const finish = (val: string | null) => {
+      if (done) return;
+      done = true;
+      rl.close();
+      resolve(val);
+    };
+    rl.once('close', () => finish(null));
+    rl.question(promptText, (answer) => finish(answer));
+  });
 }
 
 interface ParsedArgs {
@@ -487,6 +535,137 @@ async function run(): Promise<number> {
         return res.ok ? 0 : 1;
       }
 
+      case 'drive-mount': {
+        const endpoint = requireFlag(parsed, 'endpoint');
+        const mountPath = strFlag(parsed, 'path');
+        const forceRemount = boolFlag(parsed, 'force');
+        const timeoutSec = intFlag(parsed, 'timeout');
+        const noOpen = boolFlag(parsed, 'no-open');
+        const noWait = boolFlag(parsed, 'no-wait');
+        const taskId = strFlag(parsed, 'task-id');
+
+        let res = await executor.startDriveMount(endpoint, {
+          mountPath,
+          forceRemount,
+          timeoutSec,
+        });
+
+        if (res.status === 'auth_required' && res.authSessionId) {
+          if (noWait || jsonMode || !process.stdin.isTTY) {
+            // CLI exits immediately, so release the remote kernel stdin wait cleanly.
+            await executor.cancelDriveMount(res.authSessionId).catch(() => undefined);
+            const nonInteractivePayload = {
+              ...res,
+              cancelledOnExit: true,
+              message:
+                `${res.message}（当前为非交互模式，已释放远端内核等待；请去掉 --no-wait/--json 在交互终端重试，或在 Sidecar 面板显卡卡片上点击「📁 挂载 Drive」完成授权。）`,
+            };
+            await updateTaskBestEffort(
+              store,
+              taskId,
+              `Google Drive 首次挂载需要浏览器授权 (${res.endpoint})`
+            );
+            const lines = [
+              `[${res.endpoint}] 首次挂载 Google Drive (${res.mountPath}) 需要浏览器授权。`,
+              ...(res.accountEmail
+                ? [`⚠️ 请使用该实例所属账号「${res.accountEmail}」完成授权。`]
+                : []),
+              ...(res.authUrl ? [`授权链接: ${res.authUrl}`] : []),
+              '当前为非交互模式（--no-wait / --json / 非 TTY），已释放远端内核等待；请交互运行或通过 Sidecar 面板点击「📁 挂载 Drive」完成挂载。',
+            ];
+            await outputResult(jsonMode, secrets, lines.join('\n'), nonInteractivePayload);
+            return 2;
+          }
+
+          let activeSessionId: string | null = res.authSessionId;
+          const onSigInt = () => {
+            const sid = activeSessionId;
+            activeSessionId = null;
+            if (sid) {
+              void executor.cancelDriveMount(sid).finally(() => process.exit(130));
+            } else {
+              process.exit(130);
+            }
+          };
+          process.once('SIGINT', onSigInt);
+
+          try {
+            process.stderr.write(
+              `\n[${res.endpoint}] 首次挂载 Google Drive (${res.mountPath}) 需要浏览器授权。\n`
+            );
+            if (res.accountEmail) {
+              process.stderr.write(
+                `⚠️ 请务必使用该实例所属的 Google 账号「${res.accountEmail}」打开链接并允许访问！\n`
+              );
+            }
+            if (res.authUrl) {
+              process.stderr.write(`授权链接: ${res.authUrl}\n`);
+              if (!noOpen) {
+                const opened = tryOpenBrowserUrl(res.authUrl);
+                if (opened) {
+                  process.stderr.write('已尝试自动打开浏览器；若未弹出请手动复制上方链接。\n');
+                }
+              }
+            }
+
+            while (res.status === 'auth_required' && res.authSessionId) {
+              activeSessionId = res.authSessionId;
+              const answer = await promptLine(
+                '在浏览器点击「允许」后按 Enter 继续挂载（输入 q 回车取消）: '
+              );
+              if (
+                answer === null ||
+                ['q', 'quit', 'cancel', 'exit'].includes(answer.trim().toLowerCase())
+              ) {
+                const sid = res.authSessionId;
+                activeSessionId = null;
+                res = await executor.cancelDriveMount(sid);
+                await outputResult(jsonMode, secrets, res.message, res);
+                return 130;
+              }
+              res = await executor.confirmDriveMount(res.authSessionId, { timeoutSec });
+              if (res.status === 'auth_required' && res.retryable) {
+                process.stderr.write(
+                  `⚠️ ${scrubSecretsFromText(res.error || res.message, secrets)}\n`
+                );
+              }
+            }
+            activeSessionId = null;
+          } finally {
+            process.removeListener('SIGINT', onSigInt);
+          }
+        }
+
+        if (res.status === 'mounted') {
+          await updateTaskBestEffort(
+            store,
+            taskId,
+            `Google Drive 已挂载至 ${res.mountPath} (${res.endpoint})`
+          );
+          const lines = [
+            `[${res.endpoint}] Google Drive 已挂载至 ${res.mountPath}${res.alreadyMounted ? ' (已挂载复用)' : ''}${res.accountEmail ? ` (账号: ${res.accountEmail})` : ''}`,
+            ...(res.sampleEntries && res.sampleEntries.length > 0
+              ? [`MyDrive 目录预览: ${res.sampleEntries.join(', ')}`]
+              : []),
+          ];
+          await outputResult(jsonMode, secrets, lines.join('\n'), res);
+          return 0;
+        }
+
+        await updateTaskBestEffort(
+          store,
+          taskId,
+          `Google Drive 挂载${res.status === 'cancelled' ? '已取消' : '失败'} (${res.endpoint})`
+        );
+        await outputResult(
+          jsonMode,
+          secrets,
+          `[${res.endpoint || endpoint}] ${res.error || res.message}`,
+          res
+        );
+        return 1;
+      }
+
       default:
         throw new Error(`未知子命令: ${cmd}，使用 --help 查看帮助`);
     }
@@ -499,14 +678,22 @@ async function run(): Promise<number> {
       process.stderr.write(`Error: ${cleanMsg}\n`);
     }
     return 1;
+  } finally {
+    executor.dispose();
   }
 }
 
 run().then(
-  (code) => process.exit(code),
+  (code) => {
+    process.exitCode = code;
+    const exitTimer = setTimeout(() => process.exit(code), 60);
+    exitTimer.unref();
+  },
   (err) => {
     const msg = scrubSecretsFromText(err instanceof Error ? err.message : String(err));
     process.stderr.write(`Fatal: ${msg}\n`);
-    process.exit(1);
+    process.exitCode = 1;
+    const exitTimer = setTimeout(() => process.exit(1), 60);
+    exitTimer.unref();
   }
 );
