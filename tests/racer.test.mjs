@@ -3204,3 +3204,135 @@ test('colab_race_start & colab_race_status support waitSec long-poll and autoCla
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('RaceManager triggers non-blocking autoMountDriveFn only for accounts with autoMountDrive=true', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-race-automount-'));
+  const dataDir = path.join(tmpDir, 'data');
+
+  try {
+    const { store: storeMod, racer: racerMod } = mods;
+    const store = new storeMod.PluginStore(dataDir);
+
+    await store.saveAccount(
+      {
+        id: 'acct-drive-on',
+        label: 'AutoDriveOn',
+        email: 'drive-on@example.com',
+        autoMountDrive: true,
+        source: 'oauth',
+        createdAt: new Date().toISOString(),
+      },
+      makeCreds('drive-on')
+    );
+    await store.saveAccount(
+      {
+        id: 'acct-drive-off',
+        label: 'AutoDriveOff',
+        email: 'drive-off@example.com',
+        autoMountDrive: false,
+        source: 'oauth',
+        createdAt: new Date().toISOString(),
+      },
+      makeCreds('drive-off')
+    );
+
+    const assignmentsByAcct = {
+      'acct-drive-on': [],
+      'acct-drive-off': [],
+    };
+    const mockApi = {
+      async getCcuInfo(acctId) {
+        return {
+          currentBalance: 80,
+          balanceKnown: true,
+          consumptionRateHourly: 0,
+          assignmentsCount: (assignmentsByAcct[acctId] || []).length,
+          eligibleGpus: ['L4'],
+        };
+      },
+      async listAssignments(acctId) {
+        return [...(assignmentsByAcct[acctId] || [])];
+      },
+      async assignGpu(acctId) {
+        const ep = acctId === 'acct-drive-on' ? 'ep-drive-on-1' : 'ep-drive-off-1';
+        const rec = {
+          endpoint: ep,
+          accelerator: 'L4',
+          machineShape: 0,
+          runtimeProxyInfo: {
+            url: `https://${ep}.mock`,
+            token: `tok-${ep}`,
+            tokenExpiresInSeconds: 3600,
+          },
+        };
+        if (!assignmentsByAcct[acctId].some((a) => a.endpoint === ep)) {
+          assignmentsByAcct[acctId].push(rec);
+        }
+        return {
+          ok: true,
+          endpoint: ep,
+          accelerator: 'L4',
+          machineShape: 0,
+          runtimeProxyInfo: rec.runtimeProxyInfo,
+        };
+      },
+      async stopAndVerify() {
+        return { stopped: true, remainingCount: 0, remainingEndpoints: [] };
+      },
+    };
+
+    const autoMountCalls = [];
+    let releaseSlowMount = null;
+    const slowMountStarted = new Promise((resolve) => {
+      releaseSlowMount = resolve;
+    });
+    let unmountGateResolve = null;
+    const unmountGate = new Promise((resolve) => {
+      unmountGateResolve = resolve;
+    });
+
+    const racer = new racerMod.RaceManager(store, mockApi, undefined, {
+      sleepFn: fastSleep,
+      launchStaggerMaxMs: 0,
+      verifyPollIntervalMs: 5,
+      cleanupSecondPassDelayMs: 5,
+      autoMountDriveFn: async (card, meta) => {
+        autoMountCalls.push({ endpoint: card.endpoint, accountId: meta.id });
+        releaseSlowMount?.();
+        // Deliberately stay pending while race finishes, then reject to verify rejection is swallowed cleanly
+        await unmountGate;
+        throw new Error('simulated non-fatal auto-mount error');
+      },
+    });
+
+    // 1. Account with autoMountDrive=true: race finishes without blocking on autoMountDriveFn
+    const snapOn = await racer.start({
+      specs: ['L4'],
+      count: 1,
+      accountId: 'acct-drive-on',
+      owner: 'am-test',
+    });
+    await racer.waitForUpdate(snapOn.id, { waitMs: 3000, baselineWonCount: 0 });
+    await racer.stopAndWait(3000);
+    await slowMountStarted;
+    assert.deepEqual(autoMountCalls, [{ endpoint: 'ep-drive-on-1', accountId: 'acct-drive-on' }]);
+
+    // Release pending background promise (which rejects) to ensure no unhandledRejection occurs
+    unmountGateResolve?.();
+    await new Promise((r) => setTimeout(r, 15));
+
+    // 2. Account with autoMountDrive=false: autoMountDriveFn must NOT be called
+    const snapOff = await racer.start({
+      specs: ['L4'],
+      count: 1,
+      accountId: 'acct-drive-off',
+      owner: 'am-test-off',
+    });
+    await racer.waitForUpdate(snapOff.id, { waitMs: 3000, baselineWonCount: 0 });
+    await racer.stopAndWait(3000);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(autoMountCalls.length, 1, 'autoMountDriveFn must not run for accounts with autoMountDrive=false');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

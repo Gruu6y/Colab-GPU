@@ -11,8 +11,8 @@ import {
 } from '../net/http.js';
 import { scrubSecretsFromText } from '../net/proxy-pool.js';
 import { refreshLegacySessionTokenAsync } from '../state/legacy-sync.js';
-import type { PluginStore, RuntimeSessionRecord } from '../state/store.js';
-import type { ColabApiClient } from './api.js';
+import type { DriveAutoMountStatus, PluginStore, RuntimeSessionRecord } from '../state/store.js';
+import type { ColabApiClient, DrivePropagationDryRunResult } from './api.js';
 import { computeHfInjectionHash } from './hub.js';
 import type { KeepAliveManager } from './keepalive.js';
 
@@ -374,6 +374,10 @@ export class RuntimeExecutor {
   private readonly fetchFn?: HttpOptions['fetchFn'];
   private readonly webSocketCtor: typeof UndiciWebSocket;
   private readonly pendingDriveMounts = new Map<string, PendingDriveMountSession>();
+  private readonly inFlightDriveMounts = new Map<
+    string,
+    { silentOnly: boolean; mountPath: string; promise: Promise<DriveMountResult> }
+  >();
 
   constructor(
     store: PluginStore,
@@ -1917,12 +1921,83 @@ export class RuntimeExecutor {
     }
   }
 
+  private async persistDriveAutoMountStatusIfPresent(
+    endpoint: string,
+    accountId: string,
+    status: DriveAutoMountStatus,
+    note?: string
+  ): Promise<void> {
+    const existing = await this.store.getRuntimeSession(endpoint).catch(() => null);
+    if (!existing) return;
+    await this.store
+      .upsertRuntimeSession(endpoint, {
+        accountId: existing.accountId || accountId,
+        driveAutoMountStatus: status,
+        driveAutoMountNote: note ? note.slice(0, 240) : '',
+      })
+      .catch(() => {});
+  }
+
+  async trySilentAutoMountDrive(
+    endpoint: string,
+    opts?: {
+      mountPath?: string;
+      timeoutSec?: number;
+    }
+  ): Promise<DriveMountResult> {
+    const cleanEndpoint = (endpoint || '').trim();
+    const startedMs = Date.now();
+    if (!cleanEndpoint) {
+      return {
+        ok: false,
+        status: 'failed',
+        endpoint: '',
+        accountId: '',
+        mountPath: '/content/drive',
+        error: 'endpoint 不能为空',
+        message: 'endpoint 不能为空',
+        durationMs: Date.now() - startedMs,
+      };
+    }
+    try {
+      return await this.startDriveMount(cleanEndpoint, {
+        mountPath: opts?.mountPath,
+        timeoutSec: opts?.timeoutSec ?? 45,
+        silentOnly: true,
+      });
+    } catch (err) {
+      const secrets = await this.getSecretsForScrub();
+      const rawMsg = err instanceof Error ? err.message : String(err || 'Google Drive 自动挂载失败');
+      const cleanMsg = scrubSecretsFromText(rawMsg, secrets);
+      const existing = await this.store.getRuntimeSession(cleanEndpoint).catch(() => null);
+      if (existing) {
+        await this.persistDriveAutoMountStatusIfPresent(
+          cleanEndpoint,
+          existing.accountId,
+          'failed',
+          cleanMsg
+        );
+      }
+      return {
+        ok: false,
+        status: 'failed',
+        endpoint: cleanEndpoint,
+        accountId: existing?.accountId ?? '',
+        mountPath: opts?.mountPath?.trim() || '/content/drive',
+        error: cleanMsg,
+        message: cleanMsg,
+        durationMs: Date.now() - startedMs,
+      };
+    }
+  }
+
   async startDriveMount(
     endpoint: string,
     opts?: {
       mountPath?: string;
       forceRemount?: boolean;
       timeoutSec?: number;
+      silentOnly?: boolean;
     }
   ): Promise<DriveMountResult> {
     const cleanEndpoint = endpoint.trim();
@@ -1931,10 +2006,164 @@ export class RuntimeExecutor {
     }
     const mountPath = validateDriveMountPath(opts?.mountPath);
     const forceRemount = Boolean(opts?.forceRemount);
+    const silentOnly = Boolean(opts?.silentOnly);
     const timeoutSec = clampTimeoutSec(opts?.timeoutSec ?? DRIVE_MOUNT_DEFAULT_TIMEOUT_SEC);
+
+    const existingInFlight = this.inFlightDriveMounts.get(cleanEndpoint);
+    if (existingInFlight) {
+      if (silentOnly) {
+        return await existingInFlight.promise;
+      }
+      if (!existingInFlight.silentOnly && !forceRemount && existingInFlight.mountPath === mountPath) {
+        return await existingInFlight.promise;
+      }
+      if (existingInFlight.silentOnly) {
+        const settled = await existingInFlight.promise.catch(() => null);
+        if (settled?.ok && settled.status === 'mounted' && !forceRemount && settled.mountPath === mountPath) {
+          return settled;
+        }
+      }
+    }
+
+    const runPromise = this.runDriveMountInternal(cleanEndpoint, {
+      mountPath,
+      forceRemount,
+      timeoutSec,
+      silentOnly,
+    });
+    const entry = { silentOnly, mountPath, promise: runPromise };
+    this.inFlightDriveMounts.set(cleanEndpoint, entry);
+    try {
+      return await runPromise;
+    } finally {
+      if (this.inFlightDriveMounts.get(cleanEndpoint) === entry) {
+        this.inFlightDriveMounts.delete(cleanEndpoint);
+      }
+    }
+  }
+
+  private async runDriveMountInternal(
+    cleanEndpoint: string,
+    opts: {
+      mountPath: string;
+      forceRemount: boolean;
+      timeoutSec: number;
+      silentOnly: boolean;
+    }
+  ): Promise<DriveMountResult> {
+    const { mountPath, forceRemount, timeoutSec, silentOnly } = opts;
     const startedMs = Date.now();
 
-    await this.cancelPendingDriveMountsForEndpoint(cleanEndpoint);
+    if (silentOnly) {
+      const existingPending = Array.from(this.pendingDriveMounts.values()).find(
+        (p) => p.endpoint === cleanEndpoint
+      );
+      if (existingPending) {
+        return {
+          ok: false,
+          status: 'auth_required',
+          endpoint: cleanEndpoint,
+          accountId: existingPending.accountId,
+          ...(existingPending.accountEmail ? { accountEmail: existingPending.accountEmail } : {}),
+          mountPath: existingPending.mountPath,
+          message: '该实例已有待确认的 Google Drive 授权会话，已跳过静默自动挂载。',
+          durationMs: Date.now() - startedMs,
+        };
+      }
+      const existingSession = await this.store.getRuntimeSession(cleanEndpoint).catch(() => null);
+      if (!forceRemount && existingSession?.driveMounted) {
+        const existingPath = existingSession.driveMountPath || '/content/drive';
+        if (existingPath === mountPath) {
+          const acctMeta = await this.store.getAccountMeta(existingSession.accountId).catch(() => null);
+          const acctEmail =
+            acctMeta?.email && acctMeta.email.includes('@') && !acctMeta.email.includes(' ')
+              ? acctMeta.email.trim()
+              : undefined;
+          return {
+            ok: true,
+            status: 'mounted',
+            alreadyMounted: true,
+            endpoint: cleanEndpoint,
+            accountId: existingSession.accountId,
+            ...(acctEmail ? { accountEmail: acctEmail } : {}),
+            mountPath: existingPath,
+            message: `Google Drive 已挂载在 ${existingPath}（复用现有挂载）`,
+            durationMs: Date.now() - startedMs,
+          };
+        }
+      }
+    } else {
+      await this.cancelPendingDriveMountsForEndpoint(cleanEndpoint);
+    }
+
+    let preCheckedProbe: DrivePropagationDryRunResult | null = null;
+    if (silentOnly) {
+      const preTarget = await this.resolveRuntimeTarget(cleanEndpoint);
+      const preAcctMeta = await this.store.getAccountMeta(preTarget.accountId).catch(() => null);
+      const preAcctEmail =
+        preAcctMeta?.email && preAcctMeta.email.includes('@') && !preAcctMeta.email.includes(' ')
+          ? preAcctMeta.email.trim()
+          : undefined;
+      await this.persistDriveAutoMountStatusIfPresent(cleanEndpoint, preTarget.accountId, 'mounting');
+
+      const preProbe = await this.api.probeDriveCredentialPropagation(
+        preTarget.accountId,
+        preTarget.endpoint,
+        { accountEmail: preAcctEmail }
+      );
+      const preSecrets = await this.getSecretsForScrub([
+        preTarget.proxyToken,
+        ...(preProbe.xsrfToken ? [preProbe.xsrfToken] : []),
+      ]);
+
+      if (!preProbe.ok) {
+        const cleanErr = scrubSecretsFromText(
+          preProbe.error || 'Google Drive 静默自动挂载探测失败',
+          preSecrets
+        );
+        await this.persistDriveAutoMountStatusIfPresent(
+          cleanEndpoint,
+          preTarget.accountId,
+          'failed',
+          cleanErr
+        );
+        return {
+          ok: false,
+          status: 'failed',
+          endpoint: preTarget.endpoint,
+          accountId: preTarget.accountId,
+          ...(preAcctEmail ? { accountEmail: preAcctEmail } : {}),
+          mountPath,
+          error: cleanErr,
+          message: cleanErr,
+          durationMs: Date.now() - startedMs,
+        };
+      }
+
+      if (!preProbe.authorized) {
+        const skipMsg = preAcctEmail
+          ? `账号「${preAcctEmail}」尚未完成 Google Drive 首次授权，已跳过静默自动挂载；请点击卡上的「挂载 Drive」或调用 colab_mount_drive 完成一次授权。`
+          : '该账号尚未完成 Google Drive 首次授权，已跳过静默自动挂载；请点击卡上的「挂载 Drive」或调用 colab_mount_drive 完成一次授权。';
+        await this.persistDriveAutoMountStatusIfPresent(
+          cleanEndpoint,
+          preTarget.accountId,
+          'auth_required',
+          skipMsg
+        );
+        return {
+          ok: false,
+          status: 'auth_required',
+          endpoint: preTarget.endpoint,
+          accountId: preTarget.accountId,
+          ...(preAcctEmail ? { accountEmail: preAcctEmail } : {}),
+          mountPath,
+          message: skipMsg,
+          durationMs: Date.now() - startedMs,
+        };
+      }
+
+      preCheckedProbe = preProbe;
+    }
 
     const kernelId = await this.ensureKernel(cleanEndpoint, 'shell');
     const code = buildDriveMountPythonCode(mountPath, forceRemount);
@@ -1949,7 +2178,10 @@ export class RuntimeExecutor {
       const proxySel = selectProxyDispatcher(proxyConfig, target.accountId);
       const sessionId = crypto.randomUUID();
       const msgId = crypto.randomUUID();
-      const baseSecrets = await this.getSecretsForScrub([target.proxyToken]);
+      const baseSecrets = await this.getSecretsForScrub([
+        target.proxyToken,
+        ...(preCheckedProbe?.xsrfToken ? [preCheckedProbe.xsrfToken] : []),
+      ]);
 
       const urlObj = new URL(target.proxyUrl.replace(/\/+$/, ''));
       urlObj.protocol = urlObj.protocol === 'http:' ? 'ws:' : 'wss:';
@@ -1961,6 +2193,7 @@ export class RuntimeExecutor {
       const stderrChunks: string[] = [];
       const extraSecrets: string[] = [];
       const handledColabMsgIds = new Set<string>();
+      let preCheckedConsumed = false;
       let errorName: string | undefined;
       let errorValue: string | undefined;
       let propagationError: string | undefined;
@@ -2088,6 +2321,14 @@ export class RuntimeExecutor {
             message: cleanMsg,
             durationMs,
           };
+          if (silentOnly && (result.status === 'auth_required' || result.status === 'failed')) {
+            await this.persistDriveAutoMountStatusIfPresent(
+              target.endpoint,
+              target.accountId,
+              result.status,
+              cleanMsg
+            );
+          }
           resolveCompletion(result);
           if (!initialSettled) {
             initialSettled = true;
@@ -2109,14 +2350,19 @@ export class RuntimeExecutor {
             ? parsed!.sampleEntries.filter((x): x is string => typeof x === 'string').slice(0, 8)
             : [];
 
-          await this.store
-            .upsertRuntimeSession(target.endpoint, {
-              accountId: target.accountId,
-              driveMounted: true,
-              driveMountPath: resolvedMountPath,
-              driveMountedAt: new Date().toISOString(),
-            })
-            .catch(() => {});
+          const shouldPersist = !silentOnly || Boolean(await this.store.getRuntimeSession(target.endpoint).catch(() => null));
+          if (shouldPersist) {
+            await this.store
+              .upsertRuntimeSession(target.endpoint, {
+                accountId: target.accountId,
+                driveMounted: true,
+                driveMountPath: resolvedMountPath,
+                driveMountedAt: new Date().toISOString(),
+                driveAutoMountStatus: 'mounted',
+                driveAutoMountNote: '',
+              })
+              .catch(() => {});
+          }
 
           const result: DriveMountResult = {
             ok: true,
@@ -2166,6 +2412,14 @@ export class RuntimeExecutor {
           message: combinedError,
           durationMs,
         };
+        if (silentOnly) {
+          await this.persistDriveAutoMountStatusIfPresent(
+            target.endpoint,
+            target.accountId,
+            'failed',
+            combinedError
+          );
+        }
         resolveCompletion(result);
         if (!initialSettled) {
           initialSettled = true;
@@ -2218,6 +2472,7 @@ export class RuntimeExecutor {
             message: `Google Drive 挂载超时 (${sec}s)`,
           });
         }, sec * 1000);
+        execTimeoutTimer.unref?.();
       };
 
       const headers = this.buildRuntimeHeaders(target.proxyToken);
@@ -2288,11 +2543,14 @@ export class RuntimeExecutor {
               if (handledColabMsgIds.has(dedupeKey)) return;
               handledColabMsgIds.add(dedupeKey);
 
-              const probe = await this.api.probeDriveCredentialPropagation(
-                target.accountId,
-                target.endpoint,
-                { accountEmail }
-              );
+              const probe =
+                preCheckedProbe && !preCheckedConsumed
+                  ? ((preCheckedConsumed = true), preCheckedProbe)
+                  : await this.api.probeDriveCredentialPropagation(
+                      target.accountId,
+                      target.endpoint,
+                      { accountEmail }
+                    );
               if (probe.xsrfToken) {
                 extraSecrets.push(probe.xsrfToken);
               }
@@ -2317,6 +2575,23 @@ export class RuntimeExecutor {
               }
 
               if (probe.unauthorizedRedirectUri) {
+                if (silentOnly) {
+                  const skipMsg = accountEmail
+                    ? `账号「${accountEmail}」尚未完成 Google Drive 首次授权，已跳过静默自动挂载；请点击卡上的「挂载 Drive」或调用 colab_mount_drive 完成一次授权。`
+                    : '该账号尚未完成 Google Drive 首次授权，已跳过静默自动挂载；请点击卡上的「挂载 Drive」或调用 colab_mount_drive 完成一次授权。';
+                  sendColabReplyFrame(msg.header, colabMsgId);
+                  void this.runtimeHttpRequest(
+                    target,
+                    `/api/kernels/${encodeURIComponent(kernelId)}/interrupt`,
+                    { method: 'POST', timeoutMs: 5_000, proxyConfig }
+                  ).catch(() => {});
+                  void finalizeExecution({
+                    ok: false,
+                    status: 'auth_required',
+                    message: skipMsg,
+                  });
+                  return;
+                }
                 if (completionSettled || !ws || ws.readyState !== UndiciWebSocket.OPEN) {
                   return;
                 }
@@ -2423,6 +2698,7 @@ export class RuntimeExecutor {
               idleGraceTimer = setTimeout(() => {
                 void finalizeExecution();
               }, 180);
+              idleGraceTimer.unref?.();
             }
           } else if (msgType === 'status') {
             if (content.execution_state === 'idle') {

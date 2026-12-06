@@ -1917,6 +1917,28 @@ button {
   height: 28px;
 }
 
+.acct-drive-pref-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px dashed var(--border);
+  background: var(--bg-1);
+}
+
+.acct-drive-pref-row .switch:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.acct-drive-pref-hint {
+  font-size: 11px;
+  color: var(--text-3);
+}
+
 .acct-delete-confirm {
   display: flex;
   align-items: center;

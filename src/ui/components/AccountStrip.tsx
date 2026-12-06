@@ -334,6 +334,18 @@ export const AccountStrip: React.FC<AccountStripProps> = ({
                             {pick('可用卡型', 'Eligible GPUs')}
                             {totalSpecsCount > 0 ? ` (${totalSpecsCount})` : ''} {isExpanded ? '▴' : '▾'}
                           </button>
+
+                          {acct.autoMountDrive && (
+                            <span
+                              className="badge ok"
+                              title={pick(
+                                '已开启开卡后自动静默挂载 Google Drive（仅对已完成首次授权的账号生效）',
+                                'Silent Google Drive auto-mount on GPU startup is enabled (previously authorized accounts only)'
+                              )}
+                            >
+                              {pick('📁 自动挂Drive', '📁 Auto-Drive')}
+                            </span>
+                          )}
                         </>
                       )}
 

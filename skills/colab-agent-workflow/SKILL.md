@@ -16,8 +16,10 @@ Follow this protocol whenever using `agy-colab` MCP tools (`colab_*`). Every ste
 ## 1. Check Status & Claim Directly (1–2 Calls Max)
 
 1. Call `colab_status()` (never call `colab_open_panel` unless the user asks to open the UI).
-2. Inspect the `Active runtimes` list:
+2. Inspect the accounts and `Active runtimes` list:
+   - Account lines show `autoDrive=ON` when account-level silent Google Drive auto-mount is enabled; runtime lines show `[Drive:/content/drive]`, `[Drive:mounting]`, or `[Drive:auth_required]` when Drive state is known.
    - If sufficient `[READY/待用]` cards match your VRAM/spec needs, **skip `colab_discover_ready_cards`** and call `colab_claim_card({ endpoints, owner, note })` (or `{ count, minVramGb, owner }`) directly.
+   - If reusing a READY card for a task that relies on datasets, checkpoints, private weights, or batch inference outputs and `[Drive:...]` is not already mounted, confirm concisely whether the user wants Google Drive mounted before starting execution.
    - Both `colab_status` (for READY cards) and `colab_claim_card` return `COLAB_CLI_CONFIG_DIR` (`legacyConfigDir`) directly.
    - Pass `colab_discover_ready_cards` only if you specifically need filtered re-probing across accounts without claiming yet.
 
@@ -25,7 +27,9 @@ Follow this protocol whenever using `agy-colab` MCP tools (`colab_*`). Every ste
 
 If you need new GPUs:
 
-1. **Confirm cost first**: Explain target specs, card count (`1`–`4`), and Colab CU burn rate, and get explicit user approval before passing `userConfirmed: true`.
+1. **Confirm cost & Drive persistence in one turn**:
+   - Explain target specs, card count (`1`–`4`), and Colab CU burn rate, and get explicit user approval before passing `userConfirmed: true`.
+   - **On-demand Google Drive mount prompt (0 extra turns)**: Whenever the task involves datasets, training checkpoint resume, private weights, or batch inference outputs that should persist beyond ephemeral `/content`, ask in this **same confirmation turn** whether to mount Google Drive (`/content/drive`) after the GPU comes up (mentioning if the target account already has `autoDrive=ON`). Skip asking for pure one-off scripts or quick checks that do not need Drive persistence.
 2. **Start + long-poll + auto-claim in one call**:
    ```json
    {
@@ -40,7 +44,11 @@ If you need new GPUs:
    - `colab_race_start` blocks up to `45s` on the server until the first card wins or the race finishes, and claims any won READY card atomically.
 3. **Continue long-polling only if still active** (`active: true`):
    - Call `colab_race_status({ raceId, waitSec: 45, knownWonCount, autoClaim: true, owner })` directly in sequence (no `schedule` timers, no filler replies between waits).
-4. **Concurrent sessions**: Pass `maxAccounts: 1` (or an explicit `accountId`) when sibling sessions also need accounts. Stop only your own race with `colab_race_stop({ raceId, owner })`.
+4. **Mount Google Drive only if requested & not already mounted**:
+   - Check the claimed card's `driveMounted` / `driveAutoMountStatus` (`| Drive=/content/drive`, `| Drive=mounting`, `| Drive=auth_required`) returned by `colab_claim_card` or `colab_status`.
+   - If `driveMounted: true`, skip calling `colab_mount_drive` (already mounted via auto-mount or prior mount).
+   - If the user requested Drive (or `driveAutoMountStatus === "auth_required"` on an `autoDrive=ON` account), call `colab_mount_drive({ endpoint })` — already-authorized accounts mount silently, and first-time accounts return `authUrl` + `accountEmail` for one-time browser approval.
+5. **Concurrent sessions**: Pass `maxAccounts: 1` (or an explicit `accountId`) when sibling sessions also need accounts. Stop only your own race with `colab_race_stop({ raceId, owner })`.
 
 ## 3. Task Pool & Zero-Token Progress (`task-ping.mjs`)
 
@@ -62,7 +70,7 @@ You do **not** need external `colab-cli` to run code or pull weights on claimed 
    - `colab_exec_logs({ endpoint, jobId, tailLines?, offsetBytes?, waitSec?, kill? })`: Incremental or tailed log inspection with `waitSec` (`0..45`) server-side long-polling (no timer sleeps).
    - `colab_files({ endpoint, action: 'ls'|'read'|'write'|'upload'|'download'|'delete'|'mkdir', remotePath, localPath?, content? })`: Bidirectional transfer and remote filesystem inspection.
    - `colab_kernel({ endpoint, action: 'list'|'interrupt'|'restart'|'ensure'|'sync_hf', target?, hfProfile? })`: Kernel inspection/control or manual HuggingFace credential sync.
-   - `colab_mount_drive({ endpoint, mountPath?, forceRemount?, authSessionId?, cancel? })`: Mount the owning Google account's native Google Drive onto the runtime (default `/content/drive`). Mounts silently with zero interaction once that Google account has authorized Colab Drive access; on first-time auth, returns `status: "auth_required"` with `authUrl`, `accountEmail` (the exact Google account that must approve), and `authSessionId` — ask the user to approve in their browser (or click `📁 挂载 Drive` on the Sidecar GPU card) and then call `colab_mount_drive({ endpoint, authSessionId })` to finish mounting.
+   - `colab_mount_drive({ endpoint, mountPath?, forceRemount?, authSessionId?, cancel? })`: Mount the owning Google account's native Google Drive onto the runtime (default `/content/drive`). Mounts silently with zero interaction once that Google account has authorized Colab Drive access; on first-time auth, returns `status: "auth_required"` with `authUrl`, `accountEmail` (the exact Google account that must approve), and `authSessionId` — ask the user to approve in their browser (or click `📁 挂载 Drive` on the Sidecar GPU card) and then call `colab_mount_drive({ endpoint, authSessionId })` to finish mounting. Users who frequently need Drive can also enable per-account **`📁 开卡自动静默挂载 Drive` / `📁 Auto-Mount Drive on Startup`** in Sidecar **Settings → Accounts** so newly won GPUs on previously authorized accounts mount automatically in the background (unauthorized accounts skip cleanly with `[Drive:auth_required]` without blocking the kernel).
 2. **Zero-Token CLI (`colab-run.mjs`)**:
    - Both `colab_status` and `colab_claim_card` surface `colabRunCommand` / `colabRunScriptPath`. Use `node "<dist/colab-run.mjs>" exec|logs|kill|upload --tar|download|ls|kernel|hf-pull|drive-mount` from shell/scripts when transferring folders (`--tar`), streaming live logs (`--follow`), pulling weights, or mounting Google Drive at zero LLM token cost.
 3. **Zero-Leak HuggingFace Tokens**:

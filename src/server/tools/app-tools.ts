@@ -403,12 +403,13 @@ export function registerAppOnlyTools(
     'app_account_update',
     {
       title: 'Update Account Metadata',
-      description: 'Update account display label, tier tag, or personal note.',
+      description: 'Update account display label, tier tag, personal note, or silent Drive auto-mount setting.',
       inputSchema: {
         accountId: z.string(),
         label: z.string().optional(),
         note: z.string().optional(),
         tierTag: z.string().optional(),
+        autoMountDrive: z.boolean().optional(),
       },
       _meta: appMeta,
     },
@@ -417,6 +418,7 @@ export function registerAppOnlyTools(
         label: args.label,
         note: args.note,
         tierTag: args.tierTag,
+        autoMountDrive: args.autoMountDrive,
       });
       if (!account) {
         throw new Error(`账号不存在: ${args.accountId}`);

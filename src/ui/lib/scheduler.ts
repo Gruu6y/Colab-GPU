@@ -322,6 +322,7 @@ export function normalizeDashboardSnapshot(
       email: acct.email,
       note: typeof acct.note === 'string' ? acct.note : '',
       ...(typeof acct.tierTag === 'string' && acct.tierTag ? { tierTag: acct.tierTag } : {}),
+      autoMountDrive: Boolean(acct.autoMountDrive),
       frozen,
       ...(typeof acct.frozenAt === 'string' && acct.frozenAt ? { frozenAt: acct.frozenAt } : {}),
       activeGpuCount,

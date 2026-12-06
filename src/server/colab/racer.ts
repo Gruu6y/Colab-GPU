@@ -126,6 +126,7 @@ export interface RaceManagerOptions {
   launchStaggerMaxMs?: number;
   maxDurationMs?: number;
   keepAlive?: KeepAliveManager;
+  autoMountDriveFn?: (card: WonCardSummary, accountMeta: AccountMeta) => Promise<void> | void;
   heartbeatIntervalMs?: number;
   leaseTtlMs?: number;
   stopPollIntervalMs?: number;
@@ -417,6 +418,10 @@ export class RaceManager {
   private readonly launchStaggerMaxMs: number;
   private readonly maxDurationMs: number;
   private readonly keepAlive?: KeepAliveManager;
+  private readonly autoMountDriveFn?: (
+    card: WonCardSummary,
+    accountMeta: AccountMeta
+  ) => Promise<void> | void;
   private readonly heartbeatIntervalMs: number;
   private readonly leaseTtlMs: number;
   private readonly stopPollIntervalMs: number;
@@ -459,6 +464,7 @@ export class RaceManager {
     this.launchStaggerMaxMs = Math.max(0, options.launchStaggerMaxMs ?? 180);
     this.maxDurationMs = options.maxDurationMs ?? 15 * 60 * 1000;
     this.keepAlive = options.keepAlive;
+    this.autoMountDriveFn = options.autoMountDriveFn;
     this.heartbeatIntervalMs = Math.max(100, options.heartbeatIntervalMs ?? 2000);
     this.leaseTtlMs = Math.max(500, options.leaseTtlMs ?? 15000);
     this.stopPollIntervalMs = Math.max(50, options.stopPollIntervalMs ?? 500);
@@ -2079,6 +2085,20 @@ export class RaceManager {
             : '已抢齐目标卡数，正在清退多余并发占位…';
         this.cache?.invalidateAll();
         await this.pushJobSnapshotMilestone(job);
+
+        if (this.autoMountDriveFn) {
+          const latestMeta = (await this.store.getAccountMeta(accountId).catch(() => null)) ?? acct.meta;
+          if (latestMeta.autoMountDrive) {
+            void Promise.resolve()
+              .then(() => this.autoMountDriveFn!(card, latestMeta))
+              .then(() => {
+                this.cache?.invalidateAll();
+              })
+              .catch(() => {
+                this.cache?.invalidateAll();
+              });
+          }
+        }
 
         if (claimedCount >= targetCount) {
           break;

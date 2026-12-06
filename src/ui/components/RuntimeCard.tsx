@@ -344,7 +344,7 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
             {runtime.isGhost && <span className="badge crit">{pick('☠ 幽灵卡 [?]', '☠ Ghost [?]')}</span>}
             <span className="badge">{runtime.accountLabel}</span>
             <span className="badge">{runtime.region}</span>
-            {runtime.driveMounted && (
+            {runtime.driveMounted ? (
               <span
                 className="badge ok"
                 title={
@@ -355,7 +355,30 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
               >
                 📁 Drive
               </span>
-            )}
+            ) : runtime.driveAutoMountStatus === 'mounting' ? (
+              <span
+                className="badge race"
+                title={pick(
+                  '正在后台静默自动挂载 Google Drive…',
+                  'Silently auto-mounting Google Drive in background…'
+                )}
+              >
+                {pick('📁 Drive 挂载中…', '📁 Mounting Drive…')}
+              </span>
+            ) : runtime.driveAutoMountStatus === 'auth_required' ? (
+              <span
+                className="badge run"
+                title={
+                  runtime.driveAutoMountNote ||
+                  pick(
+                    '该账号尚未完成 Google Drive 首次授权，自动挂载已跳过；点击下方「挂载 Drive」完成一次授权即可。',
+                    'One-time Google Drive authorization required; click "Mount Drive" below to authorize.'
+                  )
+                }
+              >
+                {pick('📁 Drive 需授权', '📁 Drive Auth Needed')}
+              </span>
+            ) : null}
           </div>
 
           <div className="rt-meta" style={{ marginTop: 4 }}>
@@ -749,9 +772,11 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
                     ? isEn
                       ? `Google Drive mounted at ${runtime.driveMountPath || '/content/drive'} — click to inspect or remount`
                       : `Google Drive 已挂载至 ${runtime.driveMountPath || '/content/drive'}，点击查看或重新挂载`
-                    : isEn
-                      ? 'Mount owning account Google Drive onto this runtime (/content/drive)'
-                      : '挂载该实例所属 Google 账号的原生 Google Drive（默认 /content/drive）'
+                    : runtime.driveAutoMountStatus === 'auth_required' && runtime.driveAutoMountNote
+                      ? runtime.driveAutoMountNote
+                      : isEn
+                        ? 'Mount owning account Google Drive onto this runtime (/content/drive)'
+                        : '挂载该实例所属 Google 账号的原生 Google Drive（默认 /content/drive）'
                 }
                 onClick={() => onMountDrive(runtime)}
               >

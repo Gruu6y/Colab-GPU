@@ -778,3 +778,226 @@ test('Scenario G: applyDriveCredentialPropagation retries once with fresh XSRF t
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test('Scenario H: PluginStore.updateAccountMeta persists autoMountDrive toggle cleanly', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-drive-h-'));
+  try {
+    const store = new storeMod.PluginStore(dataDir);
+    await store.ensureInitialized();
+    await store.saveAccount(
+      {
+        id: 'acct-pref-1',
+        label: 'PrefAccount',
+        email: 'pref@example.com',
+        source: 'oauth',
+        createdAt: new Date().toISOString(),
+      },
+      {
+        type: 'authorized_user',
+        client_id: 'fake-client-id',
+        client_secret: 'fake-secret',
+        refresh_token: 'fake-refresh',
+      }
+    );
+
+    const initial = await store.getAccountMeta('acct-pref-1');
+    assert.equal(Boolean(initial.autoMountDrive), false);
+
+    const enabled = await store.updateAccountMeta('acct-pref-1', { autoMountDrive: true });
+    assert.equal(enabled.autoMountDrive, true);
+    assert.equal((await store.getAccountMeta('acct-pref-1')).autoMountDrive, true);
+
+    // Updating another field must preserve autoMountDrive
+    const renamed = await store.updateAccountMeta('acct-pref-1', { label: 'PrefRenamed' });
+    assert.equal(renamed.label, 'PrefRenamed');
+    assert.equal(renamed.autoMountDrive, true);
+
+    // Explicitly turning off persists false
+    const disabled = await store.updateAccountMeta('acct-pref-1', { autoMountDrive: false });
+    assert.equal(disabled.autoMountDrive, false);
+    assert.equal((await store.getAccountMeta('acct-pref-1')).autoMountDrive, false);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Scenario I: trySilentAutoMountDrive mounts authorized account with single dryrun probe and zero secret leaks', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-drive-i-'));
+  const secretXsrf = 'xsrf-auto-mount-secret-555';
+  const colabMock = createMockColabServer((req) => {
+    if (req.method === 'GET') {
+      return { status: 200, body: `)]}'\n{"token":"${secretXsrf}"}` };
+    }
+    if (req.method === 'POST' && req.url.includes('dryrun=true')) {
+      return { status: 200, body: `)]}'\n{"success":true}` };
+    }
+    if (req.method === 'POST' && req.url.includes('dryrun=false')) {
+      return { status: 200, body: `)]}'\n{"success":true}` };
+    }
+    return { status: 404, body: '{}' };
+  });
+  const jupyterMock = createMockDriveJupyterServer({
+    mode: 'needs_colab_request',
+    entries: ['auto-datasets', 'checkpoints'],
+    colabMsgId: 'colab-msg-auto-1',
+  });
+
+  const colabDomain = await colabMock.start();
+  const proxyUrl = await jupyterMock.start();
+  try {
+    const store = await seedStoreWithRuntime({
+      dataDir,
+      endpoint: 'm-s-auto-ok',
+      proxyUrl,
+      proxyToken: jupyterMock.state.validToken,
+      accountEmail: 'auto-ok@example.com',
+    });
+    const api = new apiMod.ColabApiClient(store, fakeAuth, { colabDomain });
+    const executor = new execMod.RuntimeExecutor(store, api);
+
+    const res = await executor.trySilentAutoMountDrive('m-s-auto-ok');
+    executor.dispose();
+
+    assert.equal(res.ok, true);
+    assert.equal(res.status, 'mounted');
+    assert.equal(res.mountPath, '/content/drive');
+    assert.deepEqual(res.sampleEntries, ['auto-datasets', 'checkpoints']);
+
+    // Pre-check reuses XSRF & dryrun result: exact 3 calls (GET -> dryrun=true -> dryrun=false)
+    assert.equal(colabMock.calls.length, 3);
+    assert.equal(colabMock.calls[0].method, 'GET');
+    assert.ok(colabMock.calls[1].url.includes('dryrun=true'));
+    assert.ok(colabMock.calls[2].url.includes('dryrun=false'));
+
+    const serialized = JSON.stringify(res);
+    assert.ok(!serialized.includes(secretXsrf), 'xsrfToken must not leak');
+    assert.ok(!serialized.includes(jupyterMock.state.validToken), 'proxyToken must not leak');
+
+    const persisted = await store.getRuntimeSession('m-s-auto-ok');
+    assert.equal(persisted.driveMounted, true);
+    assert.equal(persisted.driveAutoMountStatus, 'mounted');
+    assert.equal(persisted.driveAutoMountNote, undefined);
+  } finally {
+    await Promise.all([colabMock.close(), jupyterMock.close()]);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Scenario J: trySilentAutoMountDrive skips unauthorized account cleanly without touching kernel or creating pending session', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-drive-j-'));
+  const colabMock = createMockColabServer((req) => {
+    if (req.method === 'GET') {
+      return { status: 200, body: `)]}'\n{"token":"xsrf-unauth-1"}` };
+    }
+    if (req.method === 'POST' && req.url.includes('dryrun=true')) {
+      return {
+        status: 200,
+        body: `)]}'\n{"success":false,"unauthorized_redirect_uri":"https://accounts.google.com/o/oauth2/v2/auth?client_id=colab&scope=drive"}`,
+      };
+    }
+    return { status: 404, body: '{}' };
+  });
+  const jupyterMock = createMockDriveJupyterServer({
+    mode: 'needs_colab_request',
+  });
+
+  const colabDomain = await colabMock.start();
+  const proxyUrl = await jupyterMock.start();
+  let executor = null;
+  try {
+    const store = await seedStoreWithRuntime({
+      dataDir,
+      endpoint: 'm-s-auto-unauth',
+      proxyUrl,
+      proxyToken: jupyterMock.state.validToken,
+      accountEmail: 'first-time@example.com',
+    });
+    const api = new apiMod.ColabApiClient(store, fakeAuth, { colabDomain });
+    executor = new execMod.RuntimeExecutor(store, api);
+
+    const silentRes = await executor.trySilentAutoMountDrive('m-s-auto-unauth');
+    assert.equal(silentRes.ok, false);
+    assert.equal(silentRes.status, 'auth_required');
+    assert.equal(silentRes.authSessionId, undefined, 'Silent mode must never create a pending auth session');
+    assert.equal(silentRes.authUrl, undefined, 'Silent mode must not surface raw OAuth redirect');
+    assert.equal(
+      jupyterMock.state.executeRequests.length,
+      0,
+      'Pre-check must skip unauthorized account without touching the remote kernel'
+    );
+    assert.equal(colabMock.calls.length, 2, 'Only GET XSRF + POST dryrun=true should run');
+
+    const persisted = await store.getRuntimeSession('m-s-auto-unauth');
+    assert.equal(Boolean(persisted.driveMounted), false);
+    assert.equal(persisted.driveAutoMountStatus, 'auth_required');
+    assert.ok((persisted.driveAutoMountNote || '').includes('first-time@example.com'));
+    assert.ok(!/https?:\/\//i.test(persisted.driveAutoMountNote || ''));
+
+    // Subsequent manual interactive startDriveMount must still work normally
+    const manualRes = await executor.startDriveMount('m-s-auto-unauth');
+    assert.equal(manualRes.ok, true);
+    assert.equal(manualRes.status, 'auth_required');
+    assert.ok(manualRes.authSessionId);
+    assert.equal(jupyterMock.state.executeRequests.length, 1);
+
+    // Calling trySilentAutoMountDrive while manual interactive session is pending must NOT cancel it
+    const skippedWhilePending = await executor.trySilentAutoMountDrive('m-s-auto-unauth');
+    assert.equal(skippedWhilePending.ok, false);
+    assert.equal(skippedWhilePending.status, 'auth_required');
+
+    // Cleanly cancel manual session
+    const cancelled = await executor.cancelDriveMount(manualRes.authSessionId);
+    assert.equal(cancelled.ok, true);
+    assert.equal(cancelled.status, 'cancelled');
+  } finally {
+    executor?.dispose();
+    await Promise.all([colabMock.close(), jupyterMock.close()]);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Scenario K: Concurrent manual startDriveMount deduplicates with in-flight trySilentAutoMountDrive', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-drive-k-'));
+  const colabMock = createMockColabServer((req) => {
+    if (req.method === 'GET') return { status: 200, body: `)]}'\n{"token":"xsrf-dedupe-1"}` };
+    return { status: 200, body: `)]}'\n{"success":true}` };
+  });
+  const jupyterMock = createMockDriveJupyterServer({
+    mode: 'needs_colab_request',
+    entries: ['shared-mount'],
+    colabMsgId: 'colab-msg-dedupe-1',
+  });
+
+  const colabDomain = await colabMock.start();
+  const proxyUrl = await jupyterMock.start();
+  try {
+    const store = await seedStoreWithRuntime({
+      dataDir,
+      endpoint: 'm-s-auto-dedupe',
+      proxyUrl,
+      proxyToken: jupyterMock.state.validToken,
+      accountEmail: 'dedupe@example.com',
+    });
+    const api = new apiMod.ColabApiClient(store, fakeAuth, { colabDomain });
+    const executor = new execMod.RuntimeExecutor(store, api);
+
+    const [silentRes, manualRes] = await Promise.all([
+      executor.trySilentAutoMountDrive('m-s-auto-dedupe'),
+      executor.startDriveMount('m-s-auto-dedupe'),
+    ]);
+    executor.dispose();
+
+    assert.equal(silentRes.ok, true);
+    assert.equal(silentRes.status, 'mounted');
+    assert.equal(manualRes.ok, true);
+    assert.equal(manualRes.status, 'mounted');
+    assert.equal(
+      jupyterMock.state.executeRequests.length,
+      1,
+      'Concurrent silent + manual mount must execute drive.mount only once'
+    );
+  } finally {
+    await Promise.all([colabMock.close(), jupyterMock.close()]);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});

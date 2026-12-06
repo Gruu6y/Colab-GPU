@@ -21,6 +21,7 @@ import {
   getActiveTaskBoundEndpoints,
   normalizeEndpointList,
   resolveDataDir,
+  type DriveAutoMountStatus,
   type LeaseEntry,
   type PluginStore,
 } from '../state/store.js';
@@ -191,12 +192,22 @@ export function registerAgentTools(
     legacyConfigDir: string | null;
     owner: string;
     colabRunCommand?: string;
+    driveMounted?: boolean;
+    driveMountPath?: string;
+    driveAutoMountStatus?: DriveAutoMountStatus;
   }
 
   const formatClaimLine = (card: ClaimedCardResult): string => {
     const ttlPart = card.tokenExpiresInSeconds > 0 ? ` | tokenTTL=${card.tokenExpiresInSeconds}s` : '';
+    const drivePart = card.driveMounted
+      ? ` | Drive=${card.driveMountPath || '/content/drive'}`
+      : card.driveAutoMountStatus === 'mounting'
+        ? ' | Drive=mounting'
+        : card.driveAutoMountStatus === 'auth_required'
+          ? ' | Drive=auth_required'
+          : '';
     const dirPart = card.legacyConfigDir ? ` | COLAB_CLI_CONFIG_DIR=${card.legacyConfigDir}` : '';
-    return `[${card.sessionName}] (${card.accelerator} ${card.vramTotalGb}GB · ${card.accountLabel}) | endpoint=${card.endpoint} | region=${card.region} | accountId=${card.accountId}${ttlPart}${dirPart}`;
+    return `[${card.sessionName}] (${card.accelerator} ${card.vramTotalGb}GB · ${card.accountLabel}) | endpoint=${card.endpoint} | region=${card.region} | accountId=${card.accountId}${ttlPart}${drivePart}${dirPart}`;
   };
 
   const claimReadyCardsInternal = async (args: ClaimReadyCardsInput) => {
@@ -510,8 +521,9 @@ export function registerAgentTools(
       });
 
       const meta = metaById.get(target.accountId) ?? (await store.getAccountMeta(target.accountId));
+      let persistedSession = null;
       if (proxyUrl && proxyToken) {
-        await store
+        persistedSession = await store
           .upsertRuntimeSession(target.endpoint, {
             accountId: target.accountId,
             proxyUrl,
@@ -524,7 +536,9 @@ export function registerAgentTools(
             machineShape: liveShape,
             sessionName: target.sessionName,
           })
-          .catch(() => {});
+          .catch(() => null);
+      } else {
+        persistedSession = await store.getRuntimeSession(target.endpoint).catch(() => null);
       }
       if (meta?.legacySessionsPath && proxyUrl && proxyToken) {
         try {
@@ -559,6 +573,15 @@ export function registerAgentTools(
         legacyConfigDir,
         owner: cleanOwner,
         colabRunCommand,
+        ...(persistedSession?.driveMounted
+          ? {
+              driveMounted: true,
+              driveMountPath: persistedSession.driveMountPath || '/content/drive',
+            }
+          : {}),
+        ...(persistedSession?.driveAutoMountStatus
+          ? { driveAutoMountStatus: persistedSession.driveAutoMountStatus }
+          : {}),
       });
     }
 
@@ -812,14 +835,15 @@ export function registerAgentTools(
         );
       } else {
         for (const a of filteredAccounts) {
+          const autoDrivePart = a.autoMountDrive ? ' | autoDrive=ON' : '';
           if (a.frozen) {
             lines.push(`- [${a.label}] (${a.email}): [FROZEN/已冻结]`);
           } else if (a.ccu) {
             lines.push(
-              `- [${a.label}] (${a.email}): ${a.ccu.currentBalance.toFixed(2)} CU | ${a.ccu.consumptionRateHourly.toFixed(2)} CU/hr | active=${a.ccu.assignmentsCount}`
+              `- [${a.label}] (${a.email}): ${a.ccu.currentBalance.toFixed(2)} CU | ${a.ccu.consumptionRateHourly.toFixed(2)} CU/hr | active=${a.ccu.assignmentsCount}${autoDrivePart}`
             );
           } else {
-            lines.push(`- [${a.label}] (${a.email}): ERROR ${a.error || 'unknown'}`);
+            lines.push(`- [${a.label}] (${a.email}): ERROR ${a.error || 'unknown'}${autoDrivePart}`);
           }
         }
       }
@@ -842,7 +866,11 @@ export function registerAgentTools(
             r.leaseState === 'ready' ? legacyDirByAccountId.get(r.accountId) : null;
           const driveTag = r.driveMounted
             ? ` [Drive:${r.driveMountPath || '/content/drive'}]`
-            : '';
+            : r.driveAutoMountStatus === 'mounting'
+              ? ' [Drive:mounting]'
+              : r.driveAutoMountStatus === 'auth_required'
+                ? ' [Drive:auth_required]'
+                : '';
           const dirPart = legacyDir ? ` | COLAB_CLI_CONFIG_DIR=${legacyDir}` : '';
           lines.push(
             `  * ${r.sessionName} (${r.accelerator} ${r.machineShape}, ${r.region}) [${r.accountLabel}] | endpoint=${r.endpoint} -> ${vram}${statusTag}${driveTag}${r.isGhost ? ' [GHOST]' : ''}${dirPart}`

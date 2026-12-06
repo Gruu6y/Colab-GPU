@@ -962,6 +962,58 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleToggleAccountAutoMountDrive = async (accountId: string, enabled: boolean) => {
+    if (!hostConnected) {
+      const err = new Error(
+        pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
+      );
+      showToast(err.message);
+      throw err;
+    }
+    const target = dashboard.accounts.find((a) => a.id === accountId);
+    const label = target?.label || accountId;
+    fetchSeqRef.current += 1;
+
+    setDashboard((prev) => ({
+      ...prev,
+      accounts: prev.accounts.map((a) =>
+        a.id === accountId ? { ...a, autoMountDrive: enabled } : a
+      ),
+    }));
+    if (lastLiveSnapRef.current) {
+      lastLiveSnapRef.current = {
+        ...lastLiveSnapRef.current,
+        accounts: lastLiveSnapRef.current.accounts.map((a) =>
+          a.id === accountId ? { ...a, autoMountDrive: enabled } : a
+        ),
+      };
+    }
+
+    try {
+      await mcpClient.callTool<{ account?: { autoMountDrive?: boolean } }>('app_account_update', {
+        accountId,
+        autoMountDrive: enabled,
+      });
+      await fetchLive({ silent: true, force: true });
+      showToast(
+        enabled
+          ? pick(
+              `已为「${label}」开启开卡自动静默挂载 Drive（仅对已完成首次授权的账号生效）`,
+              `Enabled silent Drive auto-mount on startup for "${label}" (authorized accounts only)`
+            )
+          : pick(
+              `已为「${label}」关闭开卡自动挂载 Drive`,
+              `Disabled Drive auto-mount on startup for "${label}"`
+            )
+      );
+    } catch (err) {
+      void fetchLive({ silent: true });
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast(pick(`自动挂载设置更新失败: ${msg}`, `Failed to update auto-mount: ${msg}`));
+      throw err;
+    }
+  };
+
   const handleToggleFreezeAccount = async (accountId: string, frozen: boolean, force = false) => {
     if (!hostConnected) {
       const err = new Error(
@@ -1820,6 +1872,7 @@ export const App: React.FC = () => {
         }}
         onUpdateAccountNote={handleUpdateAccountNote}
         onRenameAccount={handleRenameAccount}
+        onToggleAutoMountDrive={handleToggleAccountAutoMountDrive}
         onToggleFreezeAccount={handleToggleFreezeAccount}
         onRemoveAccount={handleRemoveAccount}
         onAccountAdded={(msg) => {
@@ -1852,6 +1905,8 @@ export const App: React.FC = () => {
                     driveMounted: true,
                     driveMountPath: res.mountPath,
                     driveMountedAt: mountedAt,
+                    driveAutoMountStatus: 'mounted',
+                    driveAutoMountNote: null,
                   }
                 : rt
             ),
@@ -1863,6 +1918,8 @@ export const App: React.FC = () => {
                   driveMounted: true,
                   driveMountPath: res.mountPath,
                   driveMountedAt: mountedAt,
+                  driveAutoMountStatus: 'mounted',
+                  driveAutoMountNote: null,
                 }
               : prev
           );
