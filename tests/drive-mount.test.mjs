@@ -697,7 +697,8 @@ test('Scenario E: Untrusted unauthorized_redirect_uri host is rejected safely', 
     assert.equal(res.ok, false);
     assert.equal(res.status, 'failed');
     assert.equal(res.authUrl, undefined);
-    assert.ok(!JSON.stringify(res).includes('evil.example.com'));
+    assert.equal(res.error, 'Google 返回了不受信任的 Drive 授权跳转地址，已拒绝打开。');
+    assert.ok(!/https?:\/\//i.test(JSON.stringify(res)), 'Untrusted redirect URL must not be echoed');
   } finally {
     await Promise.all([colabMock.close(), jupyterMock.close()]);
     fs.rmSync(dataDir, { recursive: true, force: true });
