@@ -840,9 +840,12 @@ export function registerAgentTools(
                 : '';
           const legacyDir =
             r.leaseState === 'ready' ? legacyDirByAccountId.get(r.accountId) : null;
+          const driveTag = r.driveMounted
+            ? ` [Drive:${r.driveMountPath || '/content/drive'}]`
+            : '';
           const dirPart = legacyDir ? ` | COLAB_CLI_CONFIG_DIR=${legacyDir}` : '';
           lines.push(
-            `  * ${r.sessionName} (${r.accelerator} ${r.machineShape}, ${r.region}) [${r.accountLabel}] | endpoint=${r.endpoint} -> ${vram}${statusTag}${r.isGhost ? ' [GHOST]' : ''}${dirPart}`
+            `  * ${r.sessionName} (${r.accelerator} ${r.machineShape}, ${r.region}) [${r.accountLabel}] | endpoint=${r.endpoint} -> ${vram}${statusTag}${driveTag}${r.isGhost ? ' [GHOST]' : ''}${dirPart}`
           );
         }
         const readyCount = filteredRuntimes.filter((r) => r.leaseState === 'ready').length;
@@ -2137,6 +2140,112 @@ export function registerAgentTools(
             };
           }
         }
+      } catch (err) {
+        throw new Error(scrubSecretsFromText(err instanceof Error ? err.message : String(err), secrets));
+      }
+    }
+  );
+
+  server.registerTool(
+    'colab_mount_drive',
+    {
+      title: 'Mount Native Google Drive on Colab Runtime',
+      description:
+        'Mount the owning Google account\'s native Google Drive onto a claimed Colab GPU runtime (default /content/drive). If the Google account has already authorized Colab Drive access, mounts silently without user interaction. If first-time browser authorization is needed, returns status="auth_required" with authUrl, accountEmail (the exact Google account that must approve), and authSessionId; after the user approves in browser, call colab_mount_drive again with the same endpoint and authSessionId to finish mounting (or cancel: true to abort).',
+      inputSchema: {
+        endpoint: z.string().min(1).describe('Target Colab runtime endpoint.'),
+        mountPath: z
+          .string()
+          .optional()
+          .describe('Remote mount directory inside the runtime (default "/content/drive").'),
+        forceRemount: z
+          .boolean()
+          .optional()
+          .describe('Pass true to force remount even if already mounted.'),
+        authSessionId: z
+          .string()
+          .optional()
+          .describe('Pending authorization session ID returned by a previous auth_required response.'),
+        cancel: z
+          .boolean()
+          .optional()
+          .describe('When true together with authSessionId, cancels the pending mount and unblocks the kernel.'),
+        timeoutSec: z
+          .number()
+          .int()
+          .min(15)
+          .max(300)
+          .optional()
+          .describe('Optional mount completion timeout in seconds (15..300, default 120).'),
+      },
+    },
+    async (args) => {
+      if (!executor) {
+        throw new Error('RuntimeExecutor 尚未初始化。');
+      }
+      const secrets = await store.listHubSecretValues().catch(() => []);
+      try {
+        const cleanAuthSessionId = args.authSessionId?.trim();
+        const res = cleanAuthSessionId
+          ? args.cancel
+            ? await executor.cancelDriveMount(cleanAuthSessionId)
+            : await executor.confirmDriveMount(cleanAuthSessionId, {
+                timeoutSec: args.timeoutSec,
+              })
+          : await executor.startDriveMount(args.endpoint, {
+              mountPath: args.mountPath,
+              forceRemount: args.forceRemount,
+              timeoutSec: args.timeoutSec,
+            });
+
+        if (res.status === 'mounted') {
+          cache?.invalidateAll();
+        }
+
+        const lines: string[] = [];
+        if (res.status === 'mounted') {
+          lines.push(
+            `[${res.endpoint}] Google Drive 已挂载至 ${res.mountPath}${res.alreadyMounted ? ' (已挂载复用)' : ''}${res.accountEmail ? ` (账号: ${res.accountEmail})` : ''}`
+          );
+          if (res.sampleEntries && res.sampleEntries.length > 0) {
+            lines.push(`MyDrive 目录预览: ${res.sampleEntries.join(', ')}`);
+          }
+        } else if (res.status === 'auth_required') {
+          lines.push(
+            `[${res.endpoint}] 首次挂载 Google Drive (${res.mountPath}) 需要浏览器授权：`
+          );
+          if (res.accountEmail) {
+            lines.push(
+              `⚠️ 请务必使用该实例所属的 Google 账号「${res.accountEmail}」打开链接并同意授权（切勿切换成其他 Google 账号）。`
+            );
+          }
+          if (res.retryable && res.error) {
+            lines.push(`上次校验提示: ${res.error}`);
+          }
+          if (res.authUrl) {
+            lines.push(`授权链接: ${res.authUrl}`);
+          }
+          if (res.authSessionId) {
+            lines.push(
+              `authSessionId: ${res.authSessionId} (有效期约 ${res.expiresInSec ?? 480}s)`
+            );
+            lines.push(
+              `用户同意授权后，请调用 colab_mount_drive({ endpoint: "${res.endpoint}", authSessionId: "${res.authSessionId}" }) 继续完成挂载；若取消请传 cancel: true。用户也可在 Sidecar 面板显卡卡片上直接点击「📁 挂载 Drive」。`
+            );
+          }
+        } else if (res.status === 'cancelled') {
+          lines.push(`[${res.endpoint || args.endpoint}] ${res.message}`);
+        } else {
+          lines.push(
+            `[${res.endpoint || args.endpoint}] Google Drive 挂载失败: ${res.error || res.message}`
+          );
+        }
+
+        const cleanText = scrubSecretsFromText(lines.join('\n'), secrets);
+        return {
+          content: [{ type: 'text', text: cleanText }],
+          structuredContent: res as unknown as Record<string, unknown>,
+        };
       } catch (err) {
         throw new Error(scrubSecretsFromText(err instanceof Error ? err.message : String(err), secrets));
       }

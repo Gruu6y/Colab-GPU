@@ -248,6 +248,122 @@ export interface KeepAlivePingResult {
   error?: string;
 }
 
+export interface DrivePropagationDryRunResult {
+  ok: boolean;
+  authorized: boolean;
+  xsrfToken?: string;
+  unauthorizedRedirectUri?: string;
+  status: number;
+  error?: string;
+}
+
+export interface DrivePropagationApplyResult {
+  ok: boolean;
+  status: number;
+  error?: string;
+}
+
+export function parsePropagationResponseJson(rawText: string): Record<string, unknown> {
+  const text = rawText || '';
+  const candidates: string[] = [stripXssi(text).trim()];
+  const firstNl = text.indexOf('\n');
+  if (firstNl >= 0) {
+    candidates.push(text.slice(firstNl + 1).trim());
+  }
+  const lastNl = text.lastIndexOf('\n');
+  if (lastNl >= 0 && lastNl !== firstNl) {
+    candidates.push(text.slice(lastNl + 1).trim());
+  }
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    try {
+      const parsed = JSON.parse(candidate);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // ignore non-JSON bodies such as HTML error pages
+    }
+  }
+  return {};
+}
+
+function isTrustedGoogleAuthHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return (
+    lower === 'accounts.google.com' ||
+    lower === 'colab.research.google.com' ||
+    lower.endsWith('.google.com')
+  );
+}
+
+export function sanitizeDriveAuthRedirectUri(
+  rawUri: string,
+  accountEmail?: string
+): string | null {
+  const trimmed = (rawUri || '').trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return null;
+    if (!isTrustedGoogleAuthHost(parsed.hostname)) return null;
+    const cleanEmail = (accountEmail || '').trim();
+    if (
+      parsed.hostname.toLowerCase() === 'accounts.google.com' &&
+      parsed.pathname.toLowerCase().includes('/oauth2/') &&
+      cleanEmail.includes('@') &&
+      !cleanEmail.includes(' ') &&
+      !parsed.searchParams.has('login_hint')
+    ) {
+      parsed.searchParams.set('login_hint', cleanEmail);
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+export function buildMultipartFileIdBody(fileId = 'empty.ipynb'): {
+  contentType: string;
+  body: string;
+} {
+  const boundary = `----AgyColabDrive${crypto.randomBytes(12).toString('hex')}`;
+  const body =
+    `--${boundary}\r\n` +
+    `Content-Disposition: form-data; name="file_id"\r\n\r\n` +
+    `${fileId}\r\n` +
+    `--${boundary}--\r\n`;
+  return {
+    contentType: `multipart/form-data; boundary=${boundary}`,
+    body,
+  };
+}
+
+function formatDrivePropagationError(
+  status: number,
+  data: Record<string, unknown>,
+  accountEmail?: string,
+  includeAccountHint = false
+): string {
+  const detailRaw =
+    typeof data.error === 'string' && data.error.trim()
+      ? data.error.trim()
+      : typeof data.message === 'string' && data.message.trim()
+        ? data.message.trim()
+        : '';
+  const detail = detailRaw ? ` (${scrubProxyCredentialsFromText(detailRaw.slice(0, 220))})` : '';
+  const base =
+    status > 0
+      ? `Google Drive 凭据传播失败 (HTTP ${status})${detail}`
+      : `Google Drive 凭据传播失败${detail}`;
+  if (includeAccountHint && (status === 400 || status === 403)) {
+    const cleanEmail = (accountEmail || '').trim();
+    const who = cleanEmail ? `「${cleanEmail}」` : '该卡所属 Google 账号';
+    return `${base}。若浏览器已登录多个 Google 账号，请确认已使用 ${who} 完成 Drive 授权（建议在无痕窗口打开链接）后重试。`;
+  }
+  return base;
+}
+
 function parseAcceleratorList(raw: unknown): string[] | undefined {
   if (!Array.isArray(raw)) return undefined;
   const set = new Set<string>();
@@ -640,10 +756,200 @@ export class ColabApiClient {
     }
   }
 
+  private async fetchDrivePropagationXsrfToken(
+    accountId: string,
+    endpoint: string,
+    signal?: AbortSignal
+  ): Promise<{ ok: true; token: string; status: number } | { ok: false; status: number; error: string }> {
+    const targetEndpoint = endpoint.trim();
+    const pathWithQuery =
+      `${TUN_ENDPOINT}/credentials-propagation/${encodeURIComponent(targetEndpoint)}` +
+      '?authtype=dfs_ephemeral&version=2&dryrun=true&propagate=true&record=false';
+    const res = await this.requestAssignRaw(accountId, pathWithQuery, {
+      method: 'GET',
+      timeoutMs: 15_000,
+      signal,
+    });
+    const data = parsePropagationResponseJson(res.text);
+    const token = typeof data.token === 'string' && data.token.trim() ? data.token.trim() : '';
+    if (!res.ok || !token) {
+      return {
+        ok: false,
+        status: res.status,
+        error: formatDrivePropagationError(res.status, data),
+      };
+    }
+    return { ok: true, token, status: res.status };
+  }
+
+  async probeDriveCredentialPropagation(
+    accountId: string,
+    endpoint: string,
+    options?: { accountEmail?: string; signal?: AbortSignal }
+  ): Promise<DrivePropagationDryRunResult> {
+    const targetEndpoint = endpoint.trim();
+    if (!targetEndpoint) {
+      return { ok: false, authorized: false, status: 400, error: 'endpoint 不能为空' };
+    }
+    try {
+      const xsrf = await this.fetchDrivePropagationXsrfToken(accountId, targetEndpoint, options?.signal);
+      if (!xsrf.ok) {
+        return {
+          ok: false,
+          authorized: false,
+          status: xsrf.status,
+          error: xsrf.error,
+        };
+      }
+
+      const multipart = buildMultipartFileIdBody('empty.ipynb');
+      const pathWithQuery =
+        `${TUN_ENDPOINT}/credentials-propagation/${encodeURIComponent(targetEndpoint)}` +
+        '?authtype=dfs_ephemeral&version=2&dryrun=true&propagate=true&record=false';
+      const postRes = await this.requestAssignRaw(accountId, pathWithQuery, {
+        method: 'POST',
+        headers: {
+          'x-goog-colab-token': xsrf.token,
+          'Content-Type': multipart.contentType,
+        },
+        body: multipart.body,
+        timeoutMs: 15_000,
+        signal: options?.signal,
+      });
+
+      const data = parsePropagationResponseJson(postRes.text);
+      if (postRes.ok && data.success === true) {
+        return {
+          ok: true,
+          authorized: true,
+          xsrfToken: xsrf.token,
+          status: postRes.status,
+        };
+      }
+
+      const rawRedirect =
+        typeof data.unauthorized_redirect_uri === 'string' ? data.unauthorized_redirect_uri.trim() : '';
+      if (rawRedirect) {
+        const safeUri = sanitizeDriveAuthRedirectUri(rawRedirect, options?.accountEmail);
+        if (!safeUri) {
+          return {
+            ok: false,
+            authorized: false,
+            status: postRes.status,
+            error: 'Google 返回了不受信任的 Drive 授权跳转地址，已拒绝打开。',
+          };
+        }
+        return {
+          ok: true,
+          authorized: false,
+          xsrfToken: xsrf.token,
+          unauthorizedRedirectUri: safeUri,
+          status: postRes.status,
+        };
+      }
+
+      return {
+        ok: false,
+        authorized: false,
+        status: postRes.status,
+        error: formatDrivePropagationError(postRes.status, data, options?.accountEmail, true),
+      };
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        authorized: false,
+        status: 0,
+        error: scrubProxyCredentialsFromText(rawMsg),
+      };
+    }
+  }
+
+  async applyDriveCredentialPropagation(
+    accountId: string,
+    endpoint: string,
+    options?: { xsrfToken?: string; accountEmail?: string; signal?: AbortSignal }
+  ): Promise<DrivePropagationApplyResult> {
+    const targetEndpoint = endpoint.trim();
+    if (!targetEndpoint) {
+      return { ok: false, status: 400, error: 'endpoint 不能为空' };
+    }
+    try {
+      let token = options?.xsrfToken?.trim() || '';
+      let usedCachedToken = Boolean(token);
+      if (!token) {
+        const xsrf = await this.fetchDrivePropagationXsrfToken(accountId, targetEndpoint, options?.signal);
+        if (!xsrf.ok) {
+          return { ok: false, status: xsrf.status, error: xsrf.error };
+        }
+        token = xsrf.token;
+        usedCachedToken = false;
+      }
+
+      const pathWithQuery =
+        `${TUN_ENDPOINT}/credentials-propagation/${encodeURIComponent(targetEndpoint)}` +
+        '?authtype=dfs_ephemeral&version=2&dryrun=false&propagate=true&record=false';
+
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const multipart = buildMultipartFileIdBody('empty.ipynb');
+        const postRes = await this.requestAssignRaw(accountId, pathWithQuery, {
+          method: 'POST',
+          headers: {
+            'x-goog-colab-token': token,
+            'Content-Type': multipart.contentType,
+          },
+          body: multipart.body,
+          timeoutMs: 20_000,
+          signal: options?.signal,
+        });
+
+        if (postRes.ok) {
+          return { ok: true, status: postRes.status };
+        }
+
+        // If a reused XSRF token expired while the user completed browser auth, fetch a fresh XSRF token once.
+        if (attempt === 0 && usedCachedToken && (postRes.status === 401 || postRes.status === 403)) {
+          const refreshed = await this.fetchDrivePropagationXsrfToken(
+            accountId,
+            targetEndpoint,
+            options?.signal
+          );
+          if (refreshed.ok) {
+            token = refreshed.token;
+            usedCachedToken = false;
+            continue;
+          }
+        }
+
+        const data = parsePropagationResponseJson(postRes.text);
+        return {
+          ok: false,
+          status: postRes.status,
+          error: formatDrivePropagationError(postRes.status, data, options?.accountEmail, true),
+        };
+      }
+
+      return { ok: false, status: 500, error: 'Google Drive 凭据传播失败' };
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        status: 0,
+        error: scrubProxyCredentialsFromText(rawMsg),
+      };
+    }
+  }
+
   private async requestAssignRaw(
     accountId: string,
     pathWithQuery: string,
-    options: { method: string; headers?: Record<string, string>; timeoutMs: number; signal?: AbortSignal }
+    options: {
+      method: string;
+      headers?: Record<string, string>;
+      body?: string;
+      timeoutMs: number;
+      signal?: AbortSignal;
+    }
   ): Promise<{ ok: boolean; status: number; text: string; retryAfterMs?: number | null }> {
     const config = await this.store.getConfig();
     const sep = pathWithQuery.includes('?') ? '&' : '?';
@@ -658,6 +964,7 @@ export class ColabApiClient {
         signal: options.signal,
         accountId,
         proxyConfig: config,
+        ...(options.body !== undefined ? { body: options.body } : {}),
         headers: {
           Authorization: `Bearer ${accessToken}`,
           Accept: 'application/json',

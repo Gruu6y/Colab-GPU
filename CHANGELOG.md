@@ -5,6 +5,42 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 本项目遵循语义化版本（SemVer）规范，记录各正式版本的新增功能、架构变更、安全加固与缺陷修复。
 
+## [1.3.3] - 2026-12-06
+
+### English Summary
+
+#### Added & Changed
+- **Native Google Drive Mounting via Colab `credentials-propagation` + `dfs_ephemeral` Hook (`#19`)**:
+  - Implemented `ColabApiClient.probeDriveCredentialPropagation` / `applyDriveCredentialPropagation` (`GET` XSRF token → `POST dryrun=true|false` with `multipart/form-data` `file_id=empty.ipynb`, one-time XSRF refresh retry on `401`/`403`, trusted Google OAuth redirect allowlist, and automatic `login_hint=<accountEmail>` injection for multi-account safety).
+  - Added `RuntimeExecutor.startDriveMount`, `confirmDriveMount`, `cancelDriveMount`, and `dispose`, intercepting Jupyter WebSocket `colab_request` (`authType: 'dfs_ephemeral'`) frames on the companion `shell` kernel and replying with `stdin` `input_reply (colab_reply)`.
+  - Supports zero-API fast-path when `/content/drive/MyDrive` is already mounted, zero-popup silent mounting whenever the owning Google account has already authorized Drive for Colab, and retryable HTTP `400`/`403` confirmation that preserves the live kernel WebSocket with scrubbed multi-account mismatch hints.
+  - Persists `driveMounted`, `driveMountPath`, and `driveMountedAt` inside domain-locked `runtime-sessions.json` and surfaces them across dashboard snapshots and `colab_status`.
+- **MCP Tools, Zero-Token CLI & Bilingual Sidecar UI (`app-tools.ts`, `agent-tools.ts`, `colab-run.ts`, `DriveMountModal.tsx`)**:
+  - Added model-visible `colab_mount_drive` (start / confirm / cancel in one tool) and 3 UI-only tools (`app_drive_mount_start`, `app_drive_mount_confirm`, `app_drive_mount_cancel` with `visibility: ['app']`).
+  - Added `dist/colab-run.mjs drive-mount --endpoint <ep> [--path </content/drive>] [--force] [--no-open] [--no-wait] [--task-id <id>] [--json]` with interactive browser launch, 400 retry loop, clean `Ctrl+C` kernel unblock, and Windows Node v24 graceful exit handling.
+  - Added `📁 Drive` mounted badge, `📁 Mount Drive` / `📁 Drive Ready` card action, and bilingual `DriveMountModal` with prominent owning-account email verification and `MyDrive` top-level directory preview.
+
+#### Fixed
+- **Model Hub Refresh Button Flicker (`#18`)**: Stabilized `ModelHubPage` callback references to eliminate render-loop refetches causing the refresh button to flicker continuously.
+- **Windows CLI Clean Exit (`colab-run.ts`)**: Deferred forced process exit briefly with an unref'd timer so closing `undici` WebSocket / HTTP handles finish cleanly without `UV_HANDLE_CLOSING` aborts on Windows Node v24.
+
+### 中文更新摘要
+
+#### 新增与优化
+- **原生 Google Drive 挂载（Colab `credentials-propagation` + `dfs_ephemeral` 拦截，`#19`）**：
+  - 在 `ColabApiClient` 新增 `probeDriveCredentialPropagation` 与 `applyDriveCredentialPropagation`（`GET` 获取 XSRF Token → `POST dryrun=true|false` 提交 `multipart/form-data` `file_id=empty.ipynb`，支持 `401`/`403` XSRF 单次刷新重试、Google 授权域名白名单校验及自动追加 `login_hint=<accountEmail>` 防多账号串号）。
+  - 在 `RuntimeExecutor` 新增 `startDriveMount` / `confirmDriveMount` / `cancelDriveMount` / `dispose`，在伴生 `shell` 内核拦截 Jupyter WebSocket `colab_request (dfs_ephemeral)` 并回传 `stdin` `colab_reply`。
+  - 支持已挂载快路径（0 次远端探测）、同一 Google 账号首次授权后后续开卡静默免弹窗挂载，以及 400/403 授权校验未通过时保留 WS 连接原地重试并输出脱敏账号核对提示。
+  - 在域锁保护的 `runtime-sessions.json` 中持久化 `driveMounted` / `driveMountPath` / `driveMountedAt`，并在仪表盘快照与 `colab_status` 摘要中实时展示。
+- **MCP 工具、零 Token CLI 与 Sidecar 交互弹窗**：
+  - 新增 Agent 可见工具 `colab_mount_drive` 与 3 个面板专属工具 `app_drive_mount_start` / `confirm` / `cancel`（严格保持 `visibility: ['app']`）。
+  - 新增 `dist/colab-run.mjs drive-mount` 子命令（支持交互自动打开浏览器、400 重试与 `Ctrl+C` 自动释放内核等待）。
+  - 在 Sidecar 显卡卡片新增 `📁 Drive` 挂载徽章、`📁 挂载 Drive` 按钮及中英双语 `DriveMountModal`（多账号防串号提示、一键打开/复制授权链接与 `MyDrive` 目录预览）。
+
+#### 问题修复
+- **Model Hub 刷新按钮闪烁（`#18`）**：修复 `ModelHubPage` 回调引用变化触发的渲染循环重复拉取。
+- **Windows CLI 优雅退出（`colab-run.ts`）**：修复 Windows Node v24 下 WebSocket 关闭后立即 `process.exit` 可能触发的 `UV_HANDLE_CLOSING` 异常退出。
+
 ## [1.3.2] - 2026-12-03
 
 ### English Summary

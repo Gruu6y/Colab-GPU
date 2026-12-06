@@ -6,6 +6,7 @@ import {
   type SettingsModalTab,
 } from './components/AuthProxyModal';
 import { ConfirmDialog } from './components/ConfirmDialog';
+import { DriveMountModal } from './components/DriveMountModal';
 import { ModelHubPage } from './components/ModelHubPage';
 import { RaceArena, type StartRaceInput } from './components/RaceArena';
 import { RuntimeCard } from './components/RuntimeCard';
@@ -26,6 +27,7 @@ import type {
   ActiveRaceState,
   AppPage,
   DashboardSnapshot,
+  DriveMountResult,
   GpuCandidateId,
   HubPublicSummary,
   PluginConfig,
@@ -206,6 +208,7 @@ export const App: React.FC = () => {
   const [raceBusy, setRaceBusy] = useState(false);
   const [accountActionBusyId, setAccountActionBusyId] = useState<string | null>(null);
   const [confirmRuntime, setConfirmRuntime] = useState<RuntimeView | null>(null);
+  const [driveMountRuntime, setDriveMountRuntime] = useState<RuntimeView | null>(null);
   const [modalState, setModalState] = useState<{
     open: boolean;
     tab: SettingsModalTab;
@@ -1734,6 +1737,7 @@ export const App: React.FC = () => {
                     onToggleKeepConfirmed={(ep, keep, mins) =>
                       void handleToggleKeepConfirmed(ep, keep, mins)
                     }
+                    onMountDrive={(target) => setDriveMountRuntime(target)}
                   />
                 ))}
               </div>
@@ -1832,6 +1836,45 @@ export const App: React.FC = () => {
         busy={stopBusy}
         onCancel={() => setConfirmRuntime(null)}
         onConfirm={(rt) => void handleConfirmStop(rt)}
+      />
+
+      <DriveMountModal
+        runtime={driveMountRuntime}
+        onClose={() => setDriveMountRuntime(null)}
+        onMounted={(res: DriveMountResult) => {
+          const mountedAt = new Date().toISOString();
+          setDashboard((prev) => ({
+            ...prev,
+            runtimes: prev.runtimes.map((rt) =>
+              rt.endpoint === res.endpoint
+                ? {
+                    ...rt,
+                    driveMounted: true,
+                    driveMountPath: res.mountPath,
+                    driveMountedAt: mountedAt,
+                  }
+                : rt
+            ),
+          }));
+          setDriveMountRuntime((prev) =>
+            prev && prev.endpoint === res.endpoint
+              ? {
+                  ...prev,
+                  driveMounted: true,
+                  driveMountPath: res.mountPath,
+                  driveMountedAt: mountedAt,
+                }
+              : prev
+          );
+          showToast(
+            isEn
+              ? `Google Drive mounted at ${res.mountPath}`
+              : `Google Drive 已挂载至 ${res.mountPath}`
+          );
+          if (hostConnected) {
+            void fetchLive({ silent: true, force: true });
+          }
+        }}
       />
 
       {toast && <div className="toast">{toast}</div>}

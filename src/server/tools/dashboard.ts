@@ -107,6 +107,9 @@ export interface RuntimeDashboardView {
   lastHeartbeatSecAgo?: number | null;
   lastHeartbeatAt?: string | null;
   keepAliveError?: string | null;
+  driveMounted?: boolean;
+  driveMountPath?: string | null;
+  driveMountedAt?: string | null;
 }
 
 export interface DashboardAlert {
@@ -207,10 +210,11 @@ export async function buildLiveDashboard(
   const serverBuildId = options?.serverBuildId ?? 'dev';
 
   const base = await activeCache.runCoalesced<Omit<LiveDashboardSnapshot, 'tasks'>>(force, async () => {
-    const [config, accountMetas, runningTasks] = await Promise.all([
+    const [config, accountMetas, runningTasks, runtimeSessions] = await Promise.all([
       store.getConfig(),
       store.listAccounts(),
       store.listTasks('running'),
+      store.listRuntimeSessions().catch(() => ({} as Record<string, { driveMounted?: boolean; driveMountPath?: string; driveMountedAt?: string }>)),
     ]);
 
     const rateLimitedIds = racer?.getRateLimitedAccounts();
@@ -330,6 +334,7 @@ export async function buildLiveDashboard(
               defaultKeepAlive: config.defaultKeepAlive,
             });
             const reservation = resolveActiveLeaseReservation(lease);
+            const rtSession = runtimeSessions[a.endpoint];
 
             return {
               endpoint: a.endpoint,
@@ -358,6 +363,13 @@ export async function buildLiveDashboard(
               snoozeUntil,
               keepConfirmed: Boolean(snoozeUntil),
               keepAliveEnabled,
+              ...(rtSession?.driveMounted
+                ? {
+                    driveMounted: true,
+                    driveMountPath: rtSession.driveMountPath || '/content/drive',
+                    driveMountedAt: rtSession.driveMountedAt || null,
+                  }
+                : {}),
             };
           })
         );
@@ -400,6 +412,7 @@ export async function buildLiveDashboard(
               Number.isFinite(snoozeTs) && snoozeTs > Date.now() ? lease!.snoozeUntil! : null;
             const isGhost = hasLocalLease ? false : rt.isGhost;
             const reservation = resolveActiveLeaseReservation(lease);
+            const rtSession = runtimeSessions[rt.endpoint];
             return {
               ...rt,
               isGhost,
@@ -415,6 +428,13 @@ export async function buildLiveDashboard(
                 leaseKeepAlive: lease?.keepAliveEnabled,
                 defaultKeepAlive: config.defaultKeepAlive,
               }),
+              ...(rtSession?.driveMounted
+                ? {
+                    driveMounted: true,
+                    driveMountPath: rtSession.driveMountPath || '/content/drive',
+                    driveMountedAt: rtSession.driveMountedAt || null,
+                  }
+                : {}),
               resources: rt.resources ? { ...rt.resources, stale: true } : null,
             };
           });

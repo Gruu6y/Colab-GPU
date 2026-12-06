@@ -12,6 +12,7 @@ import {
   globalProxyPool,
   LEGACY_DEFAULT_NODE_ID,
   normalizeProxyPoolNodes,
+  scrubSecretsFromText,
   validateProxyUrl,
   type ProxyNodeConfig,
 } from '../net/proxy-pool.js';
@@ -1300,6 +1301,109 @@ export function registerAppOnlyTools(
           hub: { ...hub, runtimeSyncs },
         } as unknown as Record<string, unknown>,
       };
+    }
+  );
+
+  registerAppTool(
+    server,
+    'app_drive_mount_start',
+    {
+      title: 'Start Native Google Drive Mount',
+      description:
+        'Start mounting the owning Google account\'s Google Drive onto a Colab runtime (UI-only). Returns mounted immediately if already mounted or previously authorized, or auth_required with a browser authorization link.',
+      inputSchema: {
+        endpoint: z.string().min(1),
+        mountPath: z.string().optional(),
+        forceRemount: z.boolean().optional(),
+        timeoutSec: z.number().int().min(15).max(300).optional(),
+      },
+      _meta: appMeta,
+    },
+    async (args) => {
+      if (!executor) {
+        throw new Error('RuntimeExecutor 尚未初始化。');
+      }
+      const secrets = await store.listHubSecretValues().catch(() => []);
+      try {
+        const res = await executor.startDriveMount(args.endpoint, {
+          mountPath: args.mountPath,
+          forceRemount: args.forceRemount,
+          timeoutSec: args.timeoutSec,
+        });
+        if (res.status === 'mounted') {
+          cache?.invalidateAll();
+        }
+        return {
+          content: [{ type: 'text', text: scrubSecretsFromText(res.message, secrets) }],
+          structuredContent: res as unknown as Record<string, unknown>,
+        };
+      } catch (err) {
+        throw new Error(scrubSecretsFromText(err instanceof Error ? err.message : String(err), secrets));
+      }
+    }
+  );
+
+  registerAppTool(
+    server,
+    'app_drive_mount_confirm',
+    {
+      title: 'Confirm Native Google Drive Mount Authorization',
+      description:
+        'Complete a pending Google Drive mount after the user approves the authorization URL in their browser (UI-only).',
+      inputSchema: {
+        authSessionId: z.string().min(1),
+        timeoutSec: z.number().int().min(15).max(300).optional(),
+      },
+      _meta: appMeta,
+    },
+    async (args) => {
+      if (!executor) {
+        throw new Error('RuntimeExecutor 尚未初始化。');
+      }
+      const secrets = await store.listHubSecretValues().catch(() => []);
+      try {
+        const res = await executor.confirmDriveMount(args.authSessionId, {
+          timeoutSec: args.timeoutSec,
+        });
+        if (res.status === 'mounted') {
+          cache?.invalidateAll();
+        }
+        return {
+          content: [{ type: 'text', text: scrubSecretsFromText(res.message, secrets) }],
+          structuredContent: res as unknown as Record<string, unknown>,
+        };
+      } catch (err) {
+        throw new Error(scrubSecretsFromText(err instanceof Error ? err.message : String(err), secrets));
+      }
+    }
+  );
+
+  registerAppTool(
+    server,
+    'app_drive_mount_cancel',
+    {
+      title: 'Cancel Pending Google Drive Mount',
+      description:
+        'Cancel a pending Google Drive mount authorization session and unblock the remote kernel (UI-only).',
+      inputSchema: {
+        authSessionId: z.string().min(1),
+      },
+      _meta: appMeta,
+    },
+    async (args) => {
+      if (!executor) {
+        throw new Error('RuntimeExecutor 尚未初始化。');
+      }
+      const secrets = await store.listHubSecretValues().catch(() => []);
+      try {
+        const res = await executor.cancelDriveMount(args.authSessionId);
+        return {
+          content: [{ type: 'text', text: scrubSecretsFromText(res.message, secrets) }],
+          structuredContent: res as unknown as Record<string, unknown>,
+        };
+      } catch (err) {
+        throw new Error(scrubSecretsFromText(err instanceof Error ? err.message : String(err), secrets));
+      }
     }
   );
 }

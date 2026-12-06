@@ -154,6 +154,139 @@ export interface SyncHfResult {
   error?: string;
 }
 
+export type DriveMountStatus = 'mounted' | 'auth_required' | 'failed' | 'cancelled';
+
+export interface DriveMountResult {
+  ok: boolean;
+  status: DriveMountStatus;
+  endpoint: string;
+  accountId: string;
+  accountEmail?: string;
+  mountPath: string;
+  alreadyMounted?: boolean;
+  myDriveExists?: boolean;
+  sampleEntries?: string[];
+  authSessionId?: string;
+  authUrl?: string;
+  expiresInSec?: number;
+  retryable?: boolean;
+  message: string;
+  stdout?: string;
+  stderr?: string;
+  error?: string;
+  durationMs: number;
+}
+
+interface PendingDriveMountSession {
+  id: string;
+  endpoint: string;
+  accountId: string;
+  accountEmail?: string;
+  mountPath: string;
+  kernelId: string;
+  ws: UndiciWebSocket;
+  xsrfToken?: string;
+  authUrl: string;
+  createdAtMs: number;
+  expiresAtMs: number;
+  confirming: boolean;
+  expiryTimer: ReturnType<typeof setTimeout> | null;
+  completionPromise: Promise<DriveMountResult>;
+  isSettled: () => boolean;
+  sendColabReply: () => void;
+  armCompletionTimeout: (timeoutSec: number) => void;
+  abortAndClose: (reasonMessage: string, interruptKernel?: boolean) => void;
+}
+
+const DRIVE_MOUNT_AUTH_TTL_MS = 8 * 60 * 1000;
+const DRIVE_MOUNT_DEFAULT_TIMEOUT_SEC = 120;
+const DRIVE_JSON_MARKER = '__AGY_DRIVE_JSON__:';
+
+export function validateDriveMountPath(rawPath?: string): string {
+  const input = (rawPath ?? '').trim();
+  if (!input) return '/content/drive';
+  if (/[\r\n\0]/.test(input)) {
+    throw new Error('Google Drive 挂载路径不能包含换行或控制字符');
+  }
+  const segments = input.replace(/\\/g, '/').split('/').filter(Boolean);
+  if (segments.some((seg) => seg === '..')) {
+    throw new Error('Google Drive 挂载路径不能包含 ".." 路径穿越段');
+  }
+  const normalized = normalizeRemoteLinuxPath(input, '/content/drive');
+  if (!normalized || normalized === '/') {
+    throw new Error('Google Drive 挂载路径不能为根目录 "/"，建议使用 /content/drive');
+  }
+  return normalized;
+}
+
+function buildDriveMountPythonCode(mountPath: string, forceRemount: boolean): string {
+  const cfgB64 = Buffer.from(
+    JSON.stringify({ mountPath, forceRemount }),
+    'utf8'
+  ).toString('base64');
+  return [
+    'import base64 as _b64, json as _json, os as _os',
+    `_cfg = _json.loads(_b64.b64decode(${JSON.stringify(cfgB64)}).decode("utf-8"))`,
+    '_mp = _cfg["mountPath"]',
+    '_force = bool(_cfg.get("forceRemount", False))',
+    '_mydrive = _os.path.join(_mp, "MyDrive")',
+    '_already = (not _force) and _os.path.isdir(_mydrive)',
+    'if not _already:',
+    '    from google.colab import drive as _colab_drive',
+    '    _colab_drive.mount(_mp, force_remount=_force)',
+    '_mounted = _os.path.isdir(_mydrive) or _os.path.ismount(_mp)',
+    '_sample = []',
+    'if _os.path.isdir(_mydrive):',
+    '    try:',
+    '        _sample = sorted(_os.listdir(_mydrive))[:8]',
+    '    except Exception:',
+    '        _sample = []',
+    '_res = {"mounted": _mounted, "mountPath": _mp, "alreadyMounted": _already, "myDriveExists": _os.path.isdir(_mydrive), "sampleEntries": _sample}',
+    `print(${JSON.stringify(DRIVE_JSON_MARKER)} + _b64.b64encode(_json.dumps(_res).encode("utf-8")).decode("ascii"))`,
+  ].join('\n');
+}
+
+function parseDriveMountMarker(stdout: string): {
+  parsed: {
+    mounted?: boolean;
+    mountPath?: string;
+    alreadyMounted?: boolean;
+    myDriveExists?: boolean;
+    sampleEntries?: string[];
+  } | null;
+  cleanedStdout: string;
+} {
+  const lines = stdout.split(/\r?\n/);
+  let parsed: {
+    mounted?: boolean;
+    mountPath?: string;
+    alreadyMounted?: boolean;
+    myDriveExists?: boolean;
+    sampleEntries?: string[];
+  } | null = null;
+  const kept: string[] = [];
+  for (const line of lines) {
+    const idx = line.indexOf(DRIVE_JSON_MARKER);
+    if (idx >= 0) {
+      const b64 = line.slice(idx + DRIVE_JSON_MARKER.length).trim();
+      try {
+        const obj = JSON.parse(Buffer.from(b64, 'base64').toString('utf8'));
+        if (obj && typeof obj === 'object') {
+          parsed = obj as typeof parsed;
+          continue;
+        }
+      } catch {
+        // leave unparseable marker line intact
+      }
+    }
+    kept.push(line);
+  }
+  return {
+    parsed,
+    cleanedStdout: kept.join('\n').trim(),
+  };
+}
+
 class HttpStatusError extends Error {
   readonly status: number;
   constructor(status: number, message: string) {
@@ -240,6 +373,7 @@ export class RuntimeExecutor {
   private readonly keepAlive?: KeepAliveManager;
   private readonly fetchFn?: HttpOptions['fetchFn'];
   private readonly webSocketCtor: typeof UndiciWebSocket;
+  private readonly pendingDriveMounts = new Map<string, PendingDriveMountSession>();
 
   constructor(
     store: PluginStore,
@@ -1758,5 +1892,736 @@ export class RuntimeExecutor {
         throw new Error(`删除 ${normalized} 失败 (HTTP ${resp.status}): ${resp.text.slice(0, 200)}`);
       }
     });
+  }
+
+  // ---- Native Google Drive Mount (Colab credentials-propagation + dfs_ephemeral WS hook) ----
+
+  dispose(): void {
+    for (const [id, pending] of Array.from(this.pendingDriveMounts.entries())) {
+      this.pendingDriveMounts.delete(id);
+      if (pending.expiryTimer) {
+        clearTimeout(pending.expiryTimer);
+        pending.expiryTimer = null;
+      }
+      pending.abortAndClose('服务正在关闭，已取消待确认的 Google Drive 挂载会话。', false);
+    }
+  }
+
+  private async cancelPendingDriveMountsForEndpoint(endpoint: string): Promise<void> {
+    const cleanEndpoint = endpoint.trim();
+    const matches = Array.from(this.pendingDriveMounts.values()).filter(
+      (p) => p.endpoint === cleanEndpoint
+    );
+    for (const pending of matches) {
+      await this.cancelDriveMount(pending.id);
+    }
+  }
+
+  async startDriveMount(
+    endpoint: string,
+    opts?: {
+      mountPath?: string;
+      forceRemount?: boolean;
+      timeoutSec?: number;
+    }
+  ): Promise<DriveMountResult> {
+    const cleanEndpoint = endpoint.trim();
+    if (!cleanEndpoint) {
+      throw new Error('endpoint 不能为空');
+    }
+    const mountPath = validateDriveMountPath(opts?.mountPath);
+    const forceRemount = Boolean(opts?.forceRemount);
+    const timeoutSec = clampTimeoutSec(opts?.timeoutSec ?? DRIVE_MOUNT_DEFAULT_TIMEOUT_SEC);
+    const startedMs = Date.now();
+
+    await this.cancelPendingDriveMountsForEndpoint(cleanEndpoint);
+
+    const kernelId = await this.ensureKernel(cleanEndpoint, 'shell');
+    const code = buildDriveMountPythonCode(mountPath, forceRemount);
+
+    return this.withAuthRetry(cleanEndpoint, async (target) => {
+      const accountMeta = await this.store.getAccountMeta(target.accountId).catch(() => null);
+      const accountEmail =
+        accountMeta?.email && accountMeta.email.includes('@') && !accountMeta.email.includes(' ')
+          ? accountMeta.email.trim()
+          : undefined;
+      const proxyConfig = await this.store.getConfig();
+      const proxySel = selectProxyDispatcher(proxyConfig, target.accountId);
+      const sessionId = crypto.randomUUID();
+      const msgId = crypto.randomUUID();
+      const baseSecrets = await this.getSecretsForScrub([target.proxyToken]);
+
+      const urlObj = new URL(target.proxyUrl.replace(/\/+$/, ''));
+      urlObj.protocol = urlObj.protocol === 'http:' ? 'ws:' : 'wss:';
+      const basePath = urlObj.pathname.replace(/\/+$/, '');
+      urlObj.pathname = `${basePath}/api/kernels/${encodeURIComponent(kernelId)}/channels`;
+      urlObj.searchParams.set('session_id', sessionId);
+
+      const stdoutChunks: string[] = [];
+      const stderrChunks: string[] = [];
+      const extraSecrets: string[] = [];
+      const handledColabMsgIds = new Set<string>();
+      let errorName: string | undefined;
+      let errorValue: string | undefined;
+      let propagationError: string | undefined;
+      let gotReply = false;
+      let gotIdle = false;
+      let opened = false;
+      let completionSettled = false;
+      let initialSettled = false;
+      let pendingAuthSessionId: string | null = null;
+      let ws: UndiciWebSocket | null = null;
+      let execTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
+      let idleGraceTimer: ReturnType<typeof setTimeout> | null = null;
+
+      let resolveInitial!: (res: DriveMountResult) => void;
+      let rejectInitial!: (err: Error) => void;
+      const initialPromise = new Promise<DriveMountResult>((resolve, reject) => {
+        resolveInitial = resolve;
+        rejectInitial = reject;
+      });
+
+      let resolveCompletion!: (res: DriveMountResult) => void;
+      const completionPromise = new Promise<DriveMountResult>((resolve) => {
+        resolveCompletion = resolve;
+      });
+
+      const getAllSecrets = () => [...baseSecrets, ...extraSecrets].filter(Boolean);
+
+      const clearExecTimers = () => {
+        if (execTimeoutTimer) {
+          clearTimeout(execTimeoutTimer);
+          execTimeoutTimer = null;
+        }
+        if (idleGraceTimer) {
+          clearTimeout(idleGraceTimer);
+          idleGraceTimer = null;
+        }
+      };
+
+      const closeWs = () => {
+        if (!ws) return;
+        try {
+          if (ws.readyState === UndiciWebSocket.OPEN || ws.readyState === UndiciWebSocket.CONNECTING) {
+            ws.close(1000, 'done');
+          }
+        } catch {
+          // ignore close errors
+        }
+      };
+
+      const sendColabReplyFrame = (
+        incomingHeader: Record<string, unknown> | undefined,
+        colabMsgId: unknown
+      ) => {
+        if (!ws || ws.readyState !== UndiciWebSocket.OPEN) return;
+        const reply = {
+          header: {
+            msg_id: crypto.randomUUID(),
+            msg_type: 'input_reply',
+            username: 'agy-colab',
+            session: sessionId,
+            date: new Date().toISOString(),
+            version: '5.3',
+          },
+          parent_header: incomingHeader ?? {},
+          metadata: {},
+          channel: 'stdin',
+          buffers: [],
+          content: {
+            value: {
+              type: 'colab_reply',
+              colab_msg_id: colabMsgId,
+            },
+          },
+        };
+        try {
+          ws.send(JSON.stringify(reply));
+        } catch {
+          // ignore send errors on closed socket
+        }
+      };
+
+      const finalizeExecution = async (
+        override?: Partial<DriveMountResult> & { status?: DriveMountStatus; ok?: boolean }
+      ) => {
+        if (completionSettled) return;
+        completionSettled = true;
+        clearExecTimers();
+        if (pendingAuthSessionId) {
+          const pending = this.pendingDriveMounts.get(pendingAuthSessionId);
+          if (pending) {
+            if (pending.expiryTimer) {
+              clearTimeout(pending.expiryTimer);
+              pending.expiryTimer = null;
+            }
+            this.pendingDriveMounts.delete(pendingAuthSessionId);
+          }
+          pendingAuthSessionId = null;
+        }
+        closeWs();
+
+        const secrets = getAllSecrets();
+        const rawStdout = scrubSecretsFromText(stdoutChunks.join(''), secrets);
+        const rawStderr = scrubSecretsFromText(stderrChunks.join(''), secrets);
+        const { parsed, cleanedStdout } = parseDriveMountMarker(rawStdout);
+
+        const durationMs = Date.now() - startedMs;
+        if (override) {
+          const cleanErr = override.error
+            ? scrubSecretsFromText(override.error, secrets)
+            : undefined;
+          const cleanMsg = scrubSecretsFromText(
+            override.message || cleanErr || 'Google Drive 挂载未完成',
+            secrets
+          );
+          const result: DriveMountResult = {
+            ok: Boolean(override.ok),
+            status: override.status ?? (override.ok ? 'mounted' : 'failed'),
+            endpoint: target.endpoint,
+            accountId: target.accountId,
+            ...(accountEmail ? { accountEmail } : {}),
+            mountPath,
+            ...(cleanedStdout ? { stdout: cleanedStdout } : {}),
+            ...(rawStderr ? { stderr: rawStderr } : {}),
+            ...(cleanErr ? { error: cleanErr } : {}),
+            message: cleanMsg,
+            durationMs,
+          };
+          resolveCompletion(result);
+          if (!initialSettled) {
+            initialSettled = true;
+            resolveInitial(result);
+          }
+          return;
+        }
+
+        const mountedOk =
+          !errorName &&
+          !propagationError &&
+          (parsed ? Boolean(parsed.mounted) : /mounted at/i.test(cleanedStdout));
+
+        if (mountedOk) {
+          const resolvedMountPath = parsed?.mountPath || mountPath;
+          const myDriveExists = parsed?.myDriveExists ?? true;
+          const alreadyMounted = Boolean(parsed?.alreadyMounted);
+          const sampleEntries = Array.isArray(parsed?.sampleEntries)
+            ? parsed!.sampleEntries.filter((x): x is string => typeof x === 'string').slice(0, 8)
+            : [];
+
+          await this.store
+            .upsertRuntimeSession(target.endpoint, {
+              accountId: target.accountId,
+              driveMounted: true,
+              driveMountPath: resolvedMountPath,
+              driveMountedAt: new Date().toISOString(),
+            })
+            .catch(() => {});
+
+          const result: DriveMountResult = {
+            ok: true,
+            status: 'mounted',
+            endpoint: target.endpoint,
+            accountId: target.accountId,
+            ...(accountEmail ? { accountEmail } : {}),
+            mountPath: resolvedMountPath,
+            alreadyMounted,
+            myDriveExists,
+            ...(sampleEntries.length > 0 ? { sampleEntries } : {}),
+            ...(cleanedStdout ? { stdout: cleanedStdout } : {}),
+            ...(rawStderr ? { stderr: rawStderr } : {}),
+            message: alreadyMounted
+              ? `Google Drive 已挂载在 ${resolvedMountPath}（复用现有挂载）`
+              : `Google Drive 已成功挂载至 ${resolvedMountPath}`,
+            durationMs,
+          };
+          resolveCompletion(result);
+          if (!initialSettled) {
+            initialSettled = true;
+            resolveInitial(result);
+          }
+          return;
+        }
+
+        const kernelErrText = errorName
+          ? `${errorName}${errorValue ? `: ${errorValue}` : ''}`
+          : '';
+        const combinedError = scrubSecretsFromText(
+          propagationError ||
+            kernelErrText ||
+            rawStderr ||
+            'Google Drive 挂载未能确认成功，请检查内核输出后重试。',
+          secrets
+        );
+        const result: DriveMountResult = {
+          ok: false,
+          status: 'failed',
+          endpoint: target.endpoint,
+          accountId: target.accountId,
+          ...(accountEmail ? { accountEmail } : {}),
+          mountPath,
+          ...(cleanedStdout ? { stdout: cleanedStdout } : {}),
+          ...(rawStderr ? { stderr: rawStderr } : {}),
+          error: combinedError,
+          message: combinedError,
+          durationMs,
+        };
+        resolveCompletion(result);
+        if (!initialSettled) {
+          initialSettled = true;
+          resolveInitial(result);
+        }
+      };
+
+      const failHandshakeOrSocket = (err: Error) => {
+        if (!opened) {
+          completionSettled = true;
+          clearExecTimers();
+          closeWs();
+          if (!initialSettled) {
+            initialSettled = true;
+            rejectInitial(err);
+          }
+          resolveCompletion({
+            ok: false,
+            status: 'failed',
+            endpoint: target.endpoint,
+            accountId: target.accountId,
+            ...(accountEmail ? { accountEmail } : {}),
+            mountPath,
+            error: err.message,
+            message: err.message,
+            durationMs: Date.now() - startedMs,
+          });
+          return;
+        }
+        void finalizeExecution({
+          ok: false,
+          status: 'failed',
+          error: err.message,
+          message: err.message,
+        });
+      };
+
+      const armExecTimeout = (sec: number) => {
+        if (execTimeoutTimer) clearTimeout(execTimeoutTimer);
+        execTimeoutTimer = setTimeout(() => {
+          void this.runtimeHttpRequest(
+            target,
+            `/api/kernels/${encodeURIComponent(kernelId)}/interrupt`,
+            { method: 'POST', timeoutMs: 5_000, proxyConfig }
+          ).catch(() => {});
+          void finalizeExecution({
+            ok: false,
+            status: 'failed',
+            error: `Google Drive 挂载超时 (${sec}s)`,
+            message: `Google Drive 挂载超时 (${sec}s)`,
+          });
+        }, sec * 1000);
+      };
+
+      const headers = this.buildRuntimeHeaders(target.proxyToken);
+      const WsCtor = this.webSocketCtor;
+      ws = new WsCtor(urlObj.toString(), {
+        headers,
+        ...(proxySel ? { dispatcher: proxySel.dispatcher } : {}),
+      });
+
+      armExecTimeout(timeoutSec);
+
+      ws.addEventListener('open', () => {
+        opened = true;
+        const frame = {
+          header: {
+            msg_id: msgId,
+            msg_type: 'execute_request',
+            username: 'agy-colab',
+            session: sessionId,
+            date: new Date().toISOString(),
+            version: '5.3',
+          },
+          parent_header: {},
+          metadata: {},
+          channel: 'shell',
+          buffers: [],
+          content: {
+            code,
+            silent: false,
+            store_history: false,
+            user_expressions: {},
+            allow_stdin: true,
+            stop_on_error: true,
+          },
+        };
+        try {
+          ws!.send(JSON.stringify(frame));
+        } catch (err) {
+          failHandshakeOrSocket(err instanceof Error ? err : new Error(String(err)));
+        }
+      });
+
+      ws.addEventListener('message', (event) => {
+        void (async () => {
+          const rawText = await decodeWsData(event.data);
+          let msg: {
+            msg_type?: string;
+            header?: Record<string, unknown> & { msg_type?: string };
+            parent_header?: { msg_id?: string };
+            metadata?: Record<string, unknown>;
+            content?: Record<string, unknown>;
+          };
+          try {
+            msg = JSON.parse(rawText);
+          } catch {
+            return;
+          }
+
+          const msgType = msg.msg_type || msg.header?.msg_type || '';
+          const content = msg.content || {};
+
+          // Intercept Colab DriveFS credential propagation requests before parent_header filtering
+          if (msgType === 'colab_request') {
+            const reqObj = content.request as Record<string, unknown> | undefined;
+            if (reqObj?.authType === 'dfs_ephemeral') {
+              const colabMsgId = msg.metadata?.colab_msg_id;
+              const dedupeKey = String(colabMsgId ?? 'dfs_ephemeral');
+              if (handledColabMsgIds.has(dedupeKey)) return;
+              handledColabMsgIds.add(dedupeKey);
+
+              const probe = await this.api.probeDriveCredentialPropagation(
+                target.accountId,
+                target.endpoint,
+                { accountEmail }
+              );
+              if (probe.xsrfToken) {
+                extraSecrets.push(probe.xsrfToken);
+              }
+
+              if (!probe.ok) {
+                propagationError = probe.error || 'Google Drive 凭据传播探测失败';
+                sendColabReplyFrame(msg.header, colabMsgId);
+                return;
+              }
+
+              if (probe.authorized) {
+                const applied = await this.api.applyDriveCredentialPropagation(
+                  target.accountId,
+                  target.endpoint,
+                  { xsrfToken: probe.xsrfToken, accountEmail }
+                );
+                if (!applied.ok) {
+                  propagationError = applied.error || 'Google Drive 凭据传播失败';
+                }
+                sendColabReplyFrame(msg.header, colabMsgId);
+                return;
+              }
+
+              if (probe.unauthorizedRedirectUri) {
+                if (completionSettled || !ws || ws.readyState !== UndiciWebSocket.OPEN) {
+                  return;
+                }
+                clearExecTimers();
+                const authSessionId = crypto.randomUUID();
+                const createdAtMs = Date.now();
+                const expiresAtMs = createdAtMs + DRIVE_MOUNT_AUTH_TTL_MS;
+                pendingAuthSessionId = authSessionId;
+
+                const abortAndClose = (reasonMessage: string, interruptKernel = false) => {
+                  sendColabReplyFrame(msg.header, colabMsgId);
+                  if (interruptKernel) {
+                    void this.runtimeHttpRequest(
+                      target,
+                      `/api/kernels/${encodeURIComponent(kernelId)}/interrupt`,
+                      { method: 'POST', timeoutMs: 5_000, proxyConfig }
+                    ).catch(() => {});
+                  }
+                  void finalizeExecution({
+                    ok: false,
+                    status: 'cancelled',
+                    message: reasonMessage,
+                    error: reasonMessage,
+                  });
+                };
+
+                const expiryTimer = setTimeout(() => {
+                  const existing = this.pendingDriveMounts.get(authSessionId);
+                  if (!existing) return;
+                  this.pendingDriveMounts.delete(authSessionId);
+                  existing.expiryTimer = null;
+                  abortAndClose('Google Drive 授权等待已超时（8 分钟），请重新发起挂载。', true);
+                }, DRIVE_MOUNT_AUTH_TTL_MS);
+                expiryTimer.unref?.();
+
+                this.pendingDriveMounts.set(authSessionId, {
+                  id: authSessionId,
+                  endpoint: target.endpoint,
+                  accountId: target.accountId,
+                  accountEmail,
+                  mountPath,
+                  kernelId,
+                  ws,
+                  xsrfToken: probe.xsrfToken,
+                  authUrl: probe.unauthorizedRedirectUri,
+                  createdAtMs,
+                  expiresAtMs,
+                  confirming: false,
+                  expiryTimer,
+                  completionPromise,
+                  isSettled: () => completionSettled,
+                  sendColabReply: () => sendColabReplyFrame(msg.header, colabMsgId),
+                  armCompletionTimeout: (sec: number) => armExecTimeout(sec),
+                  abortAndClose,
+                });
+
+                if (!initialSettled) {
+                  initialSettled = true;
+                  const acctHint = accountEmail
+                    ? `请务必使用「${accountEmail}」在浏览器完成 Google Drive 授权（多账号浏览器建议使用无痕窗口），然后点击确认继续挂载。`
+                    : '请在浏览器中打开授权链接并同意 Google Drive 访问，然后点击确认继续挂载。';
+                  resolveInitial({
+                    ok: true,
+                    status: 'auth_required',
+                    endpoint: target.endpoint,
+                    accountId: target.accountId,
+                    ...(accountEmail ? { accountEmail } : {}),
+                    mountPath,
+                    authSessionId,
+                    authUrl: probe.unauthorizedRedirectUri,
+                    expiresInSec: Math.round(DRIVE_MOUNT_AUTH_TTL_MS / 1000),
+                    message: acctHint,
+                    durationMs: Date.now() - startedMs,
+                  });
+                }
+                return;
+              }
+
+              propagationError = probe.error || '未能获取 Google Drive 授权跳转链接';
+              sendColabReplyFrame(msg.header, colabMsgId);
+              return;
+            }
+          }
+
+          if (msg.parent_header?.msg_id !== msgId) return;
+
+          if (msgType === 'stream') {
+            const name = String(content.name || 'stdout');
+            const txt = String(content.text || '');
+            if (name === 'stderr') stderrChunks.push(txt);
+            else stdoutChunks.push(txt);
+          } else if (msgType === 'error') {
+            errorName = typeof content.ename === 'string' ? content.ename : 'ExecutionError';
+            errorValue = typeof content.evalue === 'string' ? content.evalue : '';
+          } else if (msgType === 'execute_reply') {
+            gotReply = true;
+            if (content.status === 'error' && !errorName) {
+              errorName = typeof content.ename === 'string' ? content.ename : 'ExecutionError';
+              errorValue = typeof content.evalue === 'string' ? content.evalue : '';
+            }
+            if (gotIdle) {
+              void finalizeExecution();
+            } else if (!idleGraceTimer) {
+              idleGraceTimer = setTimeout(() => {
+                void finalizeExecution();
+              }, 180);
+            }
+          } else if (msgType === 'status') {
+            if (content.execution_state === 'idle') {
+              gotIdle = true;
+              if (gotReply) {
+                void finalizeExecution();
+              }
+            }
+          }
+        })();
+      });
+
+      ws.addEventListener('error', (event) => {
+        const anyEv = event as { message?: string; error?: unknown };
+        const raw =
+          (anyEv.error instanceof Error ? anyEv.error.message : anyEv.message) ||
+          'WebSocket 通道连接异常';
+        const cleanMsg = scrubSecretsFromText(raw, getAllSecrets());
+        if (!opened) {
+          failHandshakeOrSocket(new WsAuthError(cleanMsg));
+        } else if (!completionSettled) {
+          failHandshakeOrSocket(new Error(cleanMsg));
+        }
+      });
+
+      ws.addEventListener('close', (event) => {
+        if (completionSettled) return;
+        if (!opened) {
+          failHandshakeOrSocket(new WsAuthError(`WebSocket 握手关闭 (code=${event.code})`));
+        } else if (gotReply) {
+          void finalizeExecution();
+        } else {
+          failHandshakeOrSocket(new Error(`Jupyter Kernel 连接意外关闭 (code=${event.code})`));
+        }
+      });
+
+      return await initialPromise;
+    });
+  }
+
+  async confirmDriveMount(
+    authSessionId: string,
+    opts?: { timeoutSec?: number }
+  ): Promise<DriveMountResult> {
+    const cleanId = (authSessionId || '').trim();
+    const startedMs = Date.now();
+    const pending = this.pendingDriveMounts.get(cleanId);
+    if (!pending) {
+      return {
+        ok: false,
+        status: 'failed',
+        endpoint: '',
+        accountId: '',
+        mountPath: '/content/drive',
+        error: '挂载授权会话不存在或已过期，请重新发起 Google Drive 挂载。',
+        message: '挂载授权会话不存在或已过期，请重新发起 Google Drive 挂载。',
+        durationMs: Date.now() - startedMs,
+      };
+    }
+
+    if (pending.confirming) {
+      return {
+        ok: false,
+        status: 'auth_required',
+        retryable: true,
+        endpoint: pending.endpoint,
+        accountId: pending.accountId,
+        ...(pending.accountEmail ? { accountEmail: pending.accountEmail } : {}),
+        mountPath: pending.mountPath,
+        authSessionId: pending.id,
+        authUrl: pending.authUrl,
+        expiresInSec: Math.max(1, Math.round((pending.expiresAtMs - Date.now()) / 1000)),
+        error: '该挂载会话正在确认中，请稍候片刻。',
+        message: '该挂载会话正在确认中，请稍候片刻。',
+        durationMs: Date.now() - startedMs,
+      };
+    }
+
+    if (pending.isSettled() || pending.ws.readyState !== UndiciWebSocket.OPEN) {
+      this.pendingDriveMounts.delete(cleanId);
+      if (pending.expiryTimer) {
+        clearTimeout(pending.expiryTimer);
+        pending.expiryTimer = null;
+      }
+      return {
+        ok: false,
+        status: 'failed',
+        endpoint: pending.endpoint,
+        accountId: pending.accountId,
+        ...(pending.accountEmail ? { accountEmail: pending.accountEmail } : {}),
+        mountPath: pending.mountPath,
+        error: '等待浏览器授权期间内核连接已断开，请重新发起 Google Drive 挂载。',
+        message: '等待浏览器授权期间内核连接已断开，请重新发起 Google Drive 挂载。',
+        durationMs: Date.now() - startedMs,
+      };
+    }
+
+    pending.confirming = true;
+    try {
+      const applied = await this.api.applyDriveCredentialPropagation(
+        pending.accountId,
+        pending.endpoint,
+        {
+          xsrfToken: pending.xsrfToken,
+          accountEmail: pending.accountEmail,
+        }
+      );
+
+      if (!applied.ok) {
+        const canRetry =
+          (applied.status === 400 || applied.status === 403) &&
+          !pending.isSettled() &&
+          pending.ws.readyState === UndiciWebSocket.OPEN &&
+          Date.now() < pending.expiresAtMs;
+        if (canRetry) {
+          const msg =
+            applied.error ||
+            'Google Drive 授权校验未通过，请确认在浏览器中使用正确账号同意授权后再点确认。';
+          return {
+            ok: false,
+            status: 'auth_required',
+            retryable: true,
+            endpoint: pending.endpoint,
+            accountId: pending.accountId,
+            ...(pending.accountEmail ? { accountEmail: pending.accountEmail } : {}),
+            mountPath: pending.mountPath,
+            authSessionId: pending.id,
+            authUrl: pending.authUrl,
+            expiresInSec: Math.max(1, Math.round((pending.expiresAtMs - Date.now()) / 1000)),
+            error: msg,
+            message: msg,
+            durationMs: Date.now() - startedMs,
+          };
+        }
+
+        this.pendingDriveMounts.delete(cleanId);
+        if (pending.expiryTimer) {
+          clearTimeout(pending.expiryTimer);
+          pending.expiryTimer = null;
+        }
+        pending.abortAndClose(applied.error || 'Google Drive 凭据传播失败', false);
+        return {
+          ok: false,
+          status: 'failed',
+          endpoint: pending.endpoint,
+          accountId: pending.accountId,
+          ...(pending.accountEmail ? { accountEmail: pending.accountEmail } : {}),
+          mountPath: pending.mountPath,
+          error: applied.error || 'Google Drive 凭据传播失败',
+          message: applied.error || 'Google Drive 凭据传播失败',
+          durationMs: Date.now() - startedMs,
+        };
+      }
+
+      // Propagation succeeded — remove pending entry, unblock kernel, and wait for mount completion
+      this.pendingDriveMounts.delete(cleanId);
+      if (pending.expiryTimer) {
+        clearTimeout(pending.expiryTimer);
+        pending.expiryTimer = null;
+      }
+      pending.armCompletionTimeout(clampTimeoutSec(opts?.timeoutSec ?? DRIVE_MOUNT_DEFAULT_TIMEOUT_SEC));
+      pending.sendColabReply();
+      return await pending.completionPromise;
+    } finally {
+      pending.confirming = false;
+    }
+  }
+
+  async cancelDriveMount(authSessionId: string): Promise<DriveMountResult> {
+    const cleanId = (authSessionId || '').trim();
+    const startedMs = Date.now();
+    const pending = this.pendingDriveMounts.get(cleanId);
+    if (!pending) {
+      return {
+        ok: true,
+        status: 'cancelled',
+        endpoint: '',
+        accountId: '',
+        mountPath: '/content/drive',
+        message: 'Google Drive 挂载会话已取消或已结束。',
+        durationMs: Date.now() - startedMs,
+      };
+    }
+
+    this.pendingDriveMounts.delete(cleanId);
+    if (pending.expiryTimer) {
+      clearTimeout(pending.expiryTimer);
+      pending.expiryTimer = null;
+    }
+    pending.abortAndClose('已取消 Google Drive 挂载。', true);
+    return {
+      ok: true,
+      status: 'cancelled',
+      endpoint: pending.endpoint,
+      accountId: pending.accountId,
+      ...(pending.accountEmail ? { accountEmail: pending.accountEmail } : {}),
+      mountPath: pending.mountPath,
+      message: '已取消 Google Drive 挂载。',
+      durationMs: Date.now() - startedMs,
+    };
   }
 }

@@ -84,9 +84,10 @@ async function main(): Promise<void> {
   const cache = new DashboardCache();
   const keepAlive = new KeepAliveManager(store, api);
   const racer = new RaceManager(store, api, cache, { keepAlive });
+  const executor = new RuntimeExecutor(store, api, keepAlive);
   const updater = new PluginUpdater({
     pluginRoot: PLUGIN_ROOT,
-    currentVersion: resolveBootVersion('1.3.2'),
+    currentVersion: resolveBootVersion('1.3.3'),
     store,
     racer,
   });
@@ -96,6 +97,7 @@ async function main(): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
     try {
+      executor.dispose();
       keepAlive.stop();
       await racer.stopAndWait(8000);
     } catch (err) {
@@ -126,7 +128,7 @@ async function main(): Promise<void> {
   const server = new McpServer(
     {
       name: 'agy-colab',
-      version: '1.3.2',
+      version: '1.3.3',
     },
     {
       capabilities: {
@@ -158,8 +160,6 @@ async function main(): Promise<void> {
       ],
     })
   );
-
-  const executor = new RuntimeExecutor(store, api, keepAlive);
 
   registerAgentTools(server, APP_URI, store, auth, api, cache, racer, SERVER_BOOT_BUILD_ID, updater, keepAlive, {
     taskPingScriptPath: path.join(__dirname, 'task-ping.mjs'),
