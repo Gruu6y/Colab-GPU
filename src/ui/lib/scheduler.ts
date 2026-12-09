@@ -291,6 +291,8 @@ export function normalizeDashboardSnapshot(
   const rawDefaultKeepAlive = raw?.config?.defaultKeepAlive;
   const rawPersistentKeepAlive = raw?.config?.persistentKeepAlive;
   const rawKernelKeepAlive = raw?.config?.kernelKeepAlive;
+  const rawRaceNotifyDesktop = raw?.config?.raceNotifyDesktop;
+  const rawRaceNotifySound = raw?.config?.raceNotifySound;
   const config: PluginConfig = {
     ...fallbackConfig,
     ...(raw?.config || {}),
@@ -312,6 +314,18 @@ export function normalizeDashboardSnapshot(
         ? rawKernelKeepAlive
         : typeof fallbackConfig.kernelKeepAlive === 'boolean'
           ? fallbackConfig.kernelKeepAlive
+          : true,
+    raceNotifyDesktop:
+      typeof rawRaceNotifyDesktop === 'boolean'
+        ? rawRaceNotifyDesktop
+        : typeof fallbackConfig.raceNotifyDesktop === 'boolean'
+          ? fallbackConfig.raceNotifyDesktop
+          : true,
+    raceNotifySound:
+      typeof rawRaceNotifySound === 'boolean'
+        ? rawRaceNotifySound
+        : typeof fallbackConfig.raceNotifySound === 'boolean'
+          ? fallbackConfig.raceNotifySound
           : true,
     ...(rawProxyPool !== undefined ? { proxyPool: rawProxyPool } : {}),
     pollIntervalSec: normalizedPoll,

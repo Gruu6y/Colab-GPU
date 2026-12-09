@@ -1402,6 +1402,65 @@ button {
   color: var(--st-race);
 }
 
+.race-notify-pill,
+.race-notify-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-0);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  transition: border-color 0.12s, background-color 0.12s, color 0.12s, opacity 0.12s;
+}
+
+.race-notify-pill.compact {
+  height: 24px;
+  min-width: 26px;
+  padding: 0 6px;
+  font-size: 12px;
+}
+
+.race-notify-pill.active {
+  border-color: var(--st-race);
+  background: var(--st-race-bg);
+  color: var(--st-race);
+}
+
+.race-notify-pill.muted {
+  border-color: var(--border);
+  background: var(--bg-0);
+  color: var(--text-3);
+  opacity: 0.8;
+}
+
+.race-notify-pill:hover,
+.race-notify-btn:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  color: var(--text-1);
+  opacity: 1;
+}
+
+.race-notify-pill.active:hover {
+  border-color: var(--st-race);
+  color: var(--st-race);
+}
+
+.race-notify-btn {
+  background: var(--bg-1);
+}
+
+.race-notify-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 .vram-tier-btn:hover {
   border-color: var(--border-strong);
 }

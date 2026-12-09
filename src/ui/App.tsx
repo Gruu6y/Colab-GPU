@@ -14,6 +14,7 @@ import { StatusBeacon } from './components/StatusBeacon';
 import { TaskPipeline } from './components/TaskPipeline';
 import { useI18n } from './lib/i18n';
 import { EXPECTED_PROTOCOL_VERSION, mcpClient } from './lib/mcp-client';
+import { playWebAudioChime } from './lib/sound';
 import {
   classifyRuntimeUsage,
   createClientSyncTracker,
@@ -49,6 +50,8 @@ const DEFAULT_LIVE_CONFIG: PluginConfig = {
   defaultKeepAlive: true,
   persistentKeepAlive: true,
   kernelKeepAlive: true,
+  raceNotifyDesktop: true,
+  raceNotifySound: true,
   defaultStrategy: 'worry_free',
   defaultUrgency: 'normal',
 };
@@ -208,6 +211,7 @@ export const App: React.FC = () => {
   const [lastPollError, setLastPollError] = useState<string | null>(null);
   const [stopBusy, setStopBusy] = useState(false);
   const [raceBusy, setRaceBusy] = useState(false);
+  const [notifyTesting, setNotifyTesting] = useState(false);
   const [accountActionBusyId, setAccountActionBusyId] = useState<string | null>(null);
   const [confirmRuntime, setConfirmRuntime] = useState<RuntimeView | null>(null);
   const [driveMountRuntime, setDriveMountRuntime] = useState<RuntimeView | null>(null);
@@ -532,6 +536,9 @@ export const App: React.FC = () => {
     raceProgressRef.current = nextMap;
   }, [races]);
 
+  const raceNotifySoundRef = useRef<boolean>(true);
+  raceNotifySoundRef.current = dashboard.config?.raceNotifySound ?? true;
+
   useEffect(() => {
     if (!isLiveRaceRunning) return;
     let cancelled = false;
@@ -550,21 +557,36 @@ export const App: React.FC = () => {
         if (nextRaces) {
           let gained = false;
           let finishedAny = false;
+          let shouldChimeFallback = false;
           for (const nextRace of nextRaces) {
             const prev = raceProgressRef.current.get(nextRace.id);
             const prevWon = prev?.wonCount ?? 0;
             const wasActive =
               prev ? prev.status === 'running' || prev.status === 'cleaning' : true;
             const finished = nextRace.status !== 'running' && nextRace.status !== 'cleaning';
-            if (nextRace.wonCount > prevWon) gained = true;
+            const wonIncreased = nextRace.wonCount > prevWon;
+            if (wonIncreased) {
+              gained = true;
+              if (
+                raceNotifySoundRef.current &&
+                (nextRace.backendSoundWonCount ?? 0) < nextRace.wonCount
+              ) {
+                shouldChimeFallback = true;
+              }
+            }
             if (finished && wasActive) {
               finishedAny = true;
-              if (nextRace.status === 'completed') {
+              if (nextRace.status === 'completed' || wonIncreased) {
                 showToast(nextRace.statusMessage);
               }
+            } else if (wonIncreased) {
+              showToast(nextRace.statusMessage);
             }
           }
           setRaces(nextRaces);
+          if (shouldChimeFallback) {
+            void playWebAudioChime();
+          }
           if (gained || finishedAny) {
             void fetchLive({ silent: true });
           }
@@ -1198,6 +1220,144 @@ export const App: React.FC = () => {
     setRaces((prev) => (raceId ? prev.filter((r) => r.id !== raceId) : []));
   };
 
+  const handleToggleRaceNotify = async (patch: {
+    raceNotifyDesktop?: boolean;
+    raceNotifySound?: boolean;
+  }) => {
+    if (!hostConnected) {
+      showToast(
+        pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
+      );
+      return;
+    }
+
+    const prevConfig = dashboard.config;
+    const applyConfigPatch = (nextPatch: Partial<PluginConfig>) => {
+      setDashboard((prev) => ({
+        ...prev,
+        config: {
+          ...DEFAULT_LIVE_CONFIG,
+          ...prev.config,
+          ...nextPatch,
+        },
+      }));
+      if (lastLiveSnapRef.current) {
+        lastLiveSnapRef.current = {
+          ...lastLiveSnapRef.current,
+          config: {
+            ...DEFAULT_LIVE_CONFIG,
+            ...lastLiveSnapRef.current.config,
+            ...nextPatch,
+          },
+        };
+      }
+    };
+
+    applyConfigPatch(patch);
+    try {
+      const res = await mcpClient.callTool<{ config?: PluginConfig }>('app_set_config', patch);
+      if (res?.config) {
+        applyConfigPatch(res.config);
+      }
+    } catch (err) {
+      applyConfigPatch(prevConfig);
+      showToast(
+        pick(
+          `保存提醒设置失败: ${err instanceof Error ? err.message : String(err)}`,
+          `Failed to save alert preference: ${err instanceof Error ? err.message : String(err)}`
+        )
+      );
+      void fetchLive({ silent: true });
+    }
+  };
+
+  const handleTestRaceNotify = async () => {
+    if (notifyTesting) return;
+    const wantDesktop = dashboard.config?.raceNotifyDesktop ?? true;
+    const wantSound = dashboard.config?.raceNotifySound ?? true;
+    if (!wantDesktop && !wantSound) {
+      showToast(
+        pick(
+          '当前弹窗与提示音均已关闭，请先开启至少一项再试听',
+          'Both popup and sound alerts are muted — enable at least one to test'
+        )
+      );
+      return;
+    }
+    if (!hostConnected) {
+      showToast(
+        pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
+      );
+      return;
+    }
+
+    setNotifyTesting(true);
+    try {
+      const res = await mcpClient.callTool<{
+        desktopSent: boolean;
+        soundPlayed: boolean;
+        platform: string;
+      }>('app_test_race_notify', {
+        desktop: wantDesktop,
+        sound: wantSound,
+        locale: isEnRef.current ? 'en' : 'zh',
+      });
+      let webAudioPlayed = false;
+      if (wantSound && !res?.soundPlayed) {
+        webAudioPlayed = await playWebAudioChime();
+      }
+      const soundOk = wantSound ? Boolean(res?.soundPlayed || webAudioPlayed) : false;
+      const desktopOk = wantDesktop ? Boolean(res?.desktopSent) : false;
+
+      if (wantDesktop && wantSound) {
+        if (desktopOk && soundOk) {
+          showToast(
+            res?.soundPlayed
+              ? pick('已发送桌面弹窗并播放系统提示音', 'Desktop popup sent and system sound played')
+              : pick('已发送桌面弹窗并播放面板和弦提示音', 'Desktop popup sent and panel Web Audio chime played')
+          );
+        } else if (desktopOk || soundOk) {
+          showToast(
+            pick(
+              `测试完成：${desktopOk ? '弹窗已发送' : '弹窗未就绪'}，${soundOk ? '提示音已播放' : '提示音受限'}`,
+              `Test partial: popup ${desktopOk ? 'sent' : 'unavailable'}, sound ${soundOk ? 'played' : 'blocked'}`
+            )
+          );
+        } else {
+          showToast(
+            pick(
+              '未能触发系统弹窗与提示音，请检查系统通知权限或音频输出',
+              'Neither desktop popup nor sound could fire — check OS notification/audio permissions'
+            )
+          );
+        }
+      } else if (wantSound) {
+        showToast(
+          soundOk
+            ? res?.soundPlayed
+              ? pick('已播放系统提示音', 'System alert sound played')
+              : pick('已播放面板和弦提示音（Web Audio）', 'Panel Web Audio chime played')
+            : pick('提示音播放受浏览器静音策略限制', 'Sound playback blocked by browser autoplay policy')
+        );
+      } else {
+        showToast(
+          desktopOk
+            ? pick('已发送测试桌面弹窗', 'Test desktop popup sent')
+            : pick('未能发送系统桌面弹窗，请检查系统通知权限', 'Desktop popup unavailable — check OS notification settings')
+        );
+      }
+    } catch (err) {
+      showToast(
+        pick(
+          `测试通知失败: ${err instanceof Error ? err.message : String(err)}`,
+          `Test notification failed: ${err instanceof Error ? err.message : String(err)}`
+        )
+      );
+    } finally {
+      setNotifyTesting(false);
+    }
+  };
+
   const handleConfirmStop = async (rt: RuntimeView) => {
     if (!hostConnected) {
       showToast(
@@ -1609,6 +1769,12 @@ export const App: React.FC = () => {
         races={races}
         expanded={racerExpanded}
         busy={raceBusy}
+        notifyDesktop={dashboard.config?.raceNotifyDesktop ?? true}
+        notifySound={dashboard.config?.raceNotifySound ?? true}
+        notifyTesting={notifyTesting}
+        onToggleNotifyDesktop={(enabled) => void handleToggleRaceNotify({ raceNotifyDesktop: enabled })}
+        onToggleNotifySound={(enabled) => void handleToggleRaceNotify({ raceNotifySound: enabled })}
+        onTestNotify={() => void handleTestRaceNotify()}
         onClose={() => setRacerExpanded(false)}
         onStartRace={(input) => void handleStartRace(input)}
         onStopRace={(raceId) => void handleStopRace(raceId)}

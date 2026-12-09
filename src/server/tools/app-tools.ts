@@ -5,6 +5,7 @@ import type { ColabApiClient, ListedAssignment } from '../colab/api.js';
 import type { AuthManager } from '../colab/auth.js';
 import type { KeepAliveManager } from '../colab/keepalive.js';
 import { stopKeepAliveDaemon } from '../colab/keepalive-daemon.js';
+import { createRaceNotifier, type RaceNotifier } from '../colab/notifier.js';
 import { verifyHfToken, type VerifyHfTokenResult } from '../colab/hub.js';
 import type { RaceJobSnapshot, RaceManager } from '../colab/racer.js';
 import type { RuntimeExecutor } from '../colab/runtime-exec.js';
@@ -75,7 +76,8 @@ export function registerAppOnlyTools(
   serverBuildId?: string,
   updater?: PluginUpdater,
   keepAlive?: KeepAliveManager,
-  executor?: RuntimeExecutor
+  executor?: RuntimeExecutor,
+  notifier?: RaceNotifier
 ): void {
   const appMeta = {
     ui: {
@@ -162,6 +164,8 @@ export function registerAppOnlyTools(
         kernelKeepAlive: z.boolean().optional(),
         defaultStrategy: z.enum(['worry_free', 'economy']).optional(),
         defaultUrgency: z.enum(['urgent', 'normal', 'relaxed']).optional(),
+        raceNotifyDesktop: z.boolean().optional(),
+        raceNotifySound: z.boolean().optional(),
       },
       _meta: appMeta,
     },
@@ -1418,6 +1422,47 @@ export function registerAppOnlyTools(
       } catch (err) {
         throw new Error(scrubSecretsFromText(err instanceof Error ? err.message : String(err), secrets));
       }
+    }
+  );
+
+  registerAppTool(
+    server,
+    'app_test_race_notify',
+    {
+      title: 'Test Race Completion Notification',
+      description: 'Trigger a test OS desktop popup and chime alert for background GPU race completion (UI-only).',
+      inputSchema: {
+        desktop: z.boolean().optional(),
+        sound: z.boolean().optional(),
+        locale: z.enum(['zh', 'en']).optional(),
+      },
+      _meta: appMeta,
+    },
+    async (args) => {
+      const cfg = await store.getConfig();
+      const desktop = args.desktop ?? cfg.raceNotifyDesktop;
+      const sound = args.sound ?? cfg.raceNotifySound;
+      const isEn = args.locale === 'en';
+      const activeNotifier = notifier ?? createRaceNotifier();
+      const result = await activeNotifier.notify({
+        title: isEn ? 'Colab GPU · Alert Test' : 'Colab GPU · 抢卡提醒测试',
+        body: isEn
+          ? 'GPU claimed alert popup and chime are working!'
+          : '后台抢到显卡后将以此弹窗与和弦提示音提醒您！',
+        desktop,
+        sound,
+      });
+      const text = isEn
+        ? `Alert test (${result.platform}): desktop=${result.desktopSent ? 'sent' : 'skipped'}, sound=${result.soundPlayed ? 'played' : 'skipped'}`
+        : `抢卡提醒测试 (${result.platform})：桌面弹窗=${result.desktopSent ? '已发送' : '未发送'}，提示音=${result.soundPlayed ? '已播放' : '未播放'}`;
+      return {
+        content: [{ type: 'text', text }],
+        structuredContent: {
+          desktopSent: result.desktopSent,
+          soundPlayed: result.soundPlayed,
+          platform: result.platform,
+        } as unknown as Record<string, unknown>,
+      };
     }
   );
 }

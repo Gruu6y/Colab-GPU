@@ -7,6 +7,10 @@ import type { AuthManager } from './auth.js';
 const COLAB_DOMAIN = 'https://colab.research.google.com';
 const TUN_ENDPOINT = '/tun/m';
 
+export const ASSIGN_GET_TIMEOUT_MS = 15_000;
+export const ASSIGN_POST_TIMEOUT_MS = 45_000;
+export const ASSIGN_RECONNECT_GET_TIMEOUT_MS = 10_000;
+
 export type GpuAccelerator = 'T4' | 'L4' | 'A100' | 'H100' | 'G4';
 
 export interface AssignRequestOptions {
@@ -41,6 +45,7 @@ export type AssignResult =
       message: string;
       retryAfterMs?: number | null;
       ambiguousPost?: boolean;
+      pendingNotebookHash?: string;
     };
 
 export function uuidToWebSafeBase64(uuid: string): string {
@@ -501,7 +506,8 @@ export class ColabApiClient {
   }
 
   async assignGpu(accountId: string, opts: AssignRequestOptions): Promise<AssignResult> {
-    const nbh = uuidToWebSafeBase64(opts.notebookHash || crypto.randomUUID());
+    const rawNotebookHash = opts.notebookHash || crypto.randomUUID();
+    const nbh = uuidToWebSafeBase64(rawNotebookHash);
     const useHm = resolveHighMemParam(opts.accelerator, opts.highMem);
     const machineShape: 'High-RAM' | 'Standard' = useHm ? 'High-RAM' : 'Standard';
     const assignPath = `${TUN_ENDPOINT}/assign?nbh=${encodeURIComponent(nbh)}&variant=GPU&accelerator=${encodeURIComponent(opts.accelerator)}${useHm ? '&shape=hm' : ''}`;
@@ -511,7 +517,7 @@ export class ColabApiClient {
     try {
       const getRes = await this.requestAssignRaw(accountId, assignPath, {
         method: 'GET',
-        timeoutMs: 15000,
+        timeoutMs: ASSIGN_GET_TIMEOUT_MS,
         signal: opts.signal,
       });
       if (!getRes.ok) {
@@ -583,7 +589,9 @@ export class ColabApiClient {
       const postRes = await this.requestAssignRaw(accountId, assignPath, {
         method: 'POST',
         headers: { 'X-Goog-Colab-Token': xsrfToken },
-        timeoutMs: 25000,
+        timeoutMs: ASSIGN_POST_TIMEOUT_MS,
+        allowFailover: false,
+        recordTimeoutAsNodeFailure: false,
       });
       if (!postRes.ok) {
         return {
@@ -640,7 +648,8 @@ export class ColabApiClient {
           message: '已取消',
         };
       }
-      const msg = err instanceof Error ? err.message : String(err);
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const msg = scrubProxyCredentialsFromText(rawMsg);
       const lower = msg.toLowerCase();
       if (
         lower.includes('invalid_grant') ||
@@ -659,6 +668,41 @@ export class ColabApiClient {
           message: msg,
         };
       }
+      if (postStarted && getSucceeded && !opts.signal?.aborted) {
+        try {
+          const probeRes = await this.requestAssignRaw(accountId, assignPath, {
+            method: 'GET',
+            timeoutMs: ASSIGN_RECONNECT_GET_TIMEOUT_MS,
+            signal: opts.signal,
+          });
+          if (probeRes.ok) {
+            const parsedProbe = parseAssignResponseJson(probeRes.text, probeRes.status);
+            if (parsedProbe.ok) {
+              const probeData = parsedProbe.data;
+              const probeProxy = probeData.runtimeProxyInfo as RuntimeProxyInfo | undefined;
+              if (typeof probeData.endpoint === 'string' && probeData.endpoint && probeProxy?.url) {
+                return {
+                  ok: true,
+                  endpoint: String(probeData.endpoint),
+                  accelerator: String(probeData.accelerator || opts.accelerator),
+                  machineShape,
+                  runtimeProxyInfo: probeProxy,
+                };
+              }
+            }
+          }
+        } catch {
+          // Ignore probe errors and fall through to aborted / timeout / network error handling
+        }
+        if (opts.signal?.aborted) {
+          return {
+            ok: false,
+            code: 'ERROR',
+            status: 0,
+            message: '已取消',
+          };
+        }
+      }
       if (
         postStarted &&
         getSucceeded &&
@@ -675,6 +719,7 @@ export class ColabApiClient {
           status: 0,
           message: msg,
           ambiguousPost: true,
+          pendingNotebookHash: rawNotebookHash,
         };
       }
       return {
@@ -683,6 +728,7 @@ export class ColabApiClient {
         status: 0,
         message: msg,
         ambiguousPost: postStarted,
+        ...(postStarted ? { pendingNotebookHash: rawNotebookHash } : {}),
       };
     }
   }
@@ -949,6 +995,8 @@ export class ColabApiClient {
       body?: string;
       timeoutMs: number;
       signal?: AbortSignal;
+      allowFailover?: boolean;
+      recordTimeoutAsNodeFailure?: boolean;
     }
   ): Promise<{ ok: boolean; status: number; text: string; retryAfterMs?: number | null }> {
     const config = await this.store.getConfig();
@@ -964,6 +1012,10 @@ export class ColabApiClient {
         signal: options.signal,
         accountId,
         proxyConfig: config,
+        ...(options.allowFailover !== undefined ? { allowFailover: options.allowFailover } : {}),
+        ...(options.recordTimeoutAsNodeFailure !== undefined
+          ? { recordTimeoutAsNodeFailure: options.recordTimeoutAsNodeFailure }
+          : {}),
         ...(options.body !== undefined ? { body: options.body } : {}),
         headers: {
           Authorization: `Bearer ${accessToken}`,

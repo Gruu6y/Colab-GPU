@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import type { ColabApiClient, GpuAccelerator } from './api.js';
 import type { KeepAliveManager } from './keepalive.js';
+import type { RaceNotifier } from './notifier.js';
 import { fetchRuntimeResources } from './runtime.js';
 import type { DashboardCache } from '../state/dashboard-cache.js';
 import { scrubProxyCredentialsFromText } from '../net/proxy-pool.js';
@@ -62,6 +63,7 @@ export interface RaceJobSnapshot {
   remote?: boolean;
   accountIds?: string[];
   accountLabels?: string[];
+  backendSoundWonCount?: number;
 }
 
 export interface PersistedActiveRaceRecord {
@@ -131,6 +133,8 @@ export interface RaceManagerOptions {
   leaseTtlMs?: number;
   stopPollIntervalMs?: number;
   reservationTtlMs?: number;
+  notifier?: RaceNotifier;
+  notifyDebounceMs?: number;
 }
 
 export const RACE_GPU_SPECS: Record<RaceGpuSpecId, RaceGpuSpec> = {
@@ -426,6 +430,8 @@ export class RaceManager {
   private readonly leaseTtlMs: number;
   private readonly stopPollIntervalMs: number;
   private readonly reservationTtlMs: number;
+  private readonly notifier?: RaceNotifier;
+  private readonly notifyDebounceMs: number;
 
   private readonly instanceId = crypto.randomUUID();
   private readonly localJobs = new Map<string, LocalRaceJob>();
@@ -469,6 +475,8 @@ export class RaceManager {
     this.leaseTtlMs = Math.max(500, options.leaseTtlMs ?? 15000);
     this.stopPollIntervalMs = Math.max(50, options.stopPollIntervalMs ?? 500);
     this.reservationTtlMs = Math.max(1000, options.reservationTtlMs ?? 120_000);
+    this.notifier = options.notifier;
+    this.notifyDebounceMs = Math.max(0, options.notifyDebounceMs ?? 3000);
   }
 
   private readPersistedStateSync(): PersistedRaceState {
@@ -1640,6 +1648,58 @@ export class RaceManager {
     let cleanupListFailedCount = 0;
     const allAccountsHaveActiveGpu = accounts.every((a) => a.activeCount > 0);
     let persistChain: Promise<void> = Promise.resolve();
+    let lastNotifiedWonCount = 0;
+    let notifyTimer: ReturnType<typeof setTimeout> | null = null;
+    let notifyInFlight: Promise<void> = Promise.resolve();
+
+    const formatCardDesc = (c: WonCardSummary): string =>
+      `${c.accelerator}${c.vramGb ? ` ${c.vramGb}G` : ''}`;
+
+    const flushWonNotification = async (): Promise<void> => {
+      const latestCfg = await this.store.getConfig().catch(() => config);
+      const wantDesktop = latestCfg.raceNotifyDesktop ?? true;
+      const wantSound = latestCfg.raceNotifySound ?? true;
+      const newCards = job.snapshot.wonCards.slice(lastNotifiedWonCount);
+      lastNotifiedWonCount = job.snapshot.wonCards.length;
+      if (newCards.length === 0 || !this.notifier || (!wantDesktop && !wantSound)) {
+        return;
+      }
+
+      let title: string;
+      let body: string;
+      if (newCards.length === 1 && targetCount === 1) {
+        const c = newCards[0];
+        title = 'Colab GPU · 抢卡成功';
+        body = `已抢到 ${formatCardDesc(c)} (${c.accountLabel}) · 待用卡已就绪`;
+      } else {
+        title =
+          job.snapshot.wonCount >= targetCount
+            ? 'Colab GPU · 已抢齐目标显卡'
+            : 'Colab GPU · 新显卡已到位';
+        const cardList = newCards
+          .map((c) => `${formatCardDesc(c)}·${c.accountLabel}`)
+          .join(', ');
+        body = `已到位 ${job.snapshot.wonCount}/${targetCount} 张 (${cardList})`;
+      }
+
+      try {
+        const res = await this.notifier.notify({
+          title: scrubProxyCredentialsFromText(title),
+          body: scrubProxyCredentialsFromText(body),
+          desktop: wantDesktop,
+          sound: wantSound,
+        });
+        if (res.soundPlayed) {
+          job.snapshot.backendSoundWonCount = Math.max(
+            job.snapshot.backendSoundWonCount ?? 0,
+            lastNotifiedWonCount
+          );
+          void this.pushJobSnapshotMilestone(job).catch(() => {});
+        }
+      } catch {
+        // notification errors must never interrupt race execution
+      }
+    };
 
     const wallTimer = setTimeout(() => {
       timedOut = true;
@@ -1709,6 +1769,7 @@ export class RaceManager {
       const sem = semaphores.get(accountId)!;
       const pacer = pacers.get(accountId)!;
       const priority = Math.max(0, PRIORITY_ORDER.indexOf(spec.id));
+      let pendingNotebookHash: string | undefined;
 
       const stagger =
         workerIndex === 0 && this.launchStaggerMaxMs === 0
@@ -1752,6 +1813,7 @@ export class RaceManager {
           result = await this.api.assignGpu(accountId, {
             accelerator: spec.accelerator,
             highMem: spec.highMem,
+            ...(pendingNotebookHash ? { notebookHash: pendingNotebookHash } : {}),
             signal,
           });
         } finally {
@@ -1759,6 +1821,14 @@ export class RaceManager {
         }
 
         if (!result.ok) {
+          if (
+            (result.code === 'UPSTREAM_TIMEOUT' || result.code === 'NETWORK_ERROR') &&
+            result.pendingNotebookHash
+          ) {
+            pendingNotebookHash = result.pendingNotebookHash;
+          } else {
+            pendingNotebookHash = undefined;
+          }
           if (
             (result.code === 'NETWORK_ERROR' || result.code === 'UPSTREAM_TIMEOUT') &&
             result.ambiguousPost !== false
@@ -1906,6 +1976,7 @@ export class RaceManager {
         }
 
         // Allocation succeeded
+        pendingNotebookHash = undefined;
         this.rateLimited412Until.delete(accountId);
         lane429Streak.set(laneKey, 0);
         laneLast429At.delete(laneKey);
@@ -2086,6 +2157,22 @@ export class RaceManager {
         this.cache?.invalidateAll();
         await this.pushJobSnapshotMilestone(job);
 
+        if (this.notifier) {
+          if (job.snapshot.wonCount >= targetCount) {
+            if (notifyTimer !== null) {
+              clearTimeout(notifyTimer);
+              notifyTimer = null;
+            }
+            notifyInFlight = notifyInFlight.then(() => flushWonNotification());
+          } else if (notifyTimer === null) {
+            notifyTimer = setTimeout(() => {
+              notifyTimer = null;
+              notifyInFlight = notifyInFlight.then(() => flushWonNotification());
+            }, this.notifyDebounceMs);
+            notifyTimer.unref?.();
+          }
+        }
+
         if (this.autoMountDriveFn) {
           const latestMeta = (await this.store.getAccountMeta(accountId).catch(() => null)) ?? acct.meta;
           if (latestMeta.autoMountDrive) {
@@ -2123,6 +2210,23 @@ export class RaceManager {
       await persistChain;
     } finally {
       clearTimeout(wallTimer);
+      if (notifyTimer !== null) {
+        clearTimeout(notifyTimer);
+        notifyTimer = null;
+      }
+    }
+
+    if (this.notifier && job.snapshot.wonCards.length > lastNotifiedWonCount) {
+      notifyInFlight = notifyInFlight.then(() => flushWonNotification());
+    }
+    if (this.notifier && job.snapshot.wonCards.length > 0) {
+      await Promise.race([
+        notifyInFlight,
+        new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, 800);
+          t.unref?.();
+        }),
+      ]);
     }
 
     // Double-pass orphan cleanup across all touched accounts (with anti-friendly-fire guards)
