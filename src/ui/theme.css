@@ -1693,6 +1693,10 @@ button {
   color: var(--text-3);
 }
 
+.task-eta-pill.auto:not(.overdue) {
+  border-color: color-mix(in srgb, var(--st-ok, #16a34a) 35%, var(--border));
+}
+
 .task-time {
   font-size: 11px;
   color: var(--text-3);

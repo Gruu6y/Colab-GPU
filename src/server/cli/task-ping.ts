@@ -208,7 +208,11 @@ export async function runTaskPing(argv: string[]): Promise<{ help?: boolean; tas
   if (parsed.json) {
     return { task, output: JSON.stringify(task) };
   }
-  const etaPart = task.estimatedMinutes ? ` | ~${task.estimatedMinutes}m` : '';
+  const etaPart = task.autoEta
+    ? ` | ~${task.autoEta.remainingMinutes}m left (auto:${task.autoEta.source})`
+    : task.estimatedMinutes
+      ? ` | ~${task.estimatedMinutes}m`
+      : '';
   const textPart = task.statusText ? ` | ${task.statusText}` : '';
   return {
     task,

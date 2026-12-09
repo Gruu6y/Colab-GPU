@@ -89,17 +89,83 @@ function formatDurationMinutes(
   return m > 0 ? `${h}h ${m}m` : `${h}h`;
 }
 
+function etaSourceLabel(source: NonNullable<PoolTask['autoEta']>['source'], isEn: boolean): string {
+  switch (source) {
+    case 'tqdm':
+      return isEn ? 'progress bar' : '进度条实测';
+    case 'log':
+      return isEn ? 'log report' : '日志上报';
+    case 'steps':
+      return isEn ? 'step-calibrated' : '步骤校准';
+    case 'progress':
+      return isEn ? 'measured rate' : '进度实测';
+    case 'history':
+    default:
+      return isEn ? 'history-calibrated' : '历史校准';
+  }
+}
+
+function formatAutoEtaBadge(
+  task: PoolTask,
+  nowMs: number,
+  isEn: boolean
+): { label: string; tone: 'normal' | 'overdue'; title: string } | null {
+  const auto = task.autoEta;
+  if (!auto) return null;
+  const targetMs = Date.parse(auto.finishAt);
+  if (!Number.isFinite(targetMs)) return null;
+  const diffMin = Math.round((targetMs - nowMs) / 60_000);
+  const hm = formatClockHm(auto.finishAt);
+  const src = etaSourceLabel(auto.source, isEn);
+  const computedMs = Date.parse(auto.computedAt);
+  const shift = Number.isFinite(computedMs) ? Math.max(0, (nowMs - computedMs) / 60_000) : 0;
+  const lo = Math.max(0, auto.lowMinutes - shift);
+  const hi = Math.max(0, auto.highMinutes - shift);
+  const showRange = auto.confidence < 0.6 && hi - lo >= 2;
+  const agentHm = task.estimatedFinishAt ? formatClockHm(task.estimatedFinishAt) : null;
+  const conf = Math.round(auto.confidence * 100);
+  const title = isEn
+    ? `Auto ETA (${src}, confidence ${conf}%) · range ${formatDurationShort(lo)}–${formatDurationShort(hi)}${agentHm ? ` · Agent estimate ${agentHm}` : ''}`
+    : `自动校准 ETA（${src}，可信度 ${conf}%）· 区间 ${formatDurationShort(lo)}–${formatDurationShort(hi)}${agentHm ? ` · Agent 原预估 ${agentHm}` : ''}`;
+  if (diffMin > 0) {
+    const left = showRange
+      ? `${formatDurationShort(lo)}–${formatDurationShort(hi)}`
+      : formatDurationShort(diffMin);
+    return {
+      label: isEn ? `ETA ${hm} (${left} left · ${src})` : `预计 ${hm} 完成（剩 ${left} · ${src}）`,
+      tone: 'normal',
+      title,
+    };
+  }
+  if (diffMin === 0) {
+    return {
+      label: isEn ? `ETA ${hm} (finishing · ${src})` : `预计 ${hm} 完成（即将完成 · ${src}）`,
+      tone: 'normal',
+      title,
+    };
+  }
+  return {
+    label: isEn
+      ? `Overdue ${formatDurationShort(Math.abs(diffMin))} (was ${hm} · ${src})`
+      : `已超预估 ${formatDurationShort(Math.abs(diffMin))}（原预计 ${hm} · ${src}）`,
+    tone: 'overdue',
+    title,
+  };
+}
+
 function formatEtaBadge(
   task: PoolTask,
   nowMs: number,
   isEn: boolean
-): { label: string; tone: 'normal' | 'overdue' | 'missing' } | null {
+): { label: string; tone: 'normal' | 'overdue' | 'missing'; title?: string } | null {
   const estMin =
     typeof task.estimatedMinutes === 'number' && Number.isFinite(task.estimatedMinutes) && task.estimatedMinutes > 0
       ? task.estimatedMinutes
       : undefined;
 
   if (task.status === 'running') {
+    const autoBadge = formatAutoEtaBadge(task, nowMs, isEn);
+    if (autoBadge) return autoBadge;
     if (task.estimatedFinishAt) {
       const targetMs = Date.parse(task.estimatedFinishAt);
       if (Number.isFinite(targetMs)) {
@@ -341,7 +407,8 @@ export const TaskPipeline: React.FC<TaskPipelineProps> = ({ tasks, runtimes }) =
                         )}
                     {etaBadge && (
                       <span
-                        className={`task-eta-pill tabular${etaBadge.tone === 'overdue' ? ' overdue' : etaBadge.tone === 'missing' ? ' missing' : ''}`}
+                        className={`task-eta-pill tabular${etaBadge.tone === 'overdue' ? ' overdue' : etaBadge.tone === 'missing' ? ' missing' : ''}${task.autoEta && task.status === 'running' ? ' auto' : ''}`}
+                        title={etaBadge.title}
                       >
                         {etaBadge.label}
                       </span>

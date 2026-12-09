@@ -18,6 +18,7 @@ import type { ExpiringBatchSummary } from '../state/balance-ledger.js';
 import { DashboardCache, type AccountSyncState, type IdleReason } from '../state/dashboard-cache.js';
 import { readLegacySessionMap } from '../state/legacy-sync.js';
 import {
+  effectiveFinishAt,
   getActiveTaskBoundEndpoints,
   type AccountMeta,
   type DriveAutoMountStatus,
@@ -230,16 +231,18 @@ export async function buildLiveDashboard(
     const activeTaskUpdatedByEndpoint = new Map<string, string>();
     const activeTaskEstimatedFinishByEndpoint = new Map<string, string>();
     for (const t of runningTasks) {
-      const finishMs = t.estimatedFinishAt ? Date.parse(t.estimatedFinishAt) : NaN;
+      // Prefer the zero-token auto-calibrated ETA (tqdm / steps / progress rate / history) over the Agent's guess.
+      const finishIso = effectiveFinishAt(t);
+      const finishMs = finishIso ? Date.parse(finishIso) : NaN;
       for (const ep of getActiveTaskBoundEndpoints(t)) {
         const prevAt = activeTaskUpdatedByEndpoint.get(ep);
         if (!prevAt || Date.parse(t.updatedAt) > Date.parse(prevAt)) {
           activeTaskUpdatedByEndpoint.set(ep, t.updatedAt);
         }
-        if (Number.isFinite(finishMs) && t.estimatedFinishAt) {
+        if (Number.isFinite(finishMs) && finishIso) {
           const prevFinish = activeTaskEstimatedFinishByEndpoint.get(ep);
           if (!prevFinish || finishMs > Date.parse(prevFinish)) {
-            activeTaskEstimatedFinishByEndpoint.set(ep, t.estimatedFinishAt);
+            activeTaskEstimatedFinishByEndpoint.set(ep, finishIso);
           }
         }
       }
