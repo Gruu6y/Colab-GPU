@@ -13,8 +13,20 @@ import {
   type CreditBatch,
   type ExpiringBatchSummary,
 } from './balance-ledger.js';
+import {
+  computeAutoEta,
+  historyFactorFor,
+  nextEtaTrack,
+  recordCalibration,
+  stampStepTimes,
+  type EtaSignalSource,
+  type TaskAutoEta,
+  type TaskEtaTrack,
+} from './task-eta.js';
 
 export type { ProxyNodeConfig, ProxyPoolStrategy };
+export type { AutoEtaSource, EtaSignalSource, TaskAutoEta } from './task-eta.js';
+export { effectiveFinishAt } from './task-eta.js';
 export type UiMode = 'live';
 export type GpuStrategy = 'worry_free' | 'economy';
 export type TaskUrgency = 'urgent' | 'normal' | 'relaxed';
@@ -173,6 +185,10 @@ export interface PoolTaskStep {
   assignedGpu?: string;
   assignedEndpoint?: string;
   estMinutes?: number;
+  /** Auto-stamped when the step enters `running` (used for zero-token step ETA calibration). */
+  startedAt?: string;
+  /** Auto-stamped when the step reaches `done` / `failed`. */
+  finishedAt?: string;
 }
 
 export interface PoolTask {
@@ -189,11 +205,15 @@ export interface PoolTask {
   accountLabel?: string;
   estimatedMinutes?: number;
   estimatedFinishAt?: string;
+  /** Zero-token automatic ETA computed locally from logs / steps / progress rate / history. */
+  autoEta?: TaskAutoEta;
   steps: PoolTaskStep[];
   createdAt: string;
   startedAt?: string;
   updatedAt: string;
   finishedAt?: string;
+  /** Internal ETA tracking state; persisted but stripped from every public read. */
+  etaTrack?: TaskEtaTrack;
 }
 
 export interface PoolTaskStepInput {
@@ -250,6 +270,11 @@ export interface UpdateTaskPatch {
   estimatedFinishAt?: string;
   steps?: PoolTaskStepInput[];
   stepUpdates?: TaskStepPatch[];
+  /**
+   * Internal-only remaining-time observation from local log parsing (`colab-run logs --task-id`).
+   * Not exposed in any model-visible tool schema.
+   */
+  etaSignal?: { source: EtaSignalSource; remainingSec: number };
 }
 
 const MAX_STORED_TASKS = 50;
@@ -424,6 +449,13 @@ function normalizeSteps(steps?: PoolTaskStepInput[]): PoolTaskStep[] {
       ...(estMinutes !== undefined ? { estMinutes } : {}),
     };
   });
+}
+
+/** Strip internal tracking fields so they never reach MCP tool results, the panel, or CLIs. */
+function toPublicTask(task: PoolTask): PoolTask {
+  if (!task || typeof task !== 'object' || !('etaTrack' in task)) return task;
+  const { etaTrack: _internal, ...rest } = task;
+  return rest;
 }
 
 function parseTimestampMs(iso?: string): number {
@@ -833,6 +865,7 @@ export class PluginStore {
   readonly leasesPath: string;
   readonly ledgerPath: string;
   readonly tasksPath: string;
+  readonly etaCalibrationPath: string;
   readonly raceStatePath: string;
   readonly runtimeSessionsPath: string;
   readonly hubSecretsPath: string;
@@ -847,6 +880,7 @@ export class PluginStore {
     this.leasesPath = path.join(dataDir, 'leases.json');
     this.ledgerPath = path.join(dataDir, 'balance-ledger.json');
     this.tasksPath = path.join(dataDir, 'tasks.json');
+    this.etaCalibrationPath = path.join(dataDir, 'eta-calibration.json');
     this.raceStatePath = path.join(dataDir, 'race-state.json');
     this.runtimeSessionsPath = path.join(dataDir, 'runtime-sessions.json');
     this.hubSecretsPath = path.join(dataDir, 'hub-secrets.json');
@@ -1599,7 +1633,7 @@ export class PluginStore {
   }
 
   async listTasks(status?: TaskStatus): Promise<PoolTask[]> {
-    const sorted = sortAndPruneTasks(await this.readAllTasksRaw());
+    const sorted = sortAndPruneTasks(await this.readAllTasksRaw()).map(toPublicTask);
     if (!status) return sorted;
     return sorted.filter((t) => t.status === status);
   }
@@ -1608,7 +1642,82 @@ export class PluginStore {
     const cleanId = id.trim();
     if (!cleanId) return null;
     const tasks = await this.readAllTasksRaw();
-    return tasks.find((t) => t.id === cleanId) ?? null;
+    const found = tasks.find((t) => t.id === cleanId);
+    return found ? toPublicTask(found) : null;
+  }
+
+  /**
+   * Zero-token ETA tracking. MUST be called inside the `tasks` domain lock (upsertTask / updateTask).
+   * Stamps step timings, advances the internal sample window, computes `autoEta`, and records
+   * per-agent history calibration when a task completes.
+   */
+  private applyAutoEta(
+    existing: PoolTask | undefined,
+    task: PoolTask,
+    opts: {
+      nowMs: number;
+      agentEtaProvided: boolean;
+      signal?: { source: EtaSignalSource; remainingSec: number };
+    }
+  ): PoolTask {
+    const nowIso = new Date(opts.nowMs).toISOString();
+    stampStepTimes(existing?.steps, task.steps, nowIso);
+
+    const track = nextEtaTrack({
+      prev: existing?.etaTrack,
+      prevStatus: existing?.status,
+      nextStatus: task.status,
+      nextProgress: task.progress,
+      nowMs: opts.nowMs,
+      agentEtaProvided: opts.agentEtaProvided,
+      baselineMinutes: task.estimatedMinutes,
+      signal: opts.signal,
+    });
+
+    const out: PoolTask = { ...task };
+    delete out.autoEta;
+    delete out.etaTrack;
+
+    let calibration: unknown;
+    const loadCalibration = (): unknown => {
+      if (calibration === undefined) {
+        calibration = readJsonSafe<unknown>(this.etaCalibrationPath) ?? {};
+      }
+      return calibration;
+    };
+
+    if (task.status === 'running') {
+      const startedAtMs = task.startedAt ? Date.parse(task.startedAt) : NaN;
+      const agentFinishMs = task.estimatedFinishAt ? Date.parse(task.estimatedFinishAt) : NaN;
+      const autoEta = computeAutoEta({
+        nowMs: opts.nowMs,
+        status: task.status,
+        progress: task.progress,
+        ...(Number.isFinite(startedAtMs) ? { startedAtMs } : {}),
+        ...(Number.isFinite(agentFinishMs) ? { agentFinishMs } : {}),
+        track,
+        steps: task.steps,
+        historyFactor: historyFactorFor(loadCalibration(), task.sourceAgent),
+      });
+      if (autoEta) out.autoEta = autoEta;
+      out.etaTrack = track;
+    } else if (task.status === 'queued') {
+      out.etaTrack = track;
+    } else if (
+      task.status === 'done' &&
+      existing &&
+      existing.status !== 'done' &&
+      track.baselineMinutes !== undefined &&
+      task.startedAt &&
+      task.finishedAt
+    ) {
+      const actualMinutes = (Date.parse(task.finishedAt) - Date.parse(task.startedAt)) / 60_000;
+      const next = recordCalibration(loadCalibration(), task.sourceAgent, actualMinutes, track.baselineMinutes);
+      if (next) {
+        writeJsonAtomic(this.etaCalibrationPath, next);
+      }
+    }
+    return out;
   }
 
   async upsertTask(input: UpsertTaskInput): Promise<PoolTask> {
@@ -1669,7 +1778,7 @@ export class PluginStore {
       const startedAt = existing?.startedAt || (status === 'running' ? now : undefined);
       const finishedAt = status === 'done' || status === 'failed' ? existing?.finishedAt || now : undefined;
 
-      const task: PoolTask = {
+      const draft: PoolTask = {
         id,
         title: cleanTitle,
         ...(summary !== undefined ? { summary } : {}),
@@ -1691,9 +1800,15 @@ export class PluginStore {
         ...(finishedAt !== undefined ? { finishedAt } : {}),
       };
 
+      const task = this.applyAutoEta(existing, draft, {
+        nowMs,
+        agentEtaProvided:
+          normalizePositiveMinutes(input.estimatedMinutes) !== undefined ||
+          normalizeIsoTimestamp(input.estimatedFinishAt) !== undefined,
+      });
       const nextList = sortAndPruneTasks([...existingList.filter((t) => t.id !== id), task]);
       writeJsonAtomic(this.tasksPath, nextList);
-      return task;
+      return toPublicTask(task);
     });
   }
 
@@ -1835,7 +1950,7 @@ export class PluginStore {
       const finishedAt =
         status === 'done' || status === 'failed' ? existing.finishedAt || now : undefined;
 
-      const updated: PoolTask = {
+      const draft: PoolTask = {
         id: existing.id,
         title,
         ...(summary !== undefined ? { summary } : {}),
@@ -1857,9 +1972,16 @@ export class PluginStore {
         ...(finishedAt !== undefined ? { finishedAt } : {}),
       };
 
+      const updated = this.applyAutoEta(existing, draft, {
+        nowMs,
+        agentEtaProvided:
+          normalizePositiveMinutes(patch.estimatedMinutes) !== undefined ||
+          normalizeIsoTimestamp(patch.estimatedFinishAt) !== undefined,
+        ...(patch.etaSignal ? { signal: patch.etaSignal } : {}),
+      });
       const nextList = sortAndPruneTasks([...existingList.filter((t) => t.id !== cleanId), updated]);
       writeJsonAtomic(this.tasksPath, nextList);
-      return updated;
+      return toPublicTask(updated);
     });
   }
 

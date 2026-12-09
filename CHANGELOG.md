@@ -5,6 +5,23 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 本项目遵循语义化版本（SemVer）规范，记录各正式版本的新增功能、架构变更、安全加固与缺陷修复。
 
+## [Unreleased]
+
+### English Summary
+
+#### Added & Changed
+- **Zero-Token Automatic Task Pool ETA (`state/task-eta.ts`, `colab/progress-signal.ts`)**:
+  - `PoolTask.autoEta` (`finishAt`, `remainingMinutes`, `lowMinutes`/`highMinutes`, `source`, `confidence`) is recomputed locally on every Task Pool write inside the `tasks` domain lock — no LLM turns. Priority: fresh `tqdm`/`log` signal → `steps` calibration (measured actual/estimated ratio of finished steps; parallel running shards overlap) → smoothed `progress`-rate extrapolation blended with the Agent prior → per-agent `history` calibration.
+  - `colab-run logs --follow --task-id` now parses tqdm bars (nested bars → outermost, per-epoch resets combined with `Epoch e/E` hints), Keras progbars, and explicit `AGY_PROGRESS <pct> [ETA <sec|Nm|Nh>]` lines, pushing throttled progress + remaining-time signals.
+  - Step `startedAt` / `finishedAt` are auto-stamped on status transitions; completed tasks record actual/initial-estimate ratios in `eta-calibration.json` (median, clamped `0.33–3`, ≥ 3 samples, failed tasks excluded).
+  - Explicit Agent revisions (`--eta`, `estimatedMinutes`, `estimatedFinishAt`) still win until fresh evidence arrives after them; `estimatedMinutes` / `estimatedFinishAt` semantics are unchanged.
+  - The idle-burn watchdog, `colab_task_*` summaries, `task-ping` output, and the panel ETA pill (with source label, confidence tooltip, and low-confidence range) use the effective ETA. Internal tracking (`etaTrack`) is stripped from every public read.
+
+### 中文摘要
+
+#### 新增与变更
+- **零 Token 任务池自动 ETA**：每次任务池写入时在本地（`tasks` 分域锁内）重算 `autoEta`，不消耗 LLM 回合；优先级为 tqdm/日志信号 → 步骤耗时校准 → 进度速率外推（与 Agent 初始预估加权融合）→ 按 Agent 的历史校准。`colab-run logs --follow --task-id` 自动解析 tqdm / Keras 进度条与 `AGY_PROGRESS` 标记行；面板 ETA 标签显示来源、可信度与低可信度区间，防空烧看门狗同步改用有效 ETA。Agent 显式修正的 ETA 在新证据出现前仍然优先。
+
 ## [1.3.3] - 2026-12-06
 
 ### English Summary

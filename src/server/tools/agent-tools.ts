@@ -24,6 +24,7 @@ import {
   type DriveAutoMountStatus,
   type LeaseEntry,
   type PluginStore,
+  type TaskAutoEta,
 } from '../state/store.js';
 import type { PluginUpdater } from '../updater/updater.js';
 import { buildLiveDashboard } from './dashboard.js';
@@ -1693,10 +1694,15 @@ export function registerAgentTools(
     estMinutes: z.number().positive().optional(),
   });
 
-  const formatTaskEtaLabel = (task: { estimatedMinutes?: number; estimatedFinishAt?: string }): string => {
+  const formatTaskEtaLabel = (task: {
+    estimatedMinutes?: number;
+    estimatedFinishAt?: string;
+    autoEta?: TaskAutoEta;
+  }): string => {
     const parts: string[] = [];
     if (task.estimatedMinutes !== undefined) parts.push(`预计 ${task.estimatedMinutes}m`);
     if (task.estimatedFinishAt) parts.push(`ETA ${task.estimatedFinishAt}`);
+    if (task.autoEta) parts.push(`自动ETA ${task.autoEta.finishAt} (${task.autoEta.source})`);
     return parts.length > 0 ? ` | ${parts.join(' · ')}` : '';
   };
 
@@ -1705,7 +1711,7 @@ export function registerAgentTools(
     {
       title: 'Add Task to Colab Task Pool',
       description:
-        'Drop a negotiated task agreed between the user and Agent into the Colab Task Pool for live progress display and ETA-aware idle-burn watchdog protection. REQUIRED: report realistic estimatedMinutes (> 0). Bind GPUs via assignedEndpoints/assignedEndpoint and optional step.assignedEndpoint. Use the returned zero-token `taskPingCommand` (`task-ping.mjs`) from remote/background scripts so progress stays fresh without LLM timer turns.',
+        'Drop a negotiated task agreed between the user and Agent into the Colab Task Pool for live progress display and ETA-aware idle-burn watchdog protection. REQUIRED: report realistic estimatedMinutes (> 0) once; the plugin then auto-calibrates the ETA locally at zero token cost (tqdm / AGY_PROGRESS log lines via `colab-run logs --follow --task-id`, step timings, progress rate, per-agent history), so do NOT spend turns re-estimating. Bind GPUs via assignedEndpoints/assignedEndpoint and optional step.assignedEndpoint. Use the returned zero-token `taskPingCommand` (`task-ping.mjs`) from remote/background scripts so progress stays fresh without LLM timer turns.',
       inputSchema: {
         id: z.string().optional(),
         title: z.string().min(1),
