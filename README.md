@@ -12,7 +12,7 @@
 
 <p>
   <a href="https://github.com/Gruu6y/Colab-GPU/releases"><img src="https://img.shields.io/github/v/release/Gruu6y/Colab-GPU?style=flat-square&color=3186ff&label=Release" alt="Latest Release" /></a>
-  <img src="https://img.shields.io/badge/Version-1.3.4-0f172a?style=flat-square" alt="Version 1.3.4" />
+  <img src="https://img.shields.io/badge/Version-1.3.5-0f172a?style=flat-square" alt="Version 1.3.5" />
   <img src="https://img.shields.io/badge/Grab%20Speed-Sub--Second%20API%20Race-ef4444?style=flat-square" alt="Sub-Second API Race" />
   <img src="https://img.shields.io/badge/Protocol-Colab%20API%20%2B%20OAuth2%20PKCE-f59e0b?style=flat-square" alt="Colab API + OAuth2 PKCE" />
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-1e293b?style=flat-square" alt="Platform" />
@@ -25,7 +25,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-dark.png" />
   <source media="(prefers-color-scheme: light)" srcset="docs/images/hero-light.png" />
-  <img src="docs/images/hero-dark.png" width="100%" alt="Colab GPU v1.3.4 Bilingual Sidecar Console" />
+  <img src="docs/images/hero-dark.png" width="100%" alt="Colab GPU v1.3.5 Bilingual Sidecar Console" />
 </picture>
 
 <sub>Real dark &amp; light screenshots from the compiled <code>dist/ui/index.html</code> bundle using fictional <code>@example.com</code> accounts — zero real credentials or workspaces. Switch <code>EN / 中文</code> live from the top-right toggle.</sub>
@@ -40,7 +40,7 @@
 
 `colab-cli` and browser/cookie scripts fail in real multi-GPU AI-Agent workflows: slow serial retries miss scarce `G4 96G` / `H100` / `A100 80G` windows, silent `A100 80G → 40G` downgrades waste Compute Units, and idle runtimes quietly burn balance. **Colab GPU (`agy-colab`)** talks directly to Google Colab's REST + Jupyter WebSocket APIs over `undici` with zero browser overhead.
 
-| Dimension | `colab-cli` / Browser Scripts | Colab GPU (`v1.3.4`) |
+| Dimension | `colab-cli` / Browser Scripts | Colab GPU (`v1.3.5`) |
 | :--- | :--- | :--- |
 | **Grabbing Speed** | Serial CLI retries or fragile DOM polling | **450–900 ms parallel multi-account API racing** + 2-worker fan-out + `AIMD 429` |
 | **VRAM & Excess Guard** | Silently accepts `A100 40G` downgrades; leaves orphan VMs | **Real VRAM probe** rejects stealth downgrades + baseline-diff `stopAndVerify` |
@@ -51,10 +51,10 @@
 
 ---
 
-## Core Capabilities (`v1.3.4`)
+## Core Capabilities (`v1.3.5`)
 
 <p align="center">
-  <img src="docs/images/features-bento.png" width="100%" alt="Colab GPU v1.3.4 six core feature pillars" />
+  <img src="docs/images/features-bento.png" width="100%" alt="Colab GPU v1.3.5 six core feature pillars" />
 </p>
 
 | Pillar | What You Get |
@@ -105,7 +105,7 @@ Instead of leaving multi-hour Colab jobs running blind in a terminal—or burnin
 ## Architecture
 
 <p align="center">
-  <img src="docs/images/architecture.png" width="100%" alt="Colab GPU v1.3.4 Dual-Visibility MCP Architecture" />
+  <img src="docs/images/architecture.png" width="100%" alt="Colab GPU v1.3.5 Dual-Visibility MCP Architecture" />
 </p>
 
 **Strict Dual-Visibility Boundary (`18` Agent Tools vs. `33` App-Only UI Tools)**:
@@ -131,7 +131,7 @@ Instead of leaving multi-hour Colab jobs running blind in a terminal—or burnin
 
 ### Option A: Portable Release Bundle (Recommended · Zero `npm install`)
 
-1. Download **`agy-colab-v1.3.4.zip`** (Windows) or **`agy-colab-v1.3.4.tar.gz`** (macOS / Linux) from [**GitHub Releases**](https://github.com/Gruu6y/Colab-GPU/releases/latest).
+1. Download **`agy-colab-v1.3.5.zip`** (Windows) or **`agy-colab-v1.3.5.tar.gz`** (macOS / Linux) from [**GitHub Releases**](https://github.com/Gruu6y/Colab-GPU/releases/latest).
 2. Extract and run inside the `agy-colab/` folder:
    ```bash
    node install-portable.mjs
@@ -272,7 +272,7 @@ Colab-GPU/
   author  = {Gruu6y},
   title   = {{Colab GPU (agy-colab): Direct Google Colab GPU Orchestrator, Multi-Exit Proxy Pool & Agent Task Cockpit}},
   year    = {2026},
-  version = {1.3.4},
+  version = {1.3.5},
   license = {GPL-3.0-only},
   url     = {https://github.com/Gruu6y/Colab-GPU}
 }

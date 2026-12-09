@@ -235,7 +235,7 @@ class McpBridgeClient {
         await oldApp.close().catch(() => {});
       }
 
-      const app = new App({ name: 'Colab GPU', version: '1.3.4' }, {});
+      const app = new App({ name: 'Colab GPU', version: '1.3.5' }, {});
 
       app.ontoolresult = (result) => {
         const sc = result?.structuredContent as Partial<DashboardSnapshot> | undefined;

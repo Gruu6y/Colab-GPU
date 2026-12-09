@@ -111,8 +111,8 @@ jobs:
             printf -- '- **Windows / Cross-Platform (`.zip`)**: `agy-colab-v%s.zip`\n' "${VERSION}"
             printf -- '- **macOS / Linux (`.tar.gz`)**: `agy-colab-v%s.tar.gz`\n' "${VERSION}"
             printf -- '- **SHA-256 Checksums**: `SHA256SUMS.txt`\n\n'
-            printf 'Extract the archive and run `node install-portable.mjs` inside the extracted `agy-colab/` directory, then toggle **Colab GPU (`agy-colab`)** on in Antigravity **Plugins Manager**.\n\n'
-            printf '> **Harness Support**: Currently `%s` targets **Google Antigravity** first. Need another harness (Claude Code, Cursor, Codex, Windsurf, Cline, etc.)? Open a [Harness Request Issue](https://github.com/%s/issues/new?template=harness_request.yml) and support will be added promptly!\n\n' \
+            printf 'Extract the archive and run `node install-portable.mjs` inside the extracted `agy-colab/` directory (or `node install-portable.mjs --harness all` to also register **Codex** & **DeepSeek Harness**).\n\n'
+            printf '> **Multi-Harness Support**: `%s` natively supports **Google Antigravity** (`ui://` Sidecar), one-command `--harness` registration for **Codex** & **DeepSeek Harness**, and zero-code-change compatibility with **any standard MCP client** (Claude Code, Cursor, Windsurf, Gemini CLI, Cline, Zed, etc.) via the authenticated `127.0.0.1` Web Console. Need another `--harness` preset? Open a [Harness Request Issue](https://github.com/%s/issues/new?template=harness_request.yml)!\n\n' \
               "${TAG_NAME}" "${REPO_SLUG}"
             printf '**Full Changelog**: [CHANGELOG.md](https://github.com/%s/blob/%s/CHANGELOG.md) · [Commits (%s)](https://github.com/%s/commits/%s)\n' \
               "${REPO_SLUG}" "${TAG_NAME}" "${TAG_NAME}" "${REPO_SLUG}" "${TAG_NAME}"

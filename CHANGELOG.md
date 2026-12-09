@@ -5,6 +5,38 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 本项目遵循语义化版本（SemVer）规范，记录各正式版本的新增功能、架构变更、安全加固与缺陷修复。
 
+## [1.3.5] - 2026-12-10
+
+### English Summary
+
+#### Added & Changed
+- **Universal Multi-Harness Support, MCP Capability Bridge & `127.0.0.1` Loopback Web Console (`#26`, `#27`, `#30`)**:
+  - **Single-Source Multi-Harness Installer (`scripts/install-plugin.mjs`, `scripts/package-release.mjs`)**: Added `--harness codex|dsh|all` and `--uninstall-harness` to both source and portable installers (`install-portable.mjs`), managing `~/.codex/config.toml` and `~/.dsh/profiles/*/cordis.patch.yml` plus symlinked/junctioned `colab-agent-workflow` skills while keeping `~/.gemini/config/plugins/agy-colab` as the single canonical runtime (zero-impact Antigravity default when `--harness` is omitted).
+  - **Capability-Negotiated Zero Context Bloat (`src/server/index.ts`)**: Inspects `io.modelcontextprotocol/ui` during MCP `initialize` so standard MCP hosts (Claude Code, Cursor, Codex, DeepSeek Harness, Windsurf, Gemini CLI, Cline, Zed, etc.) automatically see only the `18` `colab_*` agent tools while all `33` `app_*` UI tools stay disabled from `tools/list`, with zero impact on Antigravity's native `ui://` Sidecar.
+  - **Authenticated Single-Instance `127.0.0.1` Web Console (`src/server/ui/loopback-server.ts`, `loopback-client.ts`, `colab-run.ts`)**: Auto-launched by `colab_open_panel` on non-MCP-App hosts or manually via `node dist/colab-run.mjs ui` (SSH local port-forwarding ready), secured with one-time bootstrap nonces, `HttpOnly` session cookies, `X-Agy-Csrf`, and strict CSP.
+- **45s Assign Timeout, Same-`nbh` Reconnect Probe & GPU-Won Desktop Toast/Chime (`#25`, `#28`)**:
+  - Dedicated `45s` timeout for `POST /tun/m/assign` without proxy failover or false proxy node failure penalties on slow Colab VM provisioning, paired with a same-`nbh` `GET` reconnect probe (`pendingNotebookHash` carry-over across `UPSTREAM_TIMEOUT` / `NETWORK_ERROR`) to prevent missed or duplicate GPU assignments.
+  - Added zero-dependency cross-platform `RaceNotifier` (`src/server/colab/notifier.ts`: WinRT desktop toast + in-memory synthesized `C5→G5` WAV chime on Windows, `osascript`/`afplay` on macOS, `notify-send`/`canberra-gtk-play`/`paplay` on Linux, plus WebAudio fallback in `src/ui/lib/sound.ts`), `raceNotifyDesktop` / `raceNotifySound` settings toggles, and UI-only `app_test_race_notify`.
+- **Full-Stack Performance Optimization (`#29`)**:
+  - Optimized hot paths across `PluginStore` / `file-lock`, `ProxyPool`, `RuntimeExecutor`, React UI (`App`, `TaskPipeline`, `scheduler` memoization & normalization), and parallel build scripts (`scripts/run-parallel.mjs`, `scripts/build-server.mjs`), validated by `tests/perf-benchmark.test.mjs`.
+- **Bilingual Documentation & Signature Task Pool Showcase**:
+  - Streamlined `README.md`, `docs/README.zh-CN.md`, and `docs/ROADMAP.md` with refreshed UI visuals and a dedicated dark/light-adaptive **Task Pool (`📋 Task Pool`)** visual showcase highlighting `1–4` GPU sharding and 4-tier zero-token Auto-ETA.
+
+### 中文摘要
+
+#### 新增与优化
+- **通用多宿主支持、MCP 能力协商与本机 `127.0.0.1` Web 控制台（`#26`、`#27`、`#30`）**：
+  - **单源零冗余多宿主安装器（`install-plugin.mjs`、`package-release.mjs`）**：源码与便携安装包均支持 `--harness codex|dsh|all` 与 `--uninstall-harness`，托管写入 `~/.codex/config.toml`、`~/.dsh/profiles/*/cordis.patch.yml` 并创建 `colab-agent-workflow` Skill 符号链接/目录联接，同时保持 `~/.gemini/config/plugins/agy-colab` 为唯一权威运行目录（不传 `--harness` 时对 Antigravity 零影响）。
+  - **协议能力协商零上下文污染（`src/server/index.ts`）**：在 MCP `initialize` 阶段自动识别 `io.modelcontextprotocol/ui`，标准 MCP 宿主（Claude Code、Cursor、Codex、DeepSeek Harness、Windsurf、Gemini CLI、Cline、Zed 等）仅接收 `18` 个 `colab_*` Agent 工具，全部 `33` 个 `app_*` 前端工具保持禁用，且完全不影响 Antigravity 原生 `ui://` Sidecar。
+  - **鉴权单例 `127.0.0.1` 本地 Web 控制台（`loopback-server.ts`、`loopback-client.ts`、`colab-run.ts`）**：在非 MCP-App 宿主中调用 `colab_open_panel` 自动拉起，也可在终端运行 `node dist/colab-run.mjs ui`（支持 SSH 本地端口转发）；内置一次性启动 Nonce、`HttpOnly` 会话 Cookie、`X-Agy-Csrf` 与严格 CSP 保护。
+- **45s 开卡超时保护、同 `nbh` 重连探测与抢卡成功桌面通知/提示音（`#25`、`#28`）**：
+  - `POST /tun/m/assign` 启用独立 `45s` 超时且超时时不触发代理切换或误判节点故障，配合同 `nbh` 的 `GET` 重连探测（跨 `UPSTREAM_TIMEOUT` / `NETWORK_ERROR` 延续 `pendingNotebookHash`），避免慢分配期间漏卡或重复开卡。
+  - 新增零外部依赖的跨平台 `RaceNotifier`（`src/server/colab/notifier.ts`：Windows 原生 WinRT Toast + 内存合成 `C5→G5` WAV 提示音、macOS `osascript`/`afplay`、Linux `notify-send`/`paplay` 及前端 WebAudio 兜底），新增 `raceNotifyDesktop` / `raceNotifySound` 开关与面板测试工具 `app_test_race_notify`。
+- **全栈热路径性能优化（`#29`）**：
+  - 系统优化 `PluginStore` / `file-lock`、`ProxyPool`、`RuntimeExecutor`、React 前端渲染与快照归一化（`App`、`TaskPipeline`、`scheduler`）以及并行构建脚本（`run-parallel.mjs`、`build-server.mjs`），并新增 `tests/perf-benchmark.test.mjs` 基准回归测试。
+- **双语文档与特色任务池图文专区**：
+  - 全面精简升级 `README.md`、`docs/README.zh-CN.md` 与 `docs/ROADMAP.md`，新增自动适配深/浅色主题的 **多 Agent 任务池（`📋 任务池`）** 独立图文展示专区。
+
 ## [1.3.4] - 2026-12-09
 
 ### English Summary

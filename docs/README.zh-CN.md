@@ -12,7 +12,7 @@
 
 <p>
   <a href="https://github.com/Gruu6y/Colab-GPU/releases"><img src="https://img.shields.io/github/v/release/Gruu6y/Colab-GPU?style=flat-square&color=3186ff&label=Release" alt="Latest Release" /></a>
-  <img src="https://img.shields.io/badge/Version-1.3.4-0f172a?style=flat-square" alt="Version 1.3.4" />
+  <img src="https://img.shields.io/badge/Version-1.3.5-0f172a?style=flat-square" alt="Version 1.3.5" />
   <img src="https://img.shields.io/badge/抢卡速度-亚秒级%20API%20并发-ef4444?style=flat-square" alt="亚秒级 API 并发抢卡" />
   <img src="https://img.shields.io/badge/Protocol-Colab%20API%20%2B%20OAuth2%20PKCE-f59e0b?style=flat-square" alt="Colab API + OAuth2 PKCE" />
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-1e293b?style=flat-square" alt="Platform" />
@@ -25,7 +25,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./images/hero-dark-zh.png" />
   <source media="(prefers-color-scheme: light)" srcset="./images/hero-light-zh.png" />
-  <img src="./images/hero-dark-zh.png" width="100%" alt="Colab GPU v1.3.4 中文控制台面板实机截图" />
+  <img src="./images/hero-dark-zh.png" width="100%" alt="Colab GPU v1.3.5 中文控制台面板实机截图" />
 </picture>
 
 <sub>基于编译产物 <code>dist/ui/index.html</code> 渲染的深/浅双色实机截图，使用虚构 <code>@example.com</code> 账号与示例任务，不含任何真实凭据。右上角支持 <code>EN / 中文</code> 实时切换。</sub>
@@ -40,7 +40,7 @@
 
 在真实多卡与 AI-Agent 场景下，`colab-cli` 和网页脚本痛点明显：单号串行抢不到稀缺 `G4 96G` / `H100` / `A100 80G`、暗降 `40G` 浑然不觉、关掉窗口即断连且无防空烧护栏。**Colab GPU (`agy-colab`)** 基于 Node + `undici` 直连 Google Colab REST 与 Jupyter WebSocket，零浏览器开销。
 
-| 对比维度 | `colab-cli` / 网页脚本 | Colab GPU (`v1.3.4`) |
+| 对比维度 | `colab-cli` / 网页脚本 | Colab GPU (`v1.3.5`) |
 | :--- | :--- | :--- |
 | **抢卡速度** | 单账号串行重试或脆弱 DOM 轮询 | **450–900 ms 多账号并发 API 抢卡** + 单卡双路强攻 + `AIMD 429` |
 | **显存与超抢防线** | 照单全收隐式 `A100 40G` 降级，易留孤儿卡 | **实测 VRAM 拒收降级** + 存量基线 diff `stopAndVerify` 自动清尾 |
@@ -51,10 +51,10 @@
 
 ---
 
-## 六大核心能力（`v1.3.4`）
+## 六大核心能力（`v1.3.5`）
 
 <p align="center">
-  <img src="./images/features-bento-zh.png" width="100%" alt="Colab GPU v1.3.4 六大核心能力矩阵" />
+  <img src="./images/features-bento-zh.png" width="100%" alt="Colab GPU v1.3.5 六大核心能力矩阵" />
 </p>
 
 | 核心模块 | 解决的问题与关键特性 |
@@ -105,7 +105,7 @@
 ## 架构设计
 
 <p align="center">
-  <img src="./images/architecture-zh.png" width="100%" alt="Colab GPU v1.3.4 双可见性 MCP 架构图" />
+  <img src="./images/architecture-zh.png" width="100%" alt="Colab GPU v1.3.5 双可见性 MCP 架构图" />
 </p>
 
 **严格的双可见性权限隔离（`18` 个模型可见工具 vs. `33` 个仅面板可见工具）**：
@@ -131,7 +131,7 @@
 
 ### 方式 A：下载便携发布包（推荐 · 免 `npm install`）
 
-1. 前往 [**GitHub Releases**](https://github.com/Gruu6y/Colab-GPU/releases/latest) 下载 **`agy-colab-v1.3.4.zip`**（Windows）或 **`agy-colab-v1.3.4.tar.gz`**（macOS / Linux）。
+1. 前往 [**GitHub Releases**](https://github.com/Gruu6y/Colab-GPU/releases/latest) 下载 **`agy-colab-v1.3.5.zip`**（Windows）或 **`agy-colab-v1.3.5.tar.gz`**（macOS / Linux）。
 2. 解压后进入 `agy-colab/` 执行：
    ```bash
    node install-portable.mjs

@@ -1,6 +1,6 @@
 # Colab GPU Roadmap & Host Harness Matrix / 路线图与宿主兼容矩阵
 
-> **Current Release**: 🟢 **`v1.3.4` (Stable)** — Production multi-account Colab GPU racer with native runtime execution & Google Drive mount, Zero-Leak Model Hub, detached keep-alive daemon, 0-token Auto-ETA, and universal multi-harness MCP support (`ui://` Sidecar + `127.0.0.1` Web Console).
+> **Current Release**: 🟢 **`v1.3.5` (Stable)** — Production multi-account Colab GPU racer with native runtime execution & Google Drive mount, Zero-Leak Model Hub, detached keep-alive daemon, 0-token Auto-ETA, and universal multi-harness MCP support (`ui://` Sidecar + `127.0.0.1` Web Console).
 
 ---
 
@@ -36,7 +36,7 @@ Colab GPU natively ships an interactive `ui://` Sidecar for **Google Antigravity
 
 ## 3. Milestones / 里程碑
 
-- **`v1.1` – `v1.3.4+` (✅ Shipped / 已交付)**:
+- **`v1.1` – `v1.3.5+` (✅ Shipped / 已交付)**:
   - Native Jupyter WebSocket/HTTP execution (`colab_exec`, `colab_exec_logs`, `colab_files`, `colab_kernel`, `colab-run.mjs`) and native `/content/drive` Google Drive mounting (`colab_mount_drive` + silent auto-mount).
   - Zero-Leak `🤗 Model Hub` credential vault (`0600` `hub-secrets.json`, online `whoami-v2` verification, silent runtime injection).
   - Detached singleton keep-alive daemon (`colab-run keepalive --daemon`) with idle-guarded kernel pulses and automatic `proxyToken` renewal.
