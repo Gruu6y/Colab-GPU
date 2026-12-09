@@ -1,6 +1,6 @@
 ---
 name: colab-agent-workflow
-description: Use this skill whenever an Agent works with Google Colab GPUs via the agy-colab MCP plugin — checking CU balances and READY runtimes in minimal turns, racing GPUs with server-side long-polling (waitSec + autoClaim) instead of timer polling, updating the Colab Task Pool via event-driven transitions and the zero-token task-ping.mjs CLI (no 5-8m LLM heartbeats), relying on background proxyToken auto-renewal, and releasing GPUs cleanly when finished.
+description: "Use this skill whenever an Agent works with Google Colab GPUs via the agy-colab MCP plugin — checking CU balances and READY runtimes in minimal turns, racing GPUs with server-side long-polling (waitSec + autoClaim) instead of timer polling, updating the Colab Task Pool via event-driven transitions and the zero-token task-ping.mjs CLI (no 5-8m LLM heartbeats), relying on background proxyToken auto-renewal, and releasing GPUs cleanly when finished."
 ---
 
 # Colab GPU Zero-Waste Agent Workflow (`agy-colab` v1.3.3+)
@@ -81,6 +81,13 @@ You do **not** need external `colab-cli` to run code or pull weights on claimed 
 3. **Zero-Leak HuggingFace Tokens**:
    - **Never ask the user to paste an `hf_...` token into chat.** Direct them to open the Sidecar UI tab **`🤗 模型凭据` / `🤗 Model Hub`** to save and verify one or more named tokens in `hub-secrets.json`.
    - When `autoInjectOnExec` is on (default), `colab_exec` and `colab-run.mjs` silently write `~/.cache/huggingface/token` (`0600`) and set `HF_TOKEN` inside the runtime without ever exposing the secret in MCP outputs. If the user stored multiple tokens, pass `hfProfile: "<label-or-id>"` by name only.
+
+### Sandboxed Harnesses (`Codex` / `DeepSeek Harness`)
+
+Keep `task-ping.mjs` and `colab-run.mjs` as the primary zero-token path whenever local shell access outside the workspace is unrestricted (e.g. Antigravity). When running inside a `workspace-write` shell sandbox:
+
+- **Immediate MCP fallback**: If invoking `task-ping.mjs` or `colab-run.mjs` fails with `EPERM`/`EACCES` outside the workspace or triggers per-command approval prompts, fall back directly to host-plane MCP tools (`colab_exec`, `colab_exec_logs`, `colab_files`, `colab_kernel`, `colab_mount_drive`, `colab_task_update`) instead of retrying shell escalation.
+- **Control panel & headless/SSH**: `colab_open_panel` opens the embedded panel in MCP-App hosts (Antigravity) or auto-opens the local `127.0.0.1` Web Console in standalone MCP hosts. For headless or SSH setups where a browser cannot auto-open, users can run `node "<dist/colab-run.mjs>" ui` with local port forwarding.
 
 ## 5. Long-Running Proxy Tokens (>60 Minutes)
 

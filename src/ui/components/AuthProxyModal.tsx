@@ -268,6 +268,7 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
   onAccountAdded,
 }) => {
   const { isEn, pick } = useI18n();
+  const isLoopbackConsole = mcpClient.isLoopbackConsole();
   const [tab, setTab] = useState<SettingsModalTab>(initialTab);
   const [busy, setBusy] = useState(false);
   const [errMsg, setErrMsg] = useState<string | null>(null);
@@ -454,10 +455,15 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
     setErrMsg(null);
     if (!mcpClient.isHostConnected()) {
       setErrMsg(
-        pick(
-          '尚未连接到 Antigravity 宿主，请在 Antigravity 全局面板打开后重连宿主',
-          'Not connected to Antigravity host; open the Colab GPU panel inside Antigravity and reconnect'
-        )
+        isLoopbackConsole
+          ? pick(
+              '本地控制台会话未连接，请通过 colab_open_panel 或终端运行 colab-run.mjs ui 重新打开',
+              'Local console session disconnected; re-open via colab_open_panel or run colab-run.mjs ui'
+            )
+          : pick(
+              '尚未连接到 Antigravity 宿主，请在 Antigravity 全局面板打开后重连宿主',
+              'Not connected to Antigravity host; open the Colab GPU panel inside Antigravity and reconnect'
+            )
       );
       return;
     }
@@ -478,10 +484,15 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
     setErrMsg(null);
     if (!mcpClient.isHostConnected()) {
       setErrMsg(
-        pick(
-          '尚未连接到 Antigravity 宿主，请在 Antigravity 全局面板打开后重连宿主',
-          'Not connected to Antigravity host; open the Colab GPU panel inside Antigravity and reconnect'
-        )
+        isLoopbackConsole
+          ? pick(
+              '本地控制台会话未连接，请通过 colab_open_panel 或终端运行 colab-run.mjs ui 重新打开',
+              'Local console session disconnected; re-open via colab_open_panel or run colab-run.mjs ui'
+            )
+          : pick(
+              '尚未连接到 Antigravity 宿主，请在 Antigravity 全局面板打开后重连宿主',
+              'Not connected to Antigravity host; open the Colab GPU panel inside Antigravity and reconnect'
+            )
       );
       return;
     }
@@ -522,10 +533,15 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
     if (!mcpClient.isHostConnected()) {
       setLegacyList([]);
       setErrMsg(
-        pick(
-          '尚未连接到 Antigravity 宿主，连接后可自动扫描本机 ~/.colab-accounts',
-          'Not connected to Antigravity host; connect first to scan local ~/.colab-accounts'
-        )
+        isLoopbackConsole
+          ? pick(
+              '本地控制台会话未连接，请通过 colab_open_panel 或终端运行 colab-run.mjs ui 重新打开后再扫描本机 ~/.colab-accounts',
+              'Local console session disconnected; re-open via colab_open_panel or run colab-run.mjs ui before scanning local ~/.colab-accounts'
+            )
+          : pick(
+              '尚未连接到 Antigravity 宿主，连接后可自动扫描本机 ~/.colab-accounts',
+              'Not connected to Antigravity host; connect first to scan local ~/.colab-accounts'
+            )
       );
       return;
     }
@@ -544,10 +560,15 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
     setErrMsg(null);
     if (!mcpClient.isHostConnected()) {
       setErrMsg(
-        pick(
-          '尚未连接到 Antigravity 宿主，请先重连宿主后再导入账号',
-          'Not connected to Antigravity host; reconnect before importing'
-        )
+        isLoopbackConsole
+          ? pick(
+              '本地控制台会话未连接，请通过 colab_open_panel 或终端运行 colab-run.mjs ui 重新打开后再导入账号',
+              'Local console session disconnected; re-open via colab_open_panel or run colab-run.mjs ui before importing'
+            )
+          : pick(
+              '尚未连接到 Antigravity 宿主，请先重连宿主后再导入账号',
+              'Not connected to Antigravity host; reconnect before importing'
+            )
       );
       return;
     }
@@ -868,10 +889,15 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
     if (!mcpClient.isHostConnected()) {
       setProxyInlineMsg({
         kind: 'error',
-        text: pick(
-          '尚未连接到 Antigravity 宿主，无法发起真实代理测速，请先重连宿主',
-          'Not connected to Antigravity host; reconnect before probing proxies'
-        ),
+        text: isLoopbackConsole
+          ? pick(
+              '本地控制台会话未连接，无法发起真实代理测速，请通过 colab_open_panel 或终端运行 colab-run.mjs ui 重新打开',
+              'Local console session disconnected; re-open via colab_open_panel or run colab-run.mjs ui before probing proxies'
+            )
+          : pick(
+              '尚未连接到 Antigravity 宿主，无法发起真实代理测速，请先重连宿主',
+              'Not connected to Antigravity host; reconnect before probing proxies'
+            ),
       });
       return;
     }
@@ -991,10 +1017,15 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
 
     if (!mcpClient.isHostConnected()) {
       setErrMsg(
-        pick(
-          '尚未连接到 Antigravity 宿主，无法保存配置；请在 Antigravity 全局面板重连宿主后再试',
-          'Not connected to Antigravity host; reconnect before saving settings'
-        )
+        isLoopbackConsole
+          ? pick(
+              '本地控制台会话未连接，无法保存配置；请通过 colab_open_panel 或终端运行 colab-run.mjs ui 重新打开后再试',
+              'Local console session disconnected; re-open via colab_open_panel or run colab-run.mjs ui before saving settings'
+            )
+          : pick(
+              '尚未连接到 Antigravity 宿主，无法保存配置；请在 Antigravity 全局面板重连宿主后再试',
+              'Not connected to Antigravity host; reconnect before saving settings'
+            )
       );
       return;
     }
@@ -2108,9 +2139,13 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
                 style={{ padding: '8px 10px', borderRadius: 6, whiteSpace: 'normal', lineHeight: 1.5 }}
                 role="status"
               >
-                {isEn
-                  ? `v${updateInfo.appliedVersion} has been verified (SHA-256) and installed to disk. Toggle agy-colab off and back on in Antigravity Plugins Manager (or reload the window) to activate the new server. All accounts & settings in plugin_data are preserved.`
-                  : `v${updateInfo.appliedVersion} 已通过 SHA-256 校验并写入插件目录。请在 Antigravity Plugins Manager 中关闭再开启 agy-colab（或重载窗口）即可生效；plugin_data 中的账号凭据与配置均完整保留。`}
+                {isLoopbackConsole
+                  ? isEn
+                    ? `v${updateInfo.appliedVersion} has been verified (SHA-256) and installed to disk. Restart your MCP host session (Codex / DSH) and refresh this page to activate. All accounts & settings in plugin_data are preserved.`
+                    : `v${updateInfo.appliedVersion} 已通过 SHA-256 校验并写入插件目录。重启当前宿主（Codex / DSH）MCP 会话并刷新此页面生效；plugin_data 中的账号凭据与配置均完整保留。`
+                  : isEn
+                    ? `v${updateInfo.appliedVersion} has been verified (SHA-256) and installed to disk. Toggle agy-colab off and back on in Antigravity Plugins Manager (or reload the window) to activate the new server. All accounts & settings in plugin_data are preserved.`
+                    : `v${updateInfo.appliedVersion} 已通过 SHA-256 校验并写入插件目录。请在 Antigravity Plugins Manager 中关闭再开启 agy-colab（或重载窗口）即可生效；plugin_data 中的账号凭据与配置均完整保留。`}
               </div>
             )}
 

@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { scrubProxyCredentialsFromText } from '../net/proxy-pool.js';
 import { isPidAlive } from '../state/file-lock.js';
 import {
@@ -310,6 +312,8 @@ export class KeepAliveManager {
   private timer: NodeJS.Timeout | null = null;
   private abortController: AbortController | null = null;
   private started = false;
+  private hydrated = false;
+  private lastDiskFingerprint: string | null = null;
 
   constructor(store: PluginStore, api: ColabApiClient, options: KeepAliveManagerOptions = {}) {
     this.store = store;
@@ -587,8 +591,186 @@ export class KeepAliveManager {
     });
   }
 
+  private computeDiskFingerprint(): string | null {
+    const storeAny = this.store as Partial<PluginStore>;
+    const dataDir = storeAny.dataDir;
+    if (!dataDir || typeof dataDir !== 'string') {
+      return null;
+    }
+    const statPart = (filePath: string): string => {
+      try {
+        const st = fs.statSync(filePath);
+        return `${st.mtimeMs}:${st.size}`;
+      } catch {
+        return 'missing';
+      }
+    };
+    const configPath = storeAny.configPath || path.join(dataDir, 'config.json');
+    const leasesPath = storeAny.leasesPath || path.join(dataDir, 'leases.json');
+    const accountsDir = storeAny.accountsDir || path.join(dataDir, 'accounts');
+
+    let accountsPart = 'missing';
+    try {
+      const names = fs.readdirSync(accountsDir).sort();
+      accountsPart = names
+        .map((name) => {
+          const entryDir = path.join(accountsDir, name);
+          const metaPath = path.join(entryDir, 'meta.json');
+          try {
+            const st = fs.statSync(metaPath);
+            return `${name}:${st.mtimeMs}:${st.size}`;
+          } catch {
+            try {
+              const dirSt = fs.statSync(entryDir);
+              return `${name}:d:${dirSt.mtimeMs}:${dirSt.size}`;
+            } catch {
+              return `${name}:missing`;
+            }
+          }
+        })
+        .join(',');
+    } catch {
+      accountsPart = 'missing';
+    }
+
+    return `${statPart(configPath)}|${statPart(leasesPath)}|${accountsPart}`;
+  }
+
+  private async syncFromDiskIfChanged(): Promise<void> {
+    if (!this.hydrated) return;
+    const fp = this.computeDiskFingerprint();
+    if (!fp || fp === this.lastDiskFingerprint) return;
+
+    try {
+      const storeAny = this.store as Partial<PluginStore>;
+      const runtimeSessionsPromise: Promise<Record<string, { tokenExpiresAt?: string }>> =
+        typeof storeAny.listRuntimeSessions === 'function'
+          ? storeAny.listRuntimeSessions().catch(() => ({} as Record<string, { tokenExpiresAt?: string }>))
+          : Promise.resolve({});
+      const [config, leases, accounts, runtimeSessions] = await Promise.all([
+        this.store.getConfig(),
+        this.store.getLeases(),
+        this.store.listAccounts(),
+        runtimeSessionsPromise,
+      ]);
+
+      this.lastDiskFingerprint = fp;
+      this.defaultKeepAlive = config.defaultKeepAlive;
+      this.persistentKeepAlive = config.persistentKeepAlive ?? true;
+      this.kernelKeepAlive = config.kernelKeepAlive ?? true;
+
+      const persistedState = this.readPersistedStateSafe();
+      const activeAccountById = new Map(accounts.filter((a) => !a.frozen).map((a) => [a.id, a]));
+      const legacyMapCache = new Map<string, Record<string, LegacySessionRecord>>();
+      const nowMs = this.now();
+
+      for (const [endpoint, entry] of this.entries.entries()) {
+        const lease = leases[endpoint];
+        if (!lease || !activeAccountById.has(entry.accountId)) {
+          this.entries.delete(endpoint);
+          continue;
+        }
+        const leaseAccountId = lease.accountId?.trim();
+        if (leaseAccountId && !activeAccountById.has(leaseAccountId)) {
+          this.entries.delete(endpoint);
+          continue;
+        }
+        if (leaseAccountId) {
+          entry.accountId = leaseAccountId;
+        }
+        const isGhost = !Boolean(lease.state || lease.sessionName || lease.owner);
+        const leaseState: 'ready' | 'in_use' = lease.state === 'ready' ? 'ready' : 'in_use';
+        const wasDisabled = !entry.enabled;
+        const prevLeaseState = entry.leaseState;
+        entry.isGhost = isGhost;
+        entry.leaseState = leaseState;
+        entry.leaseKeepAlive = lease.keepAliveEnabled;
+        entry.enabled = resolveEffectiveKeepAlive({
+          isGhost,
+          leaseKeepAlive: lease.keepAliveEnabled,
+          defaultKeepAlive: this.defaultKeepAlive,
+        });
+        if (wasDisabled && entry.enabled) {
+          entry.lastError = null;
+          entry.consecutiveFailures = 0;
+          entry.consecutiveNotFound = 0;
+          entry.authError = false;
+          entry.kernelPausedIdle = false;
+          entry.consecutiveIdleProbes = 0;
+        }
+        if (prevLeaseState !== entry.leaseState && entry.leaseState === 'in_use') {
+          entry.kernelPausedIdle = false;
+          entry.consecutiveIdleProbes = 0;
+        }
+      }
+
+      for (const [endpoint, lease] of Object.entries(leases)) {
+        const accountId = lease?.accountId?.trim();
+        if (!accountId || this.entries.has(endpoint)) continue;
+        const meta = activeAccountById.get(accountId);
+        if (!meta) continue;
+        const isGhost = !Boolean(lease.state || lease.sessionName || lease.owner);
+        const leaseState: 'ready' | 'in_use' = lease.state === 'ready' ? 'ready' : 'in_use';
+        const enabled = resolveEffectiveKeepAlive({
+          isGhost,
+          leaseKeepAlive: lease.keepAliveEnabled,
+          defaultKeepAlive: this.defaultKeepAlive,
+        });
+
+        let tokenExpiresAtMs: number | null = null;
+        if (meta.legacySessionsPath) {
+          let legacyMap = legacyMapCache.get(accountId);
+          if (!legacyMap) {
+            legacyMap = readLegacySessionMap(meta.legacySessionsPath);
+            legacyMapCache.set(accountId, legacyMap);
+          }
+          const expIso = legacyMap[endpoint]?.token_expires_at;
+          if (expIso) {
+            const parsed = Date.parse(expIso);
+            if (Number.isFinite(parsed)) {
+              tokenExpiresAtMs = parsed;
+            }
+          }
+        }
+        const rtSessionExp = runtimeSessions[endpoint]?.tokenExpiresAt;
+        if (tokenExpiresAtMs === null && rtSessionExp) {
+          const parsed = Date.parse(rtSessionExp);
+          if (Number.isFinite(parsed)) {
+            tokenExpiresAtMs = parsed;
+          }
+        }
+
+        const entry = this.createEntry({
+          endpoint,
+          accountId,
+          isGhost,
+          leaseState,
+          leaseKeepAlive: lease.keepAliveEnabled,
+          enabled,
+          tokenExpiresAtMs,
+          nowMs,
+        });
+        const persisted = persistedState?.endpoints[endpoint];
+        if (persisted && persisted.accountId === accountId) {
+          entry.lastKernelPingAtMs = this.parseTimestampMs(persisted.lastKernelPingAt);
+          entry.kernelActionReason = persisted.kernelActionReason;
+          entry.kernelPausedIdle = Boolean(persisted.kernelPausedIdle);
+          entry.consecutiveIdleProbes = persisted.consecutiveIdleProbes;
+          const persistedTokenRef = this.parseTimestampMs(persisted.lastTokenRefreshAt);
+          if (persistedTokenRef !== null) {
+            entry.lastTokenRefreshSuccessAtMs = persistedTokenRef;
+          }
+        }
+        this.entries.set(endpoint, entry);
+      }
+    } catch {
+      // ignore transient disk read failures; next tick will retry
+    }
+  }
+
   async hydrateFromStore(): Promise<void> {
     try {
+      const fpBefore = this.computeDiskFingerprint();
       const storeAny = this.store as Partial<PluginStore>;
       const runtimeSessionsPromise: Promise<Record<string, { tokenExpiresAt?: string }>> =
         typeof storeAny.listRuntimeSessions === 'function'
@@ -667,6 +849,9 @@ export class KeepAliveManager {
         }
         this.entries.set(endpoint, entry);
       }
+
+      this.hydrated = true;
+      this.lastDiskFingerprint = fpBefore;
 
       if (this.started) {
         this.maybeEnsureDaemon();
@@ -1184,6 +1369,7 @@ export class KeepAliveManager {
   }
 
   async tick(): Promise<void> {
+    await this.syncFromDiskIfChanged();
     const nowMs = this.now();
     const extDaemon = this.isExternalDaemonHealthy(nowMs);
     const shouldCheckKernel =

@@ -32,7 +32,7 @@
 
 </div>
 
-> **Scope & Non-Affiliation**: Independent open-source project (`GPL-3.0-only`), **not affiliated with or endorsed by Google LLC**. Currently targets **Google Antigravity** first — need Claude Code, Cursor, Codex, Windsurf, Cline, or Zed? **[Request a Harness](https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml)** and support will be added promptly.
+> **Scope & Non-Affiliation**: Independent open-source project (`GPL-3.0-only`), **not affiliated with or endorsed by Google LLC**. Supports **Google Antigravity** natively (`ui://` Sidecar), one-command single-source `--harness` registration for **Codex** and **DeepSeek Harness**, and **zero-code-change compatibility with any standard MCP client** (Claude Code, Cursor, Windsurf, Gemini CLI, Cline, Zed, etc.) — want a dedicated one-command `--harness` installer preset? **[Request a Harness Preset](https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml)**.
 
 ---
 
@@ -86,9 +86,9 @@
   <img src="docs/images/architecture.png" width="100%" alt="Colab GPU v1.3.4 Dual-Visibility MCP Architecture" />
 </p>
 
-**Strict Dual-Visibility Boundary (`18` Agent Tools vs. `32` App-Only UI Tools)**:
+**Strict Dual-Visibility Boundary (`18` Agent Tools vs. `33` App-Only UI Tools)**:
 - **Model-Visible (`colab_*`, 18 tools)**: `colab_open_panel`, `colab_status`, `colab_discover_ready_cards`, `colab_claim_card`, `colab_refresh_card_token`, `colab_release_card`, `colab_race_start`, `colab_race_status`, `colab_race_stop`, `colab_task_create`, `colab_task_update`, `colab_task_list`, `colab_task_remove`, `colab_exec`, `colab_exec_logs`, `colab_files`, `colab_kernel`, `colab_mount_drive`.
-- **App-Only UI (`app_*`, 32 tools, `visibility: ['app']`)**: Hidden from LLM context — covers OAuth, credential freeze/delete, proxy pool probes, balance batches, keep-alive toggles, Drive OAuth UI, `🤗 Model Hub` vault (`app_hub_*`), and SHA-256 verified self-updates (`app_check_update` / `app_apply_update`).
+- **App-Only UI (`app_*`, 33 tools, `visibility: ['app']`)**: Hidden from LLM context via `visibility: ['app']` on MCP-App hosts and capability-negotiated pre-connect disabling on standard MCP hosts — covers OAuth, credential freeze/delete, proxy pool probes, balance batches, keep-alive toggles, Drive OAuth UI, `🤗 Model Hub` vault (`app_hub_*`), and SHA-256 verified self-updates (`app_check_update` / `app_apply_update`).
 
 <details>
 <summary><strong>Technical Deep Dive (Concurrency, Daemon Keep-Alive, Auto-ETA, Security)</strong></summary>
@@ -105,7 +105,7 @@
 
 ## Quick Start
 
-> **Requires**: `Node.js >= 22.0.0` and **Google Antigravity** ([request another harness](https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml)).
+> **Requires**: `Node.js >= 22.0.0` with **Google Antigravity** (native `ui://` Sidecar), **Codex** / **DeepSeek Harness** (one-command `--harness`), or **any standard MCP client** such as Claude Code, Cursor, Windsurf, Gemini CLI, Cline, or Zed ([request a one-command `--harness` preset](https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml)).
 
 ### Option A: Portable Release Bundle (Recommended · Zero `npm install`)
 
@@ -124,6 +124,53 @@
 git clone https://github.com/Gruu6y/Colab-GPU.git && cd Colab-GPU
 npm ci && npm run build && npm run install:plugin
 ```
+
+---
+
+## Multi-Harness Support (Codex, DeepSeek Harness & Any MCP Client)
+
+Colab GPU uses a **single-source architecture**: `~/.gemini/config/plugins/agy-colab` remains the single canonical runtime and skill installation, while **Codex** (`~/.codex/config.toml`) and **DeepSeek Harness** (`~/.dsh/profiles/*/cordis.patch.yml`) register managed MCP entries and symlinked skills pointing straight to it — and **any other standard MCP client** works out-of-the-box with zero code changes.
+
+- **Zero-impact Antigravity default**: Running `node scripts/install-plugin.mjs` or `node install-portable.mjs` without `--harness` installs **only** for Antigravity and never touches `~/.codex` or `~/.dsh`.
+- **Single-source upgrades**: Upgrading `~/.gemini/config/plugins/agy-colab` (via `update-plugin.mjs` or the UI updater) updates every registered harness at once with zero file duplication.
+- **Capability-Negotiated Zero Context Bloat**: During MCP `initialize`, standard MCP hosts automatically receive only the `18` `colab_*` agent tools while all `33` `app_*` UI tools stay disabled from `tools/list`, with zero impact on Antigravity's native `ui://` Sidecar.
+- **Standalone Local Web Console**: In non-MCP-App hosts, `colab_open_panel` automatically opens an authenticated `127.0.0.1` Web Console; for headless/SSH setups, launch it with `node dist/colab-run.mjs ui` and local port forwarding.
+
+```bash
+# From source checkout (ensures canonical install, then registers harness config + skill link)
+node scripts/install-plugin.mjs --harness all           # Antigravity + Codex + DeepSeek Harness
+node scripts/install-plugin.mjs --harness codex         # Codex (+ canonical install)
+node scripts/install-plugin.mjs --harness dsh           # DeepSeek Harness (+ canonical install)
+node scripts/install-plugin.mjs --uninstall-harness all # Remove Codex/DSH entries & skill links (keeps plugin & data)
+
+# From portable release bundle
+node install-portable.mjs --harness all
+
+# Launch local 127.0.0.1 Web Console manually (supports SSH local port forwarding)
+node dist/colab-run.mjs ui
+```
+
+<details>
+<summary><strong>Register Any Other Standard MCP Agent (Claude Code, Cursor, Windsurf, Gemini CLI, Cline, Zed…)</strong></summary>
+
+Zero code changes are required — after installing the canonical bundle (`node install-portable.mjs` or `npm run install:plugin`), register `dist/server.mjs` in your host's MCP configuration:
+
+```json
+{
+  "mcpServers": {
+    "agy-colab": {
+      "command": "node",
+      "args": ["/path/to/home/.gemini/config/plugins/agy-colab/dist/server.mjs"]
+    }
+  }
+}
+```
+
+- **Tool timeout**: Set your host's MCP tool timeout to **`330s` (`330000 ms`)** if configurable so long-poll `colab_race_start` / `colab_exec` calls do not time out prematurely.
+- **Optional zero-waste skill**: Symlink (or create a Windows Directory Junction for) `~/.gemini/config/plugins/agy-colab/skills/colab-agent-workflow` into your host's skills/rules directory.
+- **Control panel**: Ask your agent to call `colab_open_panel` (or run `node ~/.gemini/config/plugins/agy-colab/dist/colab-run.mjs ui`) to open the authenticated `127.0.0.1` Web Console.
+
+</details>
 
 ---
 
@@ -158,7 +205,7 @@ npm run version:check    # Verify single SemVer SSOT across manifests, code & do
 npm run typecheck        # Typecheck React UI & MCP Server
 npm run build            # Build dist/ui/index.html, server.mjs, task-ping.mjs & colab-run.mjs
 npm run test:gates       # Run architecture, XSS/secret hygiene, zero-demo & asset gates
-npm test                 # Run all 13 unit & MCP stdio integration test suites
+npm test                 # Run all 17 unit & MCP stdio integration test suites
 npm run install:plugin   # Deploy to ~/.gemini/config/plugins/agy-colab (-- --copy-deps)
 npm run update:plugin    # Check/apply SHA-256 verified GitHub Release updates (-- --check)
 npm run package:release  # Build portable .zip / .tar.gz bundles + SHA256SUMS.txt
@@ -175,15 +222,16 @@ Colab-GPU/
 ├── scripts/                              # install-plugin, update-plugin, check-version, package-release
 ├── src/
 │   ├── server/
-│   │   ├── index.ts                      # MCP stdio entry & ui:// resource host
+│   │   ├── index.ts                      # MCP stdio entry, capability bridge & ui:// resource host
 │   │   ├── colab/                        # auth, api, racer, keepalive, keepalive-daemon, progress-signal, runtime, runtime-exec, hub
 │   │   ├── cli/                          # task-ping.ts & colab-run.ts (zero-token CLIs)
 │   │   ├── net/                          # http.ts & proxy-pool.ts
 │   │   ├── state/                        # file-lock, store, task-eta, balance-ledger, dashboard-cache, legacy-sync
+│   │   ├── ui/                           # loopback-server.ts & loopback-client.ts (127.0.0.1 web console)
 │   │   ├── updater/                      # SHA-256 verified GitHub Release updater
-│   │   └── tools/                        # agent-tools.ts (18 colab_*), app-tools.ts (32 app_*), dashboard.ts
+│   │   └── tools/                        # agent-tools.ts (18 colab_*), app-tools.ts (33 app_*), dashboard.ts
 │   └── ui/                               # React 19 single-file MCP App console
-└── tests/                                # 13 domain & architectural gate suites (node:test)
+└── tests/                                # 17 domain & architectural gate suites (node:test)
 ```
 
 </details>

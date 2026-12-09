@@ -267,7 +267,13 @@ test('MCP stdio exposes colab_task_* tools and reflects live updates in app_get_
   try {
     await client.request('initialize', {
       protocolVersion: '2025-03-26',
-      capabilities: {},
+      capabilities: {
+        extensions: {
+          'io.modelcontextprotocol/ui': {
+            mimeTypes: ['text/html;profile=mcp-app'],
+          },
+        },
+      },
       clientInfo: { name: 'tasks-test', version: '1.0.0' },
     });
     client.notify('notifications/initialized', {});

@@ -39,6 +39,13 @@ export interface RegisterAgentToolsOptions {
   taskPingScriptPath?: string;
   colabRunScriptPath?: string;
   executor?: RuntimeExecutor;
+  isMcpAppClient?: () => boolean;
+  openFallbackPanel?: () => Promise<{
+    port: number;
+    baseUrl: string;
+    openedBrowser: boolean;
+    pid: number | null;
+  }>;
 }
 
 const DEFAULT_TASK_PING_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), 'task-ping.mjs');
@@ -740,19 +747,35 @@ export function registerAgentTools(
         keepAlive,
       });
       const frozenCount = data.accounts.filter((a) => a.frozen).length;
-      const summary =
+      let summary =
         data.accounts.length === 0
           ? 'Colab GPU 面板已打开（当前尚未导入或登录账号，可在面板中一键登录 Google 账号或导入本机账号）。'
           : `Colab GPU：${data.accounts.length} 个账号${frozenCount > 0 ? `（含 ${frozenCount} 个已冻结）` : ''}，总余额 ${data.totals.totalBalance.toFixed(2)} CU，活跃 GPU ${data.totals.activeRuntimeCount} 张（${data.totals.totalHourlyBurn.toFixed(2)} CU/hr）${data.totals.ghostCount > 0 ? `，⚠️ 发现 ${data.totals.ghostCount} 张幽灵卡！` : ''}。`;
       const visibleRaces = getVisibleRacesSafe(racer)
         .map((r) => sanitizeRaceSnapshot(r))
         .filter((r): r is RaceJobSnapshot => Boolean(r));
+
+      let loopbackStructured: Record<string, unknown> = {};
+      if (options?.isMcpAppClient && options.isMcpAppClient() === false && options.openFallbackPanel) {
+        const panel = await options.openFallbackPanel();
+        const fallbackLine = panel.openedBrowser
+          ? `已在系统浏览器打开本地 Colab GPU 控制台（${panel.baseUrl}）。`
+          : `当前环境无法自动拉起浏览器，请在本机终端执行 \`node "${colabRunScriptPath}" ui\`（支持 SSH 本地端口转发）打开控制台。`;
+        summary = `${summary}\n${fallbackLine}`;
+        loopbackStructured = {
+          panelMode: 'loopback',
+          panelBaseUrl: panel.baseUrl,
+          browserOpened: panel.openedBrowser,
+        };
+      }
+
       return {
         content: [{ type: 'text', text: summary }],
         structuredContent: {
           ...data,
           activeRace: sanitizeRaceSnapshot(racer?.getSnapshot() ?? null),
           activeRaces: visibleRaces,
+          ...loopbackStructured,
         } as unknown as Record<string, unknown>,
       };
     }
