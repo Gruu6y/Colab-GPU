@@ -1,12 +1,24 @@
 import { scrubProxyCredentialsFromText } from '../net/proxy-pool.js';
+import { isPidAlive } from '../state/file-lock.js';
 import {
   readLegacySessionMap,
   refreshLegacySessionTokenAsync,
   type LegacySessionRecord,
 } from '../state/legacy-sync.js';
-import type { PluginStore } from '../state/store.js';
+import {
+  effectiveFinishAt,
+  getActiveTaskBoundEndpoints,
+  type PersistedKeepAliveDaemonInfo,
+  type PersistedKeepAliveEndpointStatus,
+  type PersistedKeepAliveState,
+  type PluginStore,
+} from '../state/store.js';
 import type { ColabApiClient, KeepAlivePingResult } from './api.js';
-import { formatShapeLabel } from './runtime.js';
+import {
+  formatShapeLabel,
+  type RuntimeKernelSummary,
+  type RuntimeResourcesSnapshot,
+} from './runtime.js';
 
 export const KEEP_ALIVE_INTERVAL_MS = 60_000;
 export const KEEP_ALIVE_TICK_MS = 10_000;
@@ -17,6 +29,147 @@ export const KEEP_ALIVE_MAX_CONCURRENCY = 4;
 export const TOKEN_REFRESH_LEAD_MS = 15 * 60_000;
 export const TOKEN_REFRESH_FALLBACK_INTERVAL_MS = 40 * 60_000;
 export const TOKEN_REFRESH_MIN_RETRY_MS = 5 * 60_000;
+
+export const KERNEL_KEEP_ALIVE_INTERVAL_MS = 180_000;
+export const KERNEL_ACTIVITY_FRESH_MS = 150_000;
+export const KERNEL_IDLE_PAUSE_PROBES = 3;
+export const KERNEL_VRAM_ACTIVE_GB = 0.5;
+export const KERNEL_GPU_UTIL_ACTIVE_PCT = 5;
+export const DAEMON_HEALTHY_STALE_MS = 90_000;
+export const DAEMON_ENSURE_DEBOUNCE_MS = 20_000;
+
+export const REMOTE_ACTIVE_PROBE_PYTHON = [
+  '# agy_keepalive_probe',
+  'import glob as _g, json as _j, os as _o',
+  '_act = False',
+  "for _mp in _g.glob('/tmp/agy_jobs/*/meta.json'):",
+  '    try:',
+  '        with open(_mp, "r", encoding="utf-8") as _f:',
+  '            _d = _j.load(_f)',
+  "        _pid = int(_d.get('pid') or 0)",
+  "        if _d.get('status') == 'running' and _pid > 0 and _o.path.exists(f'/proc/{_pid}'):",
+  '            _act = True',
+  '            break',
+  '    except Exception:',
+  '        pass',
+  'if not _act:',
+  "    _pats = ('pip ', 'pip3 ', 'uv ', 'huggingface', 'hf_hub', 'git clone', 'wget ', 'curl ', 'aria2c', 'torchrun', 'accelerate', 'deepspeed', 'train_')",
+  "    for _cp in _g.glob('/proc/[0-9]*/cmdline'):",
+  '        try:',
+  "            with open(_cp, 'rb') as _cf:",
+  "                _cmd = _cf.read().replace(b'\\x00', b' ').decode('utf-8', 'ignore').lower()",
+  "            if 'agy_keepalive_probe' in _cmd:",
+  '                continue',
+  '            if any(_p in _cmd for _p in _pats):',
+  '                _act = True',
+  '                break',
+  '        except Exception:',
+  '            pass',
+  "print('__AGY_KA__:ACTIVE' if _act else '__AGY_KA__:IDLE')",
+].join('\n');
+
+export type KernelHeartbeatAction = 'skip' | 'noop' | 'probe';
+
+export interface KernelHeartbeatDecision {
+  action: KernelHeartbeatAction;
+  reason: string;
+  resetIdle: boolean;
+}
+
+export interface KernelHeartbeatContext {
+  enabled: boolean;
+  isGhost: boolean;
+  leaseState?: 'ready' | 'in_use';
+  kernelKeepAlive: boolean;
+  lastKernelPingAtMs: number | null;
+  kernelPausedIdle: boolean;
+  lastKernelPausedAtMs: number | null;
+  consecutiveIdleProbes: number;
+  resources: RuntimeResourcesSnapshot | null;
+  kernels: RuntimeKernelSummary | null;
+  hasShellKernel: boolean;
+  proxyReady: boolean;
+  hasActiveTask: boolean;
+  nowMs: number;
+  kernelIntervalMs?: number;
+  kernelActivityFreshMs?: number;
+  idlePauseThreshold?: number;
+  vramActiveGb?: number;
+  gpuUtilActivePct?: number;
+}
+
+/**
+ * Pure decision function for companion `shell`-kernel keep-alive.
+ * Keeps `in_use` detached background jobs alive while auto-pausing when genuinely idle
+ * and never touching `ready` or `ghost` cards.
+ */
+export function decideKernelHeartbeat(ctx: KernelHeartbeatContext): KernelHeartbeatDecision {
+  if (!ctx.enabled || ctx.isGhost || ctx.leaseState === 'ready' || !ctx.kernelKeepAlive) {
+    return { action: 'skip', reason: 'not_eligible', resetIdle: false };
+  }
+
+  const intervalMs = Math.max(1_000, ctx.kernelIntervalMs ?? KERNEL_KEEP_ALIVE_INTERVAL_MS);
+  const freshMs = Math.max(1_000, ctx.kernelActivityFreshMs ?? KERNEL_ACTIVITY_FRESH_MS);
+  const idlePauseThreshold = Math.max(1, ctx.idlePauseThreshold ?? KERNEL_IDLE_PAUSE_PROBES);
+  const vramThreshold = ctx.vramActiveGb ?? KERNEL_VRAM_ACTIVE_GB;
+  const gpuThreshold = ctx.gpuUtilActivePct ?? KERNEL_GPU_UTIL_ACTIVE_PCT;
+
+  if (ctx.lastKernelPingAtMs !== null && ctx.nowMs - ctx.lastKernelPingAtMs < intervalMs) {
+    return { action: 'skip', reason: 'cooldown', resetIdle: false };
+  }
+
+  if (ctx.kernels && ctx.kernels.busyKernelCount > 0) {
+    return { action: 'skip', reason: 'kernel_busy', resetIdle: true };
+  }
+
+  const lastActMs = ctx.kernels?.lastActivityAt ? Date.parse(ctx.kernels.lastActivityAt) : NaN;
+  const resumedExternally =
+    ctx.kernelPausedIdle &&
+    Number.isFinite(lastActMs) &&
+    ctx.lastKernelPausedAtMs !== null &&
+    lastActMs > ctx.lastKernelPausedAtMs;
+
+  if (Number.isFinite(lastActMs) && ctx.nowMs - lastActMs < freshMs) {
+    return { action: 'skip', reason: 'activity_fresh', resetIdle: resumedExternally };
+  }
+
+  const vramActive = ctx.resources?.vramUsedGb != null && ctx.resources.vramUsedGb >= vramThreshold;
+  const gpuActive = ctx.resources?.gpuUtilPct != null && ctx.resources.gpuUtilPct >= gpuThreshold;
+
+  if (vramActive || gpuActive || ctx.hasActiveTask) {
+    const reason = vramActive ? 'vram_active' : gpuActive ? 'gpu_active' : 'task_active';
+    return { action: 'noop', reason, resetIdle: true };
+  }
+
+  if (ctx.kernelPausedIdle && ctx.consecutiveIdleProbes >= idlePauseThreshold && !resumedExternally) {
+    return { action: 'skip', reason: 'paused_idle', resetIdle: false };
+  }
+
+  if (!ctx.proxyReady || (ctx.resources === null && ctx.kernels === null)) {
+    return { action: 'skip', reason: 'telemetry_unavailable', resetIdle: false };
+  }
+
+  if (!ctx.hasShellKernel && ctx.kernels !== null && ctx.kernels.kernelCount === 0) {
+    return { action: 'skip', reason: 'no_kernel_to_probe', resetIdle: false };
+  }
+
+  return { action: 'probe', reason: 'check_bg_jobs', resetIdle: resumedExternally };
+}
+
+export interface KeepAliveKernelInspection {
+  resources: RuntimeResourcesSnapshot | null;
+  kernels: RuntimeKernelSummary | null;
+  hasShellKernel: boolean;
+  proxyReady: boolean;
+}
+
+export interface KeepAliveKernelBridge {
+  inspectRuntimeForKeepAlive(endpoint: string, signal?: AbortSignal): Promise<KeepAliveKernelInspection>;
+  runShellKeepAlive(
+    endpoint: string,
+    mode: 'noop' | 'probe'
+  ): Promise<{ ok: boolean; active?: boolean; error?: string }>;
+}
 
 /**
  * Resolve effective keep-alive state from explicit per-endpoint override,
@@ -36,6 +189,7 @@ export interface ObservedKeepAliveRuntime {
   endpoint: string;
   accountId: string;
   isGhost: boolean;
+  leaseState?: 'ready' | 'in_use';
   leaseKeepAlive?: boolean;
   tokenExpiresInSeconds?: number;
 }
@@ -47,6 +201,11 @@ export interface RuntimeKeepAliveStatus {
   lastError: string | null;
   consecutiveFailures: number;
   lastTokenRefreshAt?: string | null;
+  lastKernelPingAt?: string | null;
+  kernelActionReason?: string | null;
+  kernelPausedIdle?: boolean;
+  daemonPid?: number | null;
+  daemonActive?: boolean;
 }
 
 export interface KeepAliveManagerOptions {
@@ -59,6 +218,15 @@ export interface KeepAliveManagerOptions {
   tokenRefreshLeadMs?: number;
   tokenRefreshFallbackIntervalMs?: number;
   tokenRefreshMinRetryMs?: number;
+  kernelIntervalMs?: number;
+  kernelInspectIntervalMs?: number;
+  kernelActivityFreshMs?: number;
+  kernelIdlePauseProbes?: number;
+  daemonHealthyStaleMs?: number;
+  isPidAliveFn?: (pid: number) => boolean;
+  ensureDaemonFn?: () => Promise<void> | void;
+  isDaemonProcess?: boolean;
+  kernelBridge?: KeepAliveKernelBridge | null;
   now?: () => number;
 }
 
@@ -66,6 +234,7 @@ interface TrackedEntry {
   endpoint: string;
   accountId: string;
   isGhost: boolean;
+  leaseState?: 'ready' | 'in_use';
   leaseKeepAlive?: boolean;
   enabled: boolean;
   inFlight: boolean;
@@ -80,6 +249,13 @@ interface TrackedEntry {
   lastTokenRefreshAttemptAtMs: number | null;
   lastTokenRefreshSuccessAtMs: number | null;
   tokenRefreshInFlight: boolean;
+  kernelInFlight: boolean;
+  lastKernelAttemptAtMs: number | null;
+  lastKernelPingAtMs: number | null;
+  kernelActionReason: string | null;
+  kernelPausedIdle: boolean;
+  lastKernelPausedAtMs: number | null;
+  consecutiveIdleProbes: number;
 }
 
 function isAuthFailureMessage(msg?: string): boolean {
@@ -114,10 +290,23 @@ export class KeepAliveManager {
   private readonly tokenRefreshLeadMs: number;
   private readonly tokenRefreshFallbackIntervalMs: number;
   private readonly tokenRefreshMinRetryMs: number;
+  private readonly kernelIntervalMs: number;
+  private readonly kernelInspectIntervalMs: number;
+  private readonly kernelActivityFreshMs: number;
+  private readonly kernelIdlePauseProbes: number;
+  private readonly daemonHealthyStaleMs: number;
+  private readonly isPidAliveFn: (pid: number) => boolean;
+  private readonly ensureDaemonFn?: () => Promise<void> | void;
+  private readonly isDaemonProcess: boolean;
   private readonly now: () => number;
 
   private readonly entries = new Map<string, TrackedEntry>();
+  private kernelBridge: KeepAliveKernelBridge | null = null;
   private defaultKeepAlive = true;
+  private persistentKeepAlive = true;
+  private kernelKeepAlive = true;
+  private lastDaemonEnsureAtMs: number | null = null;
+  private daemonEnsureInFlight = false;
   private timer: NodeJS.Timeout | null = null;
   private abortController: AbortController | null = null;
   private started = false;
@@ -140,7 +329,36 @@ export class KeepAliveManager {
       options.tokenRefreshFallbackIntervalMs ?? TOKEN_REFRESH_FALLBACK_INTERVAL_MS
     );
     this.tokenRefreshMinRetryMs = Math.max(1_000, options.tokenRefreshMinRetryMs ?? TOKEN_REFRESH_MIN_RETRY_MS);
+    this.kernelIntervalMs = Math.max(1_000, options.kernelIntervalMs ?? KERNEL_KEEP_ALIVE_INTERVAL_MS);
+    this.kernelInspectIntervalMs = Math.max(
+      1_000,
+      options.kernelInspectIntervalMs ?? Math.min(this.kernelIntervalMs, KEEP_ALIVE_INTERVAL_MS)
+    );
+    this.kernelActivityFreshMs = Math.max(1_000, options.kernelActivityFreshMs ?? KERNEL_ACTIVITY_FRESH_MS);
+    this.kernelIdlePauseProbes = Math.max(1, options.kernelIdlePauseProbes ?? KERNEL_IDLE_PAUSE_PROBES);
+    this.daemonHealthyStaleMs = Math.max(10_000, options.daemonHealthyStaleMs ?? DAEMON_HEALTHY_STALE_MS);
+    this.isPidAliveFn = options.isPidAliveFn ?? isPidAlive;
+    this.ensureDaemonFn = options.ensureDaemonFn;
+    this.isDaemonProcess = Boolean(options.isDaemonProcess);
+    this.kernelBridge = options.kernelBridge ?? null;
     this.now = options.now ?? (() => Date.now());
+  }
+
+  setKernelBridge(bridge: KeepAliveKernelBridge | null): void {
+    this.kernelBridge = bridge;
+  }
+
+  hasEnabledEntries(): boolean {
+    for (const entry of this.entries.values()) {
+      if (entry.enabled) return true;
+    }
+    return false;
+  }
+
+  private parseTimestampMs(raw: string | null | undefined): number | null {
+    if (!raw || typeof raw !== 'string') return null;
+    const ms = Date.parse(raw);
+    return Number.isFinite(ms) ? ms : null;
   }
 
   private resolveExpiresAtMs(tokenExpiresInSeconds: number | undefined, nowMs: number): number | null {
@@ -154,6 +372,7 @@ export class KeepAliveManager {
     endpoint: string;
     accountId: string;
     isGhost: boolean;
+    leaseState?: 'ready' | 'in_use';
     leaseKeepAlive?: boolean;
     enabled: boolean;
     tokenExpiresAtMs: number | null;
@@ -163,6 +382,7 @@ export class KeepAliveManager {
       endpoint: params.endpoint,
       accountId: params.accountId,
       isGhost: params.isGhost,
+      leaseState: params.leaseState,
       leaseKeepAlive: params.leaseKeepAlive,
       enabled: params.enabled,
       inFlight: false,
@@ -177,6 +397,13 @@ export class KeepAliveManager {
       lastTokenRefreshAttemptAtMs: null,
       lastTokenRefreshSuccessAtMs: null,
       tokenRefreshInFlight: false,
+      kernelInFlight: false,
+      lastKernelAttemptAtMs: null,
+      lastKernelPingAtMs: null,
+      kernelActionReason: null,
+      kernelPausedIdle: false,
+      lastKernelPausedAtMs: null,
+      consecutiveIdleProbes: 0,
     };
   }
 
@@ -214,14 +441,169 @@ export class KeepAliveManager {
     }
   }
 
+  private readPersistedStateSafe(): PersistedKeepAliveState | null {
+    const storeAny = this.store as Partial<PluginStore>;
+    if (typeof storeAny.readKeepAliveStateSync !== 'function') {
+      return null;
+    }
+    try {
+      return storeAny.readKeepAliveStateSync();
+    } catch {
+      return null;
+    }
+  }
+
+  isExternalDaemonHealthy(nowMs = this.now()): {
+    healthy: boolean;
+    daemon: PersistedKeepAliveDaemonInfo | null;
+    state: PersistedKeepAliveState | null;
+  } {
+    if (this.isDaemonProcess) {
+      return { healthy: false, daemon: null, state: null };
+    }
+    const state = this.readPersistedStateSafe();
+    const daemon = state?.daemon ?? null;
+    if (!state || !daemon || daemon.pid === process.pid) {
+      return { healthy: false, daemon: null, state };
+    }
+    if (state.stopRequestedAt) {
+      const stopMs = this.parseTimestampMs(state.stopRequestedAt);
+      const startedMs = this.parseTimestampMs(daemon.startedAt);
+      if (stopMs !== null && (startedMs === null || stopMs >= startedMs)) {
+        return { healthy: false, daemon, state };
+      }
+    }
+    const updatedMs = this.parseTimestampMs(daemon.updatedAt);
+    if (updatedMs === null || nowMs - updatedMs > this.daemonHealthyStaleMs) {
+      return { healthy: false, daemon, state };
+    }
+    if (!this.isPidAliveFn(daemon.pid)) {
+      return { healthy: false, daemon, state };
+    }
+    return { healthy: true, daemon, state };
+  }
+
+  private maybeEnsureDaemon(force = false): void {
+    if (this.isDaemonProcess || !this.started || !this.persistentKeepAlive || !this.ensureDaemonFn) {
+      return;
+    }
+    if (!this.hasEnabledEntries()) {
+      return;
+    }
+    const nowMs = this.now();
+    if (this.daemonEnsureInFlight) return;
+    if (!force && this.lastDaemonEnsureAtMs !== null && nowMs - this.lastDaemonEnsureAtMs < DAEMON_ENSURE_DEBOUNCE_MS) {
+      return;
+    }
+    const ext = this.isExternalDaemonHealthy(nowMs);
+    if (ext.healthy) {
+      return;
+    }
+
+    this.daemonEnsureInFlight = true;
+    this.lastDaemonEnsureAtMs = nowMs;
+    Promise.resolve()
+      .then(() => this.ensureDaemonFn?.())
+      .catch(() => {
+        // Ignore background daemon launch failures; in-process KeepAliveManager remains active fallback
+      })
+      .finally(() => {
+        this.daemonEnsureInFlight = false;
+      });
+  }
+
+  private maxNullableMs(a: number | null, b: number | null): number | null {
+    if (a === null) return b;
+    if (b === null) return a;
+    return Math.max(a, b);
+  }
+
+  private toPersistedEndpointStatus(entry: TrackedEntry, nowIso: string): PersistedKeepAliveEndpointStatus {
+    return {
+      endpoint: entry.endpoint,
+      accountId: entry.accountId,
+      isGhost: entry.isGhost,
+      ...(entry.leaseState ? { leaseState: entry.leaseState } : {}),
+      enabled: entry.enabled,
+      lastHeartbeatAt: entry.lastSuccessAtMs !== null ? new Date(entry.lastSuccessAtMs).toISOString() : null,
+      lastAttemptAt: entry.lastAttemptAtMs !== null ? new Date(entry.lastAttemptAtMs).toISOString() : null,
+      lastError: entry.lastError ? scrubProxyCredentialsFromText(entry.lastError) : null,
+      consecutiveFailures: entry.consecutiveFailures,
+      lastTokenRefreshAt:
+        entry.lastTokenRefreshSuccessAtMs !== null
+          ? new Date(entry.lastTokenRefreshSuccessAtMs).toISOString()
+          : null,
+      lastKernelPingAt: entry.lastKernelPingAtMs !== null ? new Date(entry.lastKernelPingAtMs).toISOString() : null,
+      kernelActionReason: entry.kernelActionReason ? scrubProxyCredentialsFromText(entry.kernelActionReason) : null,
+      kernelPausedIdle: entry.kernelPausedIdle,
+      consecutiveIdleProbes: entry.consecutiveIdleProbes,
+      updatedAt: nowIso,
+    };
+  }
+
+  async persistStateToStore(options?: { pruneUntracked?: boolean }): Promise<void> {
+    const storeAny = this.store as Partial<PluginStore>;
+    if (typeof storeAny.mutateKeepAliveState !== 'function') {
+      return;
+    }
+    const nowIso = new Date(this.now()).toISOString();
+    await storeAny.mutateKeepAliveState((current) => {
+      const nextEndpoints: Record<string, PersistedKeepAliveEndpointStatus> = options?.pruneUntracked
+        ? {}
+        : { ...current.endpoints };
+      for (const entry of this.entries.values()) {
+        const prev = current.endpoints[entry.endpoint];
+        const candidate = this.toPersistedEndpointStatus(entry, nowIso);
+        if (prev && !this.isDaemonProcess) {
+          const prevHb = this.parseTimestampMs(prev.lastHeartbeatAt);
+          const nextHb = this.parseTimestampMs(candidate.lastHeartbeatAt);
+          const mergedHb = this.maxNullableMs(prevHb, nextHb);
+          if (mergedHb !== null) {
+            candidate.lastHeartbeatAt = new Date(mergedHb).toISOString();
+          }
+          const prevRef = this.parseTimestampMs(prev.lastTokenRefreshAt);
+          const nextRef = this.parseTimestampMs(candidate.lastTokenRefreshAt);
+          const mergedRef = this.maxNullableMs(prevRef, nextRef);
+          if (mergedRef !== null) {
+            candidate.lastTokenRefreshAt = new Date(mergedRef).toISOString();
+          }
+          const prevKern = this.parseTimestampMs(prev.lastKernelPingAt);
+          const nextKern = this.parseTimestampMs(candidate.lastKernelPingAt);
+          const mergedKern = this.maxNullableMs(prevKern, nextKern);
+          if (mergedKern !== null) {
+            candidate.lastKernelPingAt = new Date(mergedKern).toISOString();
+          }
+        }
+        nextEndpoints[entry.endpoint] = candidate;
+      }
+      return {
+        next: {
+          ...current,
+          endpoints: nextEndpoints,
+          updatedAt: nowIso,
+        },
+        result: undefined,
+      };
+    });
+  }
+
   async hydrateFromStore(): Promise<void> {
     try {
-      const [config, leases, accounts] = await Promise.all([
+      const storeAny = this.store as Partial<PluginStore>;
+      const runtimeSessionsPromise: Promise<Record<string, { tokenExpiresAt?: string }>> =
+        typeof storeAny.listRuntimeSessions === 'function'
+          ? storeAny.listRuntimeSessions().catch(() => ({} as Record<string, { tokenExpiresAt?: string }>))
+          : Promise.resolve({});
+      const [config, leases, accounts, runtimeSessions] = await Promise.all([
         this.store.getConfig(),
         this.store.getLeases(),
         this.store.listAccounts(),
+        runtimeSessionsPromise,
       ]);
       this.defaultKeepAlive = config.defaultKeepAlive;
+      this.persistentKeepAlive = config.persistentKeepAlive ?? true;
+      this.kernelKeepAlive = config.kernelKeepAlive ?? true;
+      const persistedState = this.readPersistedStateSafe();
       const activeAccountById = new Map(accounts.filter((a) => !a.frozen).map((a) => [a.id, a]));
       const legacyMapCache = new Map<string, Record<string, LegacySessionRecord>>();
       const nowMs = this.now();
@@ -232,6 +614,7 @@ export class KeepAliveManager {
         const meta = activeAccountById.get(accountId);
         if (!meta) continue;
         const isGhost = !Boolean(lease.state || lease.sessionName || lease.owner);
+        const leaseState: 'ready' | 'in_use' = lease.state === 'ready' ? 'ready' : 'in_use';
         const enabled = resolveEffectiveKeepAlive({
           isGhost,
           leaseKeepAlive: lease.keepAliveEnabled,
@@ -253,22 +636,40 @@ export class KeepAliveManager {
             }
           }
         }
+        const rtSessionExp = runtimeSessions[endpoint]?.tokenExpiresAt;
+        if (tokenExpiresAtMs === null && rtSessionExp) {
+          const parsed = Date.parse(rtSessionExp);
+          if (Number.isFinite(parsed)) {
+            tokenExpiresAtMs = parsed;
+          }
+        }
 
-        this.entries.set(
+        const entry = this.createEntry({
           endpoint,
-          this.createEntry({
-            endpoint,
-            accountId,
-            isGhost,
-            leaseKeepAlive: lease.keepAliveEnabled,
-            enabled,
-            tokenExpiresAtMs,
-            nowMs,
-          })
-        );
+          accountId,
+          isGhost,
+          leaseState,
+          leaseKeepAlive: lease.keepAliveEnabled,
+          enabled,
+          tokenExpiresAtMs,
+          nowMs,
+        });
+        const persisted = persistedState?.endpoints[endpoint];
+        if (persisted && persisted.accountId === accountId) {
+          entry.lastKernelPingAtMs = this.parseTimestampMs(persisted.lastKernelPingAt);
+          entry.kernelActionReason = persisted.kernelActionReason;
+          entry.kernelPausedIdle = Boolean(persisted.kernelPausedIdle);
+          entry.consecutiveIdleProbes = persisted.consecutiveIdleProbes;
+          const persistedTokenRef = this.parseTimestampMs(persisted.lastTokenRefreshAt);
+          if (persistedTokenRef !== null) {
+            entry.lastTokenRefreshSuccessAtMs = persistedTokenRef;
+          }
+        }
+        this.entries.set(endpoint, entry);
       }
 
       if (this.started) {
+        this.maybeEnsureDaemon();
         void this.tick();
       }
     } catch {
@@ -303,6 +704,9 @@ export class KeepAliveManager {
         const wasDisabled = !existing.enabled;
         existing.accountId = rt.accountId;
         existing.isGhost = rt.isGhost;
+        if (rt.leaseState) {
+          existing.leaseState = rt.leaseState;
+        }
         existing.leaseKeepAlive = rt.leaseKeepAlive;
         existing.enabled = nextEnabled;
         existing.consecutiveNotFound = 0;
@@ -315,8 +719,10 @@ export class KeepAliveManager {
             existing.lastError = null;
             existing.authError = false;
             existing.consecutiveFailures = 0;
+            existing.kernelPausedIdle = false;
+            existing.consecutiveIdleProbes = 0;
           }
-          if (this.started) {
+          if (this.started && !this.isExternalDaemonHealthy(nowMs).healthy) {
             void this.pingEndpoint(rt.endpoint);
           }
         }
@@ -327,23 +733,26 @@ export class KeepAliveManager {
             endpoint: rt.endpoint,
             accountId: rt.accountId,
             isGhost: rt.isGhost,
+            leaseState: rt.leaseState,
             leaseKeepAlive: rt.leaseKeepAlive,
             enabled: nextEnabled,
             tokenExpiresAtMs: nextExpiresAtMs,
             nowMs,
           })
         );
-        if (nextEnabled && this.started) {
+        if (nextEnabled && this.started && !this.isExternalDaemonHealthy(nowMs).healthy) {
           void this.pingEndpoint(rt.endpoint);
         }
       }
     }
+    this.maybeEnsureDaemon();
   }
 
   async onLeaseUpdated(params: {
     endpoint: string;
     accountId: string;
     isGhost: boolean;
+    leaseState?: 'ready' | 'in_use';
     leaseKeepAlive?: boolean;
     tokenExpiresInSeconds?: number;
   }): Promise<void> {
@@ -352,6 +761,8 @@ export class KeepAliveManager {
       const cfg = await this.store.getConfig();
       defaultKeepAlive = cfg.defaultKeepAlive;
       this.defaultKeepAlive = defaultKeepAlive;
+      this.persistentKeepAlive = cfg.persistentKeepAlive ?? true;
+      this.kernelKeepAlive = cfg.kernelKeepAlive ?? true;
     } catch {
       // fall back to cached defaultKeepAlive
     }
@@ -366,24 +777,35 @@ export class KeepAliveManager {
     const existing = this.entries.get(params.endpoint);
     if (existing) {
       const wasDisabled = !existing.enabled;
+      const prevLeaseState = existing.leaseState;
       existing.accountId = params.accountId;
       existing.isGhost = params.isGhost;
+      if (params.leaseState) {
+        existing.leaseState = params.leaseState;
+      }
       existing.leaseKeepAlive = params.leaseKeepAlive;
       existing.enabled = nextEnabled;
       existing.consecutiveNotFound = 0;
       if (nextExpiresAtMs !== null) {
         existing.tokenExpiresAtMs = nextExpiresAtMs;
       }
+      if (prevLeaseState !== existing.leaseState && existing.leaseState === 'in_use') {
+        existing.kernelPausedIdle = false;
+        existing.consecutiveIdleProbes = 0;
+      }
       if (nextEnabled && (wasDisabled || existing.lastAttemptAtMs === null)) {
         if (wasDisabled) {
           existing.lastError = null;
           existing.authError = false;
           existing.consecutiveFailures = 0;
+          existing.kernelPausedIdle = false;
+          existing.consecutiveIdleProbes = 0;
         }
-        if (this.started) {
+        if (this.started && !this.isExternalDaemonHealthy(nowMs).healthy) {
           void this.pingEndpoint(params.endpoint);
         }
       }
+      this.maybeEnsureDaemon(nextEnabled);
       return;
     }
 
@@ -393,22 +815,24 @@ export class KeepAliveManager {
         endpoint: params.endpoint,
         accountId: params.accountId,
         isGhost: params.isGhost,
+        leaseState: params.leaseState,
         leaseKeepAlive: params.leaseKeepAlive,
         enabled: nextEnabled,
         tokenExpiresAtMs: nextExpiresAtMs,
         nowMs,
       })
     );
-    if (nextEnabled && this.started) {
+    if (nextEnabled && this.started && !this.isExternalDaemonHealthy(nowMs).healthy) {
       void this.pingEndpoint(params.endpoint);
     }
+    this.maybeEnsureDaemon(nextEnabled);
   }
 
   setEndpointEnabled(
     endpoint: string,
     accountId: string | undefined,
     enabled: boolean,
-    options?: { isGhost?: boolean }
+    options?: { isGhost?: boolean; leaseState?: 'ready' | 'in_use' }
   ): void {
     const cleanEndpoint = endpoint.trim();
     if (!cleanEndpoint) return;
@@ -422,14 +846,22 @@ export class KeepAliveManager {
       if (typeof options?.isGhost === 'boolean') {
         existing.isGhost = options.isGhost;
       }
+      if (options?.leaseState) {
+        existing.leaseState = options.leaseState;
+      }
       existing.leaseKeepAlive = enabled;
       existing.enabled = enabled;
       existing.lastError = null;
       existing.consecutiveFailures = 0;
       existing.consecutiveNotFound = 0;
       existing.authError = false;
-      if (enabled && this.started) {
-        void this.pingEndpoint(cleanEndpoint);
+      existing.kernelPausedIdle = false;
+      existing.consecutiveIdleProbes = 0;
+      if (enabled) {
+        this.maybeEnsureDaemon(true);
+        if (this.started) {
+          void this.pingEndpoint(cleanEndpoint);
+        }
       }
       return;
     }
@@ -442,14 +874,36 @@ export class KeepAliveManager {
         endpoint: cleanEndpoint,
         accountId: cleanAccount,
         isGhost: Boolean(options?.isGhost),
+        leaseState: options?.leaseState,
         leaseKeepAlive: enabled,
         enabled,
         tokenExpiresAtMs: null,
         nowMs: this.now(),
       })
     );
-    if (enabled && this.started) {
-      void this.pingEndpoint(cleanEndpoint);
+    if (enabled) {
+      this.maybeEnsureDaemon(true);
+      if (this.started) {
+        void this.pingEndpoint(cleanEndpoint);
+      }
+    }
+  }
+
+  applyConfig(patch: {
+    defaultKeepAlive?: boolean;
+    persistentKeepAlive?: boolean;
+    kernelKeepAlive?: boolean;
+  }): void {
+    if (typeof patch.persistentKeepAlive === 'boolean') {
+      this.persistentKeepAlive = patch.persistentKeepAlive;
+    }
+    if (typeof patch.kernelKeepAlive === 'boolean') {
+      this.kernelKeepAlive = patch.kernelKeepAlive;
+    }
+    if (typeof patch.defaultKeepAlive === 'boolean') {
+      this.applyDefaultKeepAlive(patch.defaultKeepAlive);
+    } else if (this.persistentKeepAlive) {
+      this.maybeEnsureDaemon(true);
     }
   }
 
@@ -468,11 +922,14 @@ export class KeepAliveManager {
         entry.consecutiveFailures = 0;
         entry.consecutiveNotFound = 0;
         entry.authError = false;
-        if (this.started) {
+        entry.kernelPausedIdle = false;
+        entry.consecutiveIdleProbes = 0;
+        if (this.started && !this.isExternalDaemonHealthy().healthy) {
           void this.pingEndpoint(entry.endpoint);
         }
       }
     }
+    this.maybeEnsureDaemon();
   }
 
   untrackEndpoint(endpoint: string): void {
@@ -580,10 +1037,181 @@ export class KeepAliveManager {
     }
   }
 
+  private isKernelInspectDue(entry: TrackedEntry, nowMs: number): boolean {
+    if (!this.kernelKeepAlive || !this.kernelBridge) return false;
+    if (entry.isGhost || !entry.enabled || entry.leaseState === 'ready' || entry.authError || entry.kernelInFlight) {
+      return false;
+    }
+    if (entry.lastKernelAttemptAtMs === null) {
+      return true;
+    }
+    return nowMs - entry.lastKernelAttemptAtMs >= this.kernelInspectIntervalMs;
+  }
+
+  private async collectActiveTaskEndpoints(nowMs: number): Promise<Set<string>> {
+    const active = new Set<string>();
+    const storeAny = this.store as Partial<PluginStore>;
+    if (typeof storeAny.listTasks !== 'function') {
+      return active;
+    }
+    try {
+      const tasks = await storeAny.listTasks();
+      for (const task of tasks) {
+        if (task.status !== 'running') continue;
+        const updatedMs = this.parseTimestampMs(task.updatedAt);
+        const finishMs = this.parseTimestampMs(effectiveFinishAt(task));
+        const isFresh = updatedMs !== null && nowMs - updatedMs <= 15 * 60_000;
+        const withinEta = finishMs !== null && finishMs > nowMs;
+        if (!isFresh && !withinEta) continue;
+        for (const ep of getActiveTaskBoundEndpoints(task)) {
+          active.add(ep);
+        }
+      }
+    } catch {
+      // ignore task read failure
+    }
+    return active;
+  }
+
+  private async runKernelCheckForEndpoint(
+    endpoint: string,
+    activeTaskEndpoints: Set<string>
+  ): Promise<void> {
+    const entry = this.entries.get(endpoint);
+    if (
+      !entry ||
+      !this.kernelKeepAlive ||
+      !this.kernelBridge ||
+      entry.isGhost ||
+      !entry.enabled ||
+      entry.leaseState === 'ready' ||
+      entry.authError ||
+      entry.kernelInFlight
+    ) {
+      return;
+    }
+
+    entry.kernelInFlight = true;
+    entry.lastKernelAttemptAtMs = this.now();
+    const signal = this.abortController?.signal;
+
+    try {
+      const inspection = await this.kernelBridge.inspectRuntimeForKeepAlive(endpoint, signal);
+      const current = this.entries.get(endpoint);
+      if (!current || current !== entry || signal?.aborted) {
+        return;
+      }
+
+      const checkNowMs = this.now();
+      const decision = decideKernelHeartbeat({
+        enabled: current.enabled,
+        isGhost: current.isGhost,
+        leaseState: current.leaseState,
+        kernelKeepAlive: this.kernelKeepAlive,
+        lastKernelPingAtMs: current.lastKernelPingAtMs,
+        kernelPausedIdle: current.kernelPausedIdle,
+        lastKernelPausedAtMs: current.lastKernelPausedAtMs,
+        consecutiveIdleProbes: current.consecutiveIdleProbes,
+        resources: inspection.resources,
+        kernels: inspection.kernels,
+        hasShellKernel: inspection.hasShellKernel,
+        proxyReady: inspection.proxyReady,
+        hasActiveTask: activeTaskEndpoints.has(endpoint),
+        nowMs: checkNowMs,
+        kernelIntervalMs: this.kernelIntervalMs,
+        kernelActivityFreshMs: this.kernelActivityFreshMs,
+        idlePauseThreshold: this.kernelIdlePauseProbes,
+      });
+
+      if (decision.resetIdle) {
+        current.consecutiveIdleProbes = 0;
+        current.kernelPausedIdle = false;
+        current.lastKernelPausedAtMs = null;
+      }
+
+      if (decision.action === 'skip') {
+        current.kernelActionReason = decision.reason;
+        return;
+      }
+
+      const execRes = await this.kernelBridge.runShellKeepAlive(endpoint, decision.action);
+      const after = this.entries.get(endpoint);
+      if (!after || after !== entry) {
+        return;
+      }
+
+      const doneMs = this.now();
+      if (!execRes.ok) {
+        after.kernelActionReason = scrubProxyCredentialsFromText(
+          execRes.error || `kernel_${decision.action}_failed`
+        );
+        return;
+      }
+
+      after.lastKernelPingAtMs = doneMs;
+      if (decision.action === 'noop') {
+        after.consecutiveIdleProbes = 0;
+        after.kernelPausedIdle = false;
+        after.lastKernelPausedAtMs = null;
+        after.kernelActionReason = `noop:${decision.reason}`;
+        return;
+      }
+
+      if (execRes.active) {
+        after.consecutiveIdleProbes = 0;
+        after.kernelPausedIdle = false;
+        after.lastKernelPausedAtMs = null;
+        after.kernelActionReason = 'probe:active';
+      } else {
+        after.consecutiveIdleProbes += 1;
+        if (after.consecutiveIdleProbes >= this.kernelIdlePauseProbes) {
+          after.kernelPausedIdle = true;
+          after.lastKernelPausedAtMs = doneMs;
+          after.kernelActionReason = 'paused_idle';
+        } else {
+          after.kernelActionReason = `probe:idle(${after.consecutiveIdleProbes}/${this.kernelIdlePauseProbes})`;
+        }
+      }
+    } catch (err) {
+      const current = this.entries.get(endpoint);
+      if (current && current === entry) {
+        const msg = err instanceof Error ? err.message : String(err || 'kernel_error');
+        current.kernelActionReason = scrubProxyCredentialsFromText(msg);
+      }
+    } finally {
+      entry.kernelInFlight = false;
+    }
+  }
+
   async tick(): Promise<void> {
     const nowMs = this.now();
+    const extDaemon = this.isExternalDaemonHealthy(nowMs);
+    const shouldCheckKernel =
+      this.kernelKeepAlive &&
+      this.kernelBridge != null &&
+      Array.from(this.entries.values()).some((entry) => this.isKernelInspectDue(entry, nowMs));
+    const activeTaskEndpoints = shouldCheckKernel
+      ? await this.collectActiveTaskEndpoints(nowMs)
+      : new Set<string>();
+
     const tasks: Array<() => Promise<void>> = [];
     for (const entry of this.entries.values()) {
+      const persistedEp = extDaemon.healthy ? extDaemon.state?.endpoints[entry.endpoint] : undefined;
+      const persistedAttemptMs = persistedEp ? this.parseTimestampMs(persistedEp.lastAttemptAt) : null;
+      const persistedUpdatedMs = persistedEp ? this.parseTimestampMs(persistedEp.updatedAt) : null;
+      const ownedByLiveDaemon = Boolean(
+        extDaemon.healthy &&
+          persistedEp &&
+          persistedEp.enabled === entry.enabled &&
+          persistedUpdatedMs !== null &&
+          nowMs - persistedUpdatedMs <= this.daemonHealthyStaleMs &&
+          persistedAttemptMs !== null &&
+          nowMs - persistedAttemptMs < this.getDueIntervalMs(entry) + 15_000
+      );
+      if (ownedByLiveDaemon) {
+        continue;
+      }
+
       if (entry.enabled && !entry.inFlight) {
         const interval = this.getDueIntervalMs(entry);
         if (entry.lastAttemptAtMs === null || nowMs - entry.lastAttemptAtMs >= interval) {
@@ -599,7 +1227,18 @@ export class KeepAliveManager {
           await this.refreshTokenForEndpoint(ep);
         });
       }
+      if (this.isKernelInspectDue(entry, nowMs)) {
+        const ep = entry.endpoint;
+        tasks.push(async () => {
+          await this.runKernelCheckForEndpoint(ep, activeTaskEndpoints);
+        });
+      }
     }
+
+    if (this.started && !extDaemon.healthy && this.hasEnabledEntries()) {
+      this.maybeEnsureDaemon();
+    }
+
     if (tasks.length === 0) return;
 
     let cursor = 0;
@@ -611,6 +1250,9 @@ export class KeepAliveManager {
       }
     });
     await Promise.all(workers);
+    if (!this.isDaemonProcess) {
+      await this.persistStateToStore().catch(() => {});
+    }
   }
 
   async pingEndpoint(endpoint: string): Promise<KeepAlivePingResult | null> {
@@ -661,23 +1303,51 @@ export class KeepAliveManager {
   getStatus(endpoint: string): RuntimeKeepAliveStatus | null {
     const entry = this.entries.get(endpoint);
     if (!entry) return null;
+    const nowMs = this.now();
+    const ext = this.isExternalDaemonHealthy(nowMs);
+    const persistedEp = ext.state?.endpoints[endpoint];
+
+    const localSuccessMs = entry.lastSuccessAtMs;
+    const persistedSuccessMs = persistedEp ? this.parseTimestampMs(persistedEp.lastHeartbeatAt) : null;
+    const bestSuccessMs = this.maxNullableMs(localSuccessMs, persistedSuccessMs);
+
+    const localRefreshMs = entry.lastTokenRefreshSuccessAtMs;
+    const persistedRefreshMs = persistedEp ? this.parseTimestampMs(persistedEp.lastTokenRefreshAt) : null;
+    const bestRefreshMs = this.maxNullableMs(localRefreshMs, persistedRefreshMs);
+
+    const localKernelMs = entry.lastKernelPingAtMs;
+    const persistedKernelMs = persistedEp ? this.parseTimestampMs(persistedEp.lastKernelPingAt) : null;
+    const bestKernelMs = this.maxNullableMs(localKernelMs, persistedKernelMs);
+
+    const usePersistedStatus =
+      Boolean(persistedEp && ext.healthy) &&
+      (persistedSuccessMs !== null && (localSuccessMs === null || persistedSuccessMs >= localSuccessMs));
+
     const lastHeartbeatSecAgo =
-      entry.lastSuccessAtMs !== null
-        ? Math.max(0, Math.floor((this.now() - entry.lastSuccessAtMs) / 1000))
-        : null;
-    const lastHeartbeatAt =
-      entry.lastSuccessAtMs !== null ? new Date(entry.lastSuccessAtMs).toISOString() : null;
-    const lastTokenRefreshAt =
-      entry.lastTokenRefreshSuccessAtMs !== null
-        ? new Date(entry.lastTokenRefreshSuccessAtMs).toISOString()
-        : null;
+      bestSuccessMs !== null ? Math.max(0, Math.floor((nowMs - bestSuccessMs) / 1000)) : null;
+    const lastHeartbeatAt = bestSuccessMs !== null ? new Date(bestSuccessMs).toISOString() : null;
+    const lastTokenRefreshAt = bestRefreshMs !== null ? new Date(bestRefreshMs).toISOString() : null;
+    const lastKernelPingAt = bestKernelMs !== null ? new Date(bestKernelMs).toISOString() : null;
+
+    const kernelFromPersisted =
+      Boolean(persistedEp) &&
+      (persistedKernelMs !== null && (localKernelMs === null || persistedKernelMs >= localKernelMs));
+
     return {
       enabled: entry.enabled,
       lastHeartbeatAt,
       lastHeartbeatSecAgo,
-      lastError: entry.lastError,
-      consecutiveFailures: entry.consecutiveFailures,
+      lastError: usePersistedStatus ? persistedEp!.lastError : entry.lastError,
+      consecutiveFailures: usePersistedStatus ? persistedEp!.consecutiveFailures : entry.consecutiveFailures,
       lastTokenRefreshAt,
+      lastKernelPingAt,
+      kernelActionReason: kernelFromPersisted ? persistedEp!.kernelActionReason : entry.kernelActionReason,
+      kernelPausedIdle: kernelFromPersisted ? persistedEp!.kernelPausedIdle : entry.kernelPausedIdle,
+      ...(ext.healthy && ext.daemon
+        ? { daemonPid: ext.daemon.pid, daemonActive: true }
+        : this.isDaemonProcess
+          ? { daemonPid: process.pid, daemonActive: true }
+          : { daemonActive: false }),
     };
   }
 }

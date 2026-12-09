@@ -517,6 +517,7 @@ export function registerAgentTools(
         endpoint: target.endpoint,
         accountId: target.accountId,
         isGhost: false,
+        leaseState: 'in_use',
         leaseKeepAlive: leases[target.endpoint]?.keepAliveEnabled,
         tokenExpiresInSeconds,
       });
@@ -1228,6 +1229,7 @@ export function registerAgentTools(
             endpoint: args.endpoint,
             accountId: updated.accountId,
             isGhost: false,
+            leaseState: 'ready',
             leaseKeepAlive: updated.keepAliveEnabled,
           });
         }

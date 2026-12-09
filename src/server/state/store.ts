@@ -2,7 +2,12 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { maskHfToken, type ProxyNodeConfig, type ProxyPoolStrategy } from '../net/proxy-pool.js';
+import {
+  maskHfToken,
+  scrubProxyCredentialsFromText,
+  type ProxyNodeConfig,
+  type ProxyPoolStrategy,
+} from '../net/proxy-pool.js';
 import { withFileLock } from './file-lock.js';
 import {
   addManualCreditBatch,
@@ -40,8 +45,45 @@ export interface PluginConfig {
   pollIntervalSec: number;
   idleAlertMinutes: number;
   defaultKeepAlive: boolean;
+  persistentKeepAlive: boolean;
+  kernelKeepAlive: boolean;
   defaultStrategy: GpuStrategy;
   defaultUrgency: TaskUrgency;
+}
+
+export interface PersistedKeepAliveDaemonInfo {
+  pid: number;
+  instanceId: string;
+  startedAt: string;
+  updatedAt: string;
+  pluginVersion?: string;
+  platform: NodeJS.Platform;
+}
+
+export interface PersistedKeepAliveEndpointStatus {
+  endpoint: string;
+  accountId: string;
+  isGhost: boolean;
+  leaseState?: 'ready' | 'in_use';
+  enabled: boolean;
+  lastHeartbeatAt: string | null;
+  lastAttemptAt: string | null;
+  lastError: string | null;
+  consecutiveFailures: number;
+  lastTokenRefreshAt: string | null;
+  lastKernelPingAt: string | null;
+  kernelActionReason: string | null;
+  kernelPausedIdle: boolean;
+  consecutiveIdleProbes: number;
+  updatedAt: string;
+}
+
+export interface PersistedKeepAliveState {
+  version: 1;
+  daemon: PersistedKeepAliveDaemonInfo | null;
+  stopRequestedAt: string | null;
+  endpoints: Record<string, PersistedKeepAliveEndpointStatus>;
+  updatedAt: string;
 }
 
 export interface AccountMeta {
@@ -869,6 +911,7 @@ export class PluginStore {
   readonly raceStatePath: string;
   readonly runtimeSessionsPath: string;
   readonly hubSecretsPath: string;
+  readonly keepAliveStatePath: string;
   readonly locksDir: string;
   private initPromise: Promise<void> | null = null;
   private readonly domainLocks = new Map<string, Promise<void>>();
@@ -884,6 +927,7 @@ export class PluginStore {
     this.raceStatePath = path.join(dataDir, 'race-state.json');
     this.runtimeSessionsPath = path.join(dataDir, 'runtime-sessions.json');
     this.hubSecretsPath = path.join(dataDir, 'hub-secrets.json');
+    this.keepAliveStatePath = path.join(dataDir, 'keepalive-state.json');
     this.locksDir = path.join(dataDir, '.locks');
   }
 
@@ -938,6 +982,8 @@ export class PluginStore {
           pollIntervalSec: 30,
           idleAlertMinutes: 15,
           defaultKeepAlive: true,
+          persistentKeepAlive: true,
+          kernelKeepAlive: true,
           defaultStrategy: 'worry_free',
           defaultUrgency: 'normal',
         };
@@ -999,6 +1045,8 @@ export class PluginStore {
           ? raw.idleAlertMinutes
           : 15,
       defaultKeepAlive: typeof raw.defaultKeepAlive === 'boolean' ? raw.defaultKeepAlive : true,
+      persistentKeepAlive: typeof raw.persistentKeepAlive === 'boolean' ? raw.persistentKeepAlive : true,
+      kernelKeepAlive: typeof raw.kernelKeepAlive === 'boolean' ? raw.kernelKeepAlive : true,
       defaultStrategy: raw.defaultStrategy === 'economy' ? 'economy' : 'worry_free',
       defaultUrgency:
         raw.defaultUrgency === 'urgent' || raw.defaultUrgency === 'relaxed' ? raw.defaultUrgency : 'normal',
@@ -1055,6 +1103,12 @@ export class PluginStore {
             : current.idleAlertMinutes,
         defaultKeepAlive:
           typeof patch.defaultKeepAlive === 'boolean' ? patch.defaultKeepAlive : current.defaultKeepAlive,
+        persistentKeepAlive:
+          typeof patch.persistentKeepAlive === 'boolean'
+            ? patch.persistentKeepAlive
+            : current.persistentKeepAlive,
+        kernelKeepAlive:
+          typeof patch.kernelKeepAlive === 'boolean' ? patch.kernelKeepAlive : current.kernelKeepAlive,
         defaultStrategy:
           patch.defaultStrategy === 'economy' || patch.defaultStrategy === 'worry_free'
             ? patch.defaultStrategy
@@ -1172,6 +1226,7 @@ export class PluginStore {
     });
     await this.pruneMissingLeases(safeId, new Set());
     await this.pruneRuntimeSessions(safeId, new Set());
+    await this.pruneKeepAliveEndpointsForAccount(safeId);
     return true;
   }
 
@@ -2166,6 +2221,149 @@ export class PluginStore {
       if (changed) {
         writeJsonAtomic(this.runtimeSessionsPath, all, { mode: 0o600 });
       }
+    });
+  }
+
+  // ---- Persistent Keep-Alive State & Spawn Coordination ----
+
+  private emptyKeepAliveState(): PersistedKeepAliveState {
+    return {
+      version: 1,
+      daemon: null,
+      stopRequestedAt: null,
+      endpoints: {},
+      updatedAt: '',
+    };
+  }
+
+  private normalizeKeepAliveStateRaw(raw: Partial<PersistedKeepAliveState> | null | undefined): PersistedKeepAliveState {
+    const empty = this.emptyKeepAliveState();
+    if (!raw || typeof raw !== 'object') return empty;
+    const daemonRaw = raw.daemon && typeof raw.daemon === 'object' ? raw.daemon : null;
+    const daemon: PersistedKeepAliveDaemonInfo | null =
+      daemonRaw &&
+      typeof daemonRaw.pid === 'number' &&
+      Number.isInteger(daemonRaw.pid) &&
+      daemonRaw.pid > 0 &&
+      typeof daemonRaw.instanceId === 'string' &&
+      daemonRaw.instanceId.trim()
+        ? {
+            pid: daemonRaw.pid,
+            instanceId: daemonRaw.instanceId.trim(),
+            startedAt: typeof daemonRaw.startedAt === 'string' ? daemonRaw.startedAt : '',
+            updatedAt: typeof daemonRaw.updatedAt === 'string' ? daemonRaw.updatedAt : '',
+            ...(typeof daemonRaw.pluginVersion === 'string' && daemonRaw.pluginVersion.trim()
+              ? { pluginVersion: daemonRaw.pluginVersion.trim() }
+              : {}),
+            platform: (typeof daemonRaw.platform === 'string'
+              ? daemonRaw.platform
+              : process.platform) as NodeJS.Platform,
+          }
+        : null;
+
+    const endpoints: Record<string, PersistedKeepAliveEndpointStatus> = {};
+    if (raw.endpoints && typeof raw.endpoints === 'object') {
+      for (const [epKey, val] of Object.entries(raw.endpoints)) {
+        const cleanEp = epKey.trim();
+        if (!cleanEp || !val || typeof val !== 'object') continue;
+        const item = val as Partial<PersistedKeepAliveEndpointStatus>;
+        endpoints[cleanEp] = {
+          endpoint: cleanEp,
+          accountId: typeof item.accountId === 'string' ? item.accountId.trim() : '',
+          isGhost: Boolean(item.isGhost),
+          ...(item.leaseState === 'ready' || item.leaseState === 'in_use'
+            ? { leaseState: item.leaseState }
+            : {}),
+          enabled: Boolean(item.enabled),
+          lastHeartbeatAt: typeof item.lastHeartbeatAt === 'string' ? item.lastHeartbeatAt : null,
+          lastAttemptAt: typeof item.lastAttemptAt === 'string' ? item.lastAttemptAt : null,
+          lastError:
+            typeof item.lastError === 'string' && item.lastError
+              ? scrubProxyCredentialsFromText(item.lastError)
+              : null,
+          consecutiveFailures:
+            typeof item.consecutiveFailures === 'number' && Number.isFinite(item.consecutiveFailures)
+              ? Math.max(0, Math.round(item.consecutiveFailures))
+              : 0,
+          lastTokenRefreshAt:
+            typeof item.lastTokenRefreshAt === 'string' ? item.lastTokenRefreshAt : null,
+          lastKernelPingAt: typeof item.lastKernelPingAt === 'string' ? item.lastKernelPingAt : null,
+          kernelActionReason:
+            typeof item.kernelActionReason === 'string' && item.kernelActionReason
+              ? scrubProxyCredentialsFromText(item.kernelActionReason)
+              : null,
+          kernelPausedIdle: Boolean(item.kernelPausedIdle),
+          consecutiveIdleProbes:
+            typeof item.consecutiveIdleProbes === 'number' && Number.isFinite(item.consecutiveIdleProbes)
+              ? Math.max(0, Math.round(item.consecutiveIdleProbes))
+              : 0,
+          updatedAt: typeof item.updatedAt === 'string' ? item.updatedAt : '',
+        };
+      }
+    }
+
+    return {
+      version: 1,
+      daemon,
+      stopRequestedAt: typeof raw.stopRequestedAt === 'string' ? raw.stopRequestedAt : null,
+      endpoints,
+      updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
+    };
+  }
+
+  readKeepAliveStateSync(): PersistedKeepAliveState {
+    const raw = readJsonSafe<Partial<PersistedKeepAliveState>>(this.keepAliveStatePath);
+    return this.normalizeKeepAliveStateRaw(raw);
+  }
+
+  async readKeepAliveState(): Promise<PersistedKeepAliveState> {
+    await this.ensureInitialized();
+    return this.readKeepAliveStateSync();
+  }
+
+  async mutateKeepAliveState<T>(
+    mutator: (current: PersistedKeepAliveState) => { next: PersistedKeepAliveState; result: T } | Promise<{ next: PersistedKeepAliveState; result: T }>
+  ): Promise<T> {
+    await this.ensureInitialized();
+    return this.withDomainLock('keepalive', async () => {
+      const raw = readJsonSafe<Partial<PersistedKeepAliveState>>(this.keepAliveStatePath);
+      const current = this.normalizeKeepAliveStateRaw(raw);
+      const { next, result } = await mutator(current);
+      const sanitized = this.normalizeKeepAliveStateRaw(next);
+      writeJsonAtomic(this.keepAliveStatePath, sanitized, { mode: 0o600 });
+      return result;
+    });
+  }
+
+  async withKeepAliveSpawnLock<T>(fn: () => Promise<T>): Promise<T> {
+    await this.ensureInitialized();
+    return this.withDomainLock('keepalive-spawn', fn);
+  }
+
+  async pruneKeepAliveEndpointsForAccount(accountId: string): Promise<void> {
+    const safeId = sanitizeId(accountId);
+    if (!fs.existsSync(this.keepAliveStatePath)) return;
+    await this.mutateKeepAliveState((current) => {
+      let changed = false;
+      const nextEndpoints: Record<string, PersistedKeepAliveEndpointStatus> = {};
+      for (const [ep, status] of Object.entries(current.endpoints)) {
+        if (status.accountId === safeId) {
+          changed = true;
+        } else {
+          nextEndpoints[ep] = status;
+        }
+      }
+      if (!changed) {
+        return { next: current, result: undefined };
+      }
+      return {
+        next: {
+          ...current,
+          endpoints: nextEndpoints,
+          updatedAt: new Date().toISOString(),
+        },
+        result: undefined,
+      };
     });
   }
 

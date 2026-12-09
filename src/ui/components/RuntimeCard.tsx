@@ -645,8 +645,8 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
                   : `保活心跳异常：${runtime.keepAliveError}`
                 : keepAlive
                   ? isEn
-                    ? `60s backend TFE keep-alive ON${runtime.lastHeartbeatAt ? ` (last OK: ${new Date(runtime.lastHeartbeatAt).toLocaleTimeString()})` : ''}; prevents ~90m Colab idle reclaim without disturbing the idle-burn watchdog.`
-                    : `已开启 60s 后台 TFE 保活心跳${runtime.lastHeartbeatAt ? `（最近成功：${new Date(runtime.lastHeartbeatAt).toLocaleTimeString()}）` : ''}，可防止 ~90 分钟无交互回收，且不影响空烧检测。`
+                    ? `60s backend TFE keep-alive ON${runtime.lastHeartbeatAt ? ` (last OK: ${new Date(runtime.lastHeartbeatAt).toLocaleTimeString()})` : ''}${runtime.daemonActive && runtime.daemonPid ? ` · detached worker PID ${runtime.daemonPid}` : ''}${runtime.lastKernelPingAt ? ` · kernel pulse ${new Date(runtime.lastKernelPingAt).toLocaleTimeString()}${runtime.kernelPausedIdle ? ' (idle-paused)' : ''}` : ''}; prevents ~90m Colab idle reclaim without disturbing the idle-burn watchdog.`
+                    : `已开启 60s 后台 TFE 保活心跳${runtime.lastHeartbeatAt ? `（最近成功：${new Date(runtime.lastHeartbeatAt).toLocaleTimeString()}）` : ''}${runtime.daemonActive && runtime.daemonPid ? ` · 独立守护进程 PID ${runtime.daemonPid}` : ''}${runtime.lastKernelPingAt ? ` · 内核心跳 ${new Date(runtime.lastKernelPingAt).toLocaleTimeString()}${runtime.kernelPausedIdle ? '（空转已自动暂停）' : ''}` : ''}，可防止 ~90 分钟无交互回收，且不影响空烧检测。`
                   : runtime.isGhost
                     ? isEn
                       ? 'Ghost GPUs are not auto-enabled for keep-alive by default; click to enable manually.'

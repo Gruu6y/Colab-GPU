@@ -14,7 +14,12 @@ import { refreshLegacySessionTokenAsync } from '../state/legacy-sync.js';
 import type { DriveAutoMountStatus, PluginStore, RuntimeSessionRecord } from '../state/store.js';
 import type { ColabApiClient, DrivePropagationDryRunResult } from './api.js';
 import { computeHfInjectionHash } from './hub.js';
-import type { KeepAliveManager } from './keepalive.js';
+import {
+  REMOTE_ACTIVE_PROBE_PYTHON,
+  type KeepAliveKernelInspection,
+  type KeepAliveManager,
+} from './keepalive.js';
+import { fetchRuntimeKernels, fetchRuntimeResources } from './runtime.js';
 
 export const DEFAULT_EXEC_TIMEOUT_SEC = 120;
 export const MAX_EXEC_TIMEOUT_SEC = 300;
@@ -2898,6 +2903,87 @@ export class RuntimeExecutor {
       mountPath: pending.mountPath,
       message: '已取消 Google Drive 挂载。',
       durationMs: Date.now() - startedMs,
+    };
+  }
+
+  async inspectRuntimeForKeepAlive(
+    endpoint: string,
+    signal?: AbortSignal
+  ): Promise<KeepAliveKernelInspection> {
+    const cleanEndpoint = endpoint.trim();
+    const session = cleanEndpoint ? await this.store.getRuntimeSession(cleanEndpoint).catch(() => null) : null;
+    const hasShellKernel = Boolean(session?.shellKernelId);
+    if (!cleanEndpoint) {
+      return { resources: null, kernels: null, hasShellKernel, proxyReady: false };
+    }
+
+    try {
+      let target = await this.resolveRuntimeTarget(cleanEndpoint);
+      const proxyConfig = await this.store.getConfig();
+      const probeOpts = {
+        signal,
+        accountId: target.accountId,
+        ...(this.fetchFn ? { fetchFn: this.fetchFn } : {}),
+      };
+      let [resources, kernels] = await Promise.all([
+        fetchRuntimeResources(target.proxyUrl, target.proxyToken, proxyConfig, probeOpts),
+        fetchRuntimeKernels(target.proxyUrl, target.proxyToken, proxyConfig, probeOpts),
+      ]);
+      if (resources === null && kernels === null && !signal?.aborted) {
+        target = await this.resolveRuntimeTarget(cleanEndpoint, { forceRefresh: true });
+        [resources, kernels] = await Promise.all([
+          fetchRuntimeResources(target.proxyUrl, target.proxyToken, proxyConfig, probeOpts),
+          fetchRuntimeKernels(target.proxyUrl, target.proxyToken, proxyConfig, probeOpts),
+        ]);
+      }
+      return {
+        resources,
+        kernels,
+        hasShellKernel: Boolean(hasShellKernel || target.shellKernelId),
+        proxyReady: true,
+      };
+    } catch {
+      return { resources: null, kernels: null, hasShellKernel, proxyReady: false };
+    }
+  }
+
+  async runShellKeepAlive(
+    endpoint: string,
+    mode: 'noop' | 'probe'
+  ): Promise<{ ok: boolean; active?: boolean; error?: string }> {
+    const shellKernelId = await this.ensureKernel(endpoint, 'shell');
+    if (mode === 'noop') {
+      const res = await this.executeOnKernel(
+        endpoint,
+        shellKernelId,
+        'pass # agy-colab keepalive noop',
+        { timeoutSec: 12, maxOutputChars: 1024 }
+      );
+      return {
+        ok: res.ok,
+        ...(res.ok ? { active: true } : { error: res.errorValue || res.stderr || 'Kernel noop failed' }),
+      };
+    }
+
+    const res = await this.executeOnKernel(endpoint, shellKernelId, REMOTE_ACTIVE_PROBE_PYTHON, {
+      timeoutSec: 15,
+      maxOutputChars: 4096,
+    });
+    if (!res.ok) {
+      return {
+        ok: false,
+        error: res.errorValue || res.stderr || 'Kernel probe failed',
+      };
+    }
+    if (res.stdout.includes('__AGY_KA__:ACTIVE')) {
+      return { ok: true, active: true };
+    }
+    if (res.stdout.includes('__AGY_KA__:IDLE')) {
+      return { ok: true, active: false };
+    }
+    return {
+      ok: false,
+      error: 'Kernel probe output missing status marker',
     };
   }
 }

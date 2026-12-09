@@ -331,20 +331,32 @@ test('MCP stdio server initializes, serves ui:// resource, and enforces visibili
     assert.ok(!serialized.includes('refresh_token'));
     assert.ok(!serialized.includes('client_secret'));
 
-    // Verify app_set_config persists defaultKeepAlive toggle
+    // Verify app_set_config persists defaultKeepAlive, persistentKeepAlive, and kernelKeepAlive toggles
     const disableDefaultRes = await client.request('tools/call', {
       name: 'app_set_config',
-      arguments: { defaultKeepAlive: false },
+      arguments: {
+        defaultKeepAlive: false,
+        persistentKeepAlive: false,
+        kernelKeepAlive: false,
+      },
     });
     assert.ok(!disableDefaultRes.isError);
     assert.equal(disableDefaultRes.structuredContent.config.defaultKeepAlive, false);
+    assert.equal(disableDefaultRes.structuredContent.config.persistentKeepAlive, false);
+    assert.equal(disableDefaultRes.structuredContent.config.kernelKeepAlive, false);
 
     const enableDefaultRes = await client.request('tools/call', {
       name: 'app_set_config',
-      arguments: { defaultKeepAlive: true },
+      arguments: {
+        defaultKeepAlive: true,
+        persistentKeepAlive: true,
+        kernelKeepAlive: true,
+      },
     });
     assert.ok(!enableDefaultRes.isError);
     assert.equal(enableDefaultRes.structuredContent.config.defaultKeepAlive, true);
+    assert.equal(enableDefaultRes.structuredContent.config.persistentKeepAlive, true);
+    assert.equal(enableDefaultRes.structuredContent.config.kernelKeepAlive, true);
 
     // Verify app_set_keepalive toggles per-endpoint keepalive and persists to leases.json
     const setKaRes = await client.request('tools/call', {

@@ -47,6 +47,8 @@ const DEFAULT_LIVE_CONFIG: PluginConfig = {
   pollIntervalSec: 30,
   idleAlertMinutes: 15,
   defaultKeepAlive: true,
+  persistentKeepAlive: true,
+  kernelKeepAlive: true,
   defaultStrategy: 'worry_free',
   defaultUrgency: 'normal',
 };
