@@ -3,6 +3,7 @@ import { httpRequest, stripXssi, type HttpOptions } from '../net/http.js';
 export interface RuntimeProbeOptions {
   signal?: AbortSignal;
   accountId?: string;
+  fetchFn?: HttpOptions['fetchFn'];
 }
 
 export interface RuntimeResourcesSnapshot {
@@ -94,6 +95,7 @@ export async function fetchRuntimeResources(
       signal: options?.signal,
       accountId: options?.accountId,
       proxyConfig,
+      ...(options?.fetchFn ? { fetchFn: options.fetchFn } : {}),
       headers: {
         Accept: 'application/json',
         'X-Colab-Runtime-Proxy-Token': proxyToken,
@@ -204,6 +206,7 @@ export async function fetchRuntimeKernels(
       signal: options?.signal,
       accountId: options?.accountId,
       proxyConfig,
+      ...(options?.fetchFn ? { fetchFn: options.fetchFn } : {}),
       headers: {
         Accept: 'application/json',
         'X-Colab-Runtime-Proxy-Token': proxyToken,

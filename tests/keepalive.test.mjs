@@ -1,14 +1,19 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
 import esbuild from 'esbuild';
+
+const execFileAsync = promisify(execFile);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
+const colabRunEntry = path.join(repoRoot, 'dist', 'colab-run.mjs');
 
 let sharedBuildDir = '';
 let sharedMods = null;
@@ -21,6 +26,8 @@ async function loadModules() {
   const entries = {
     apiMod: path.join(repoRoot, 'src', 'server', 'colab', 'api.ts'),
     keepAliveMod: path.join(repoRoot, 'src', 'server', 'colab', 'keepalive.ts'),
+    keepAliveDaemonMod: path.join(repoRoot, 'src', 'server', 'colab', 'keepalive-daemon.ts'),
+    execMod: path.join(repoRoot, 'src', 'server', 'colab', 'runtime-exec.ts'),
     storeMod: path.join(repoRoot, 'src', 'server', 'state', 'store.ts'),
     legacySyncMod: path.join(repoRoot, 'src', 'server', 'state', 'legacy-sync.ts'),
     cacheMod: path.join(repoRoot, 'src', 'server', 'state', 'dashboard-cache.ts'),
@@ -894,4 +901,664 @@ test('refreshLegacySessionTokenAsync preserves kernel_id/session_id/running and 
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test('decideKernelHeartbeat handles eligibility, busy/fresh skips, GPU noop, telemetry outages, and idle auto-pause', async () => {
+  const { keepAliveMod } = await loadModules();
+  const { decideKernelHeartbeat } = keepAliveMod;
+
+  const baseNow = Date.parse('2026-12-09T02:00:00.000Z');
+  const baseCtx = {
+    enabled: true,
+    isGhost: false,
+    leaseState: 'in_use',
+    kernelKeepAlive: true,
+    lastKernelPingAtMs: null,
+    kernelPausedIdle: false,
+    lastKernelPausedAtMs: null,
+    consecutiveIdleProbes: 0,
+    resources: { gpuName: 'A100', vramUsedGb: 0, vramTotalGb: 80, gpuUtilPct: 0, ramUsedGb: 2, ramTotalGb: 83, diskUsedGb: 20, diskTotalGb: 200, fetchedAt: new Date(baseNow).toISOString() },
+    kernels: { kernelCount: 1, busyKernelCount: 0, lastActivityAt: new Date(baseNow - 200_000).toISOString() },
+    hasShellKernel: true,
+    proxyReady: true,
+    hasActiveTask: false,
+    nowMs: baseNow,
+  };
+
+  // Ready, ghost, disabled, or kernelKeepAlive=false must skip
+  assert.deepEqual(
+    decideKernelHeartbeat({ ...baseCtx, leaseState: 'ready' }),
+    { action: 'skip', reason: 'not_eligible', resetIdle: false }
+  );
+  assert.deepEqual(
+    decideKernelHeartbeat({ ...baseCtx, isGhost: true }),
+    { action: 'skip', reason: 'not_eligible', resetIdle: false }
+  );
+  assert.deepEqual(
+    decideKernelHeartbeat({ ...baseCtx, enabled: false }),
+    { action: 'skip', reason: 'not_eligible', resetIdle: false }
+  );
+  assert.deepEqual(
+    decideKernelHeartbeat({ ...baseCtx, kernelKeepAlive: false }),
+    { action: 'skip', reason: 'not_eligible', resetIdle: false }
+  );
+
+  // Cooldown skip
+  assert.deepEqual(
+    decideKernelHeartbeat({ ...baseCtx, lastKernelPingAtMs: baseNow - 60_000 }),
+    { action: 'skip', reason: 'cooldown', resetIdle: false }
+  );
+
+  // Busy kernel skips and resets idle counter
+  assert.deepEqual(
+    decideKernelHeartbeat({ ...baseCtx, kernels: { kernelCount: 1, busyKernelCount: 1, lastActivityAt: new Date(baseNow).toISOString() } }),
+    { action: 'skip', reason: 'kernel_busy', resetIdle: true }
+  );
+
+  // Fresh lastActivity skips
+  assert.deepEqual(
+    decideKernelHeartbeat({ ...baseCtx, kernels: { kernelCount: 1, busyKernelCount: 0, lastActivityAt: new Date(baseNow - 60_000).toISOString() } }),
+    { action: 'skip', reason: 'activity_fresh', resetIdle: false }
+  );
+
+  // VRAM / GPU util / active Task returns noop without running ps probe
+  assert.deepEqual(
+    decideKernelHeartbeat({ ...baseCtx, resources: { ...baseCtx.resources, vramUsedGb: 24.5 } }),
+    { action: 'noop', reason: 'vram_active', resetIdle: true }
+  );
+  assert.deepEqual(
+    decideKernelHeartbeat({ ...baseCtx, resources: { ...baseCtx.resources, gpuUtilPct: 80 } }),
+    { action: 'noop', reason: 'gpu_active', resetIdle: true }
+  );
+  assert.deepEqual(
+    decideKernelHeartbeat({ ...baseCtx, hasActiveTask: true }),
+    { action: 'noop', reason: 'task_active', resetIdle: true }
+  );
+
+  // Telemetry outage does NOT probe or advance idle pause counter
+  assert.deepEqual(
+    decideKernelHeartbeat({ ...baseCtx, proxyReady: false }),
+    { action: 'skip', reason: 'telemetry_unavailable', resetIdle: false }
+  );
+  assert.deepEqual(
+    decideKernelHeartbeat({ ...baseCtx, resources: null, kernels: null }),
+    { action: 'skip', reason: 'telemetry_unavailable', resetIdle: false }
+  );
+
+  // Untouched VM with 0 kernels and 0 shellKernelId must NOT spawn a fresh shell kernel just to probe
+  assert.deepEqual(
+    decideKernelHeartbeat({ ...baseCtx, hasShellKernel: false, kernels: { kernelCount: 0, busyKernelCount: 0, lastActivityAt: null } }),
+    { action: 'skip', reason: 'no_kernel_to_probe', resetIdle: false }
+  );
+
+  // Idle VM with existing kernel runs probe until pause threshold (3), then pauses; external activity or VRAM jump resumes
+  assert.deepEqual(
+    decideKernelHeartbeat(baseCtx),
+    { action: 'probe', reason: 'check_bg_jobs', resetIdle: false }
+  );
+  assert.deepEqual(
+    decideKernelHeartbeat({ ...baseCtx, kernelPausedIdle: true, lastKernelPausedAtMs: baseNow - 180_000, consecutiveIdleProbes: 3 }),
+    { action: 'skip', reason: 'paused_idle', resetIdle: false }
+  );
+  assert.deepEqual(
+    decideKernelHeartbeat({
+      ...baseCtx,
+      kernelPausedIdle: true,
+      lastKernelPausedAtMs: baseNow - 300_000,
+      consecutiveIdleProbes: 3,
+    }),
+    { action: 'probe', reason: 'check_bg_jobs', resetIdle: true }
+  );
+  assert.deepEqual(
+    decideKernelHeartbeat({
+      ...baseCtx,
+      kernelPausedIdle: true,
+      lastKernelPausedAtMs: baseNow - 180_000,
+      consecutiveIdleProbes: 3,
+      resources: { ...baseCtx.resources, vramUsedGb: 2.0 },
+    }),
+    { action: 'noop', reason: 'vram_active', resetIdle: true }
+  );
+});
+
+test('KeepAliveManager runs guarded shell kernel heartbeat for in_use jobs, pauses on consecutive idle, and deduplicates with healthy daemon', async (t) => {
+  const { keepAliveMod, storeMod } = await loadModules();
+  const { KeepAliveManager } = keepAliveMod;
+
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-ka-kernel-'));
+  t.after(() => fs.rmSync(tmpData, { recursive: true, force: true }));
+  const store = new storeMod.PluginStore(tmpData);
+  await store.ensureInitialized();
+  await store.saveAccount(
+    {
+      id: 'acct-kern',
+      label: 'Kern Acct',
+      email: 'kern@example.com',
+      source: 'oauth',
+      createdAt: new Date().toISOString(),
+    },
+    {
+      type: 'authorized_user',
+      client_id: 'cid',
+      client_secret: 'csec',
+      refresh_token: 'rt-kern',
+    }
+  );
+  await store.registerReadyCard({
+    endpoint: 'ep-ready-skip',
+    sessionName: 's-ready',
+    accountId: 'acct-kern',
+    accelerator: 'L4',
+    machineShape: 'Standard',
+    vramGb: 24,
+  });
+  await store.registerReadyCard({
+    endpoint: 'ep-inuse-job',
+    sessionName: 's-inuse',
+    accountId: 'acct-kern',
+    accelerator: 'A100',
+    machineShape: 'High-RAM',
+    vramGb: 80,
+  });
+  await store.claimReadyCard('ep-inuse-job', 'agent-1', 'train job');
+
+  let fakeNow = Date.parse('2026-12-09T03:00:00.000Z');
+  await store.upsertRuntimeSession('ep-inuse-job', {
+    accountId: 'acct-kern',
+    proxyUrl: 'https://mock-proxy.example.test',
+    proxyToken: 'tok-init',
+    tokenExpiresAt: new Date(fakeNow + 20 * 60_000).toISOString(), // 20m left (>15m lead)
+  });
+
+  const pingCalls = [];
+  const kernelInspectCalls = [];
+  const kernelExecCalls = [];
+  let mockVramGb = 42.0;
+  let mockProbeActive = false;
+  let daemonAlive = false;
+
+  const mockApi = {
+    async sendKeepAlive(accountId, endpoint) {
+      pingCalls.push({ accountId, endpoint, at: fakeNow });
+      return { ok: true, status: 200 };
+    },
+  };
+
+  const mockBridge = {
+    async inspectRuntimeForKeepAlive(endpoint) {
+      kernelInspectCalls.push({ endpoint, at: fakeNow });
+      return {
+        proxyReady: true,
+        hasShellKernel: true,
+        resources: {
+          gpuName: 'A100',
+          vramUsedGb: mockVramGb,
+          vramTotalGb: 80,
+          gpuUtilPct: mockVramGb >= 0.5 ? 92 : 0,
+          ramUsedGb: 10,
+          ramTotalGb: 83,
+          diskUsedGb: 40,
+          diskTotalGb: 200,
+          fetchedAt: new Date(fakeNow).toISOString(),
+        },
+        kernels: {
+          kernelCount: 1,
+          busyKernelCount: 0,
+          lastActivityAt: new Date(fakeNow - 200_000).toISOString(),
+        },
+      };
+    },
+    async runShellKeepAlive(endpoint, mode) {
+      kernelExecCalls.push({ endpoint, mode, at: fakeNow });
+      return { ok: true, active: mode === 'noop' ? true : mockProbeActive };
+    },
+  };
+
+  const mgr = new KeepAliveManager(store, mockApi, {
+    tickIntervalMs: 60_000,
+    intervalMs: 60_000,
+    kernelIntervalMs: 180_000,
+    kernelInspectIntervalMs: 60_000,
+    kernelActivityFreshMs: 150_000,
+    kernelIdlePauseProbes: 3,
+    isPidAliveFn: (pid) => daemonAlive && pid === 44556,
+    kernelBridge: mockBridge,
+    now: () => fakeNow,
+  });
+  t.after(() => mgr.stop());
+
+  await mgr.hydrateFromStore();
+  await mgr.tick();
+
+  // Ready card gets TFE ping ONLY (zero kernel inspection/execution); in_use gets TFE + noop
+  assert.equal(kernelInspectCalls.length, 1);
+  assert.equal(kernelInspectCalls[0].endpoint, 'ep-inuse-job');
+  assert.deepEqual(
+    kernelExecCalls.map((c) => `${c.endpoint}:${c.mode}`),
+    ['ep-inuse-job:noop']
+  );
+  assert.equal(mgr.getStatus('ep-inuse-job')?.kernelActionReason, 'noop:vram_active');
+  assert.ok(mgr.getStatus('ep-ready-skip')?.lastHeartbeatAt);
+  assert.equal(mgr.getStatus('ep-ready-skip')?.lastKernelPingAt, null);
+
+  // Drop VRAM & GPU to 0 with no running bg process -> 3 idle probes pause kernel heartbeat cleanly
+  mockVramGb = 0;
+  mockProbeActive = false;
+  for (let i = 1; i <= 3; i += 1) {
+    fakeNow += 180_000;
+    await mgr.tick();
+  }
+  assert.equal(kernelExecCalls.length, 4, '1 initial noop + 3 idle probes');
+  assert.equal(mgr.getStatus('ep-inuse-job')?.kernelPausedIdle, true);
+  assert.equal(mgr.getStatus('ep-inuse-job')?.kernelActionReason, 'paused_idle');
+
+  // Next 180s cycle stays paused (no runShellKeepAlive call)
+  fakeNow += 180_000;
+  await mgr.tick();
+  assert.equal(kernelExecCalls.length, 4, 'Paused idle VM must NOT trigger further shell exec');
+
+  // Starting a fresh GPU workload resumes kernel heartbeat automatically
+  mockVramGb = 18.0;
+  fakeNow += 180_000;
+  await mgr.tick();
+  assert.equal(kernelExecCalls.length, 5);
+  assert.equal(kernelExecCalls[4].mode, 'noop');
+  assert.equal(mgr.getStatus('ep-inuse-job')?.kernelPausedIdle, false);
+
+  // External healthy daemon deduplication & status overlay (and proxy secret scrubbing)
+  daemonAlive = true;
+  await store.mutateKeepAliveState((current) => ({
+    next: {
+      ...current,
+      daemon: {
+        pid: 44556,
+        instanceId: 'daemon-test-1',
+        startedAt: new Date(fakeNow - 120_000).toISOString(),
+        updatedAt: new Date(fakeNow - 5_000).toISOString(),
+        platform: process.platform,
+      },
+      endpoints: {
+        ...current.endpoints,
+        'ep-inuse-job': {
+          ...current.endpoints['ep-inuse-job'],
+          endpoint: 'ep-inuse-job',
+          accountId: 'acct-kern',
+          isGhost: false,
+          leaseState: 'in_use',
+          enabled: true,
+          lastAttemptAt: new Date(fakeNow).toISOString(),
+          lastHeartbeatAt: new Date(fakeNow).toISOString(),
+          lastError: 'http://user:secretPass123@10.0.0.1:7897 failed',
+          consecutiveFailures: 1,
+          lastTokenRefreshAt: new Date(fakeNow).toISOString(),
+          lastKernelPingAt: new Date(fakeNow).toISOString(),
+          kernelActionReason: 'noop:vram_active',
+          kernelPausedIdle: false,
+          consecutiveIdleProbes: 0,
+          updatedAt: new Date(fakeNow - 5_000).toISOString(),
+        },
+      },
+      updatedAt: new Date(fakeNow - 5_000).toISOString(),
+    },
+    result: undefined,
+  }));
+
+  const pingsBeforeDaemonOverlay = pingCalls.filter((c) => c.endpoint === 'ep-inuse-job').length;
+  fakeNow += 60_000;
+  await mgr.tick();
+  assert.equal(
+    pingCalls.filter((c) => c.endpoint === 'ep-inuse-job').length,
+    pingsBeforeDaemonOverlay,
+    'In-process KeepAliveManager must defer to healthy external daemon instead of double-pinging'
+  );
+  const overlaid = mgr.getStatus('ep-inuse-job');
+  assert.equal(overlaid?.daemonActive, true);
+  assert.equal(overlaid?.daemonPid, 44556);
+  assert.ok(!String(overlaid?.lastError || '').includes('secretPass123'), 'Persisted error must be scrubbed');
+
+  // If external daemon dies, in-process KeepAliveManager seamlessly takes back over
+  daemonAlive = false;
+  await mgr.tick();
+  assert.equal(
+    pingCalls.filter((c) => c.endpoint === 'ep-inuse-job').length,
+    pingsBeforeDaemonOverlay + 1,
+    'In-process KeepAliveManager must seamlessly take over when external daemon exits'
+  );
+});
+
+test('KeepAliveDaemon loop runs sync/heartbeats, auto-exits when 0 active cards remain, and colab-run keepalive CLI manages detached lifecycle', async (t) => {
+  const { apiMod, keepAliveDaemonMod, storeMod } = await loadModules();
+  const { runKeepAliveDaemonLoop, runKeepAliveOnce, ensureKeepAliveDaemon, stopKeepAliveDaemon, getKeepAliveDaemonStatus } =
+    keepAliveDaemonMod;
+
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-ka-daemon-'));
+  t.after(() => fs.rmSync(tmpData, { recursive: true, force: true }));
+
+  const store = new storeMod.PluginStore(tmpData);
+  await store.ensureInitialized();
+  await store.updateConfig({ proxyEnabled: false, defaultKeepAlive: true, persistentKeepAlive: true });
+  await store.saveAccount(
+    {
+      id: 'acct-d',
+      label: 'Daemon Acct',
+      email: 'daemon@example.com',
+      source: 'oauth',
+      createdAt: new Date().toISOString(),
+    },
+    {
+      type: 'authorized_user',
+      client_id: 'cid',
+      client_secret: 'csec',
+      refresh_token: 'rt-daemon',
+    }
+  );
+  await store.registerReadyCard({
+    endpoint: 'ep-daemon-1',
+    sessionName: 's-d1',
+    accountId: 'acct-d',
+    accelerator: 'A100',
+    machineShape: 'High-RAM',
+    vramGb: 80,
+  });
+  await store.claimReadyCard('ep-daemon-1', 'agent-d', 'long job');
+
+  const keepAliveReqs = [];
+  let remoteHasCards = true;
+  const mockServer = http.createServer((req, res) => {
+    if (req.url?.includes('/keep-alive/')) {
+      keepAliveReqs.push({ method: req.method, url: req.url, tunnel: req.headers['x-colab-tunnel'] });
+      res.statusCode = 200;
+      res.end('{}');
+      return;
+    }
+    if (req.url?.includes('/assignments')) {
+      res.statusCode = 200;
+      res.end(
+        JSON.stringify({
+          assignments: remoteHasCards
+            ? [
+                {
+                  endpoint: 'ep-daemon-1',
+                  accelerator: 'A100',
+                  machineShape: 1,
+                  runtimeProxyInfo: {
+                    url: 'http://127.0.0.1:1',
+                    token: 'ptok-daemon',
+                    tokenExpiresInSeconds: 3600,
+                  },
+                },
+              ]
+            : [],
+        })
+      );
+      return;
+    }
+    res.statusCode = 404;
+    res.end('not found');
+  });
+  await new Promise((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => mockServer.close());
+  const colabDomain = `http://127.0.0.1:${mockServer.address().port}`;
+  const fakeAuth = {
+    async getAccessToken() {
+      return 'oauth-tok-daemon';
+    },
+    invalidateToken() {},
+  };
+  const api = new apiMod.ColabApiClient(store, fakeAuth, { colabDomain });
+
+  // 1. Single sweep persists state cleanly
+  const onceRes = await runKeepAliveOnce({ store, api });
+  assert.equal(onceRes.endpointCount, 1);
+  assert.equal(onceRes.status.enabledCount, 1);
+  assert.ok(keepAliveReqs.some((r) => r.url.includes('authuser=0') && r.tunnel === 'Google'));
+
+  // 2. Daemon loop stays alive while cards exist, then auto-exits cleanly after cards vanish
+  await store.updateConfig({ kernelKeepAlive: false });
+  let fakeNow = Date.parse('2026-12-09T04:00:00.000Z');
+  const loopPromise = runKeepAliveDaemonLoop({
+    store,
+    api,
+    tickIntervalMs: 50,
+    assignmentSyncIntervalMs: 120,
+    idleExitTicks: 2,
+    keepAliveOptions: {
+      intervalMs: 1000,
+      now: () => {
+        fakeNow += 500;
+        return fakeNow;
+      },
+    },
+  });
+  await new Promise((r) => setTimeout(r, 120));
+  const midStatus = await getKeepAliveDaemonStatus(store, { nowFn: () => fakeNow });
+  assert.equal(midStatus.running, true);
+  assert.equal(midStatus.pid, process.pid);
+
+  // Release & stop remote card -> daemon auto-exits when 0 active runtimes remain
+  remoteHasCards = false;
+  await store.removeLease('ep-daemon-1');
+  const loopOutcome = await loopPromise;
+  assert.equal(loopOutcome.exitReason, 'no_active_runtimes');
+  const afterLoop = await getKeepAliveDaemonStatus(store, { nowFn: () => fakeNow });
+  assert.equal(afterLoop.running, false);
+
+  // 3. Real detached CLI subprocess (`dist/colab-run.mjs keepalive --start / --status / --stop`)
+  if (fs.existsSync(colabRunEntry)) {
+    const cliDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-cli-daemon-'));
+    t.after(async () => {
+      await stopKeepAliveDaemon({ store: new storeMod.PluginStore(cliDir), timeoutMs: 2000 }).catch(() => {});
+      fs.rmSync(cliDir, { recursive: true, force: true });
+    });
+    const cliStore = new storeMod.PluginStore(cliDir);
+    await cliStore.ensureInitialized();
+    await cliStore.updateConfig({ proxyEnabled: false, defaultKeepAlive: true, persistentKeepAlive: true });
+
+    const disabledEnvRes = await ensureKeepAliveDaemon({
+      store: cliStore,
+      colabRunScriptPath: colabRunEntry,
+    });
+    // Without AGY_COLAB_DISABLE_DAEMON, spawns cleanly
+    assert.equal(disabledEnvRes.started, true);
+    assert.ok(disabledEnvRes.pid > 0);
+
+    // Second concurrent/follow-up ensureKeepAliveDaemon is idempotent (already_running)
+    const secondRes = await ensureKeepAliveDaemon({
+      store: cliStore,
+      colabRunScriptPath: colabRunEntry,
+    });
+    assert.equal(secondRes.alreadyRunning, true);
+    assert.equal(secondRes.pid, disabledEnvRes.pid);
+
+    const { stdout: statusOut } = await execFileAsync(process.execPath, [
+      colabRunEntry,
+      'keepalive',
+      '--status',
+      '--data-dir',
+      cliDir,
+      '--json',
+    ]);
+    const statusJson = JSON.parse(statusOut.trim());
+    assert.equal(statusJson.running, true);
+    assert.equal(statusJson.pid, disabledEnvRes.pid);
+
+    const { stdout: stopOut } = await execFileAsync(process.execPath, [
+      colabRunEntry,
+      'keepalive',
+      '--stop',
+      '--data-dir',
+      cliDir,
+      '--json',
+    ]);
+    const stopJson = JSON.parse(stopOut.trim());
+    assert.equal(stopJson.stopped, true);
+    assert.equal(stopJson.previousPid, disabledEnvRes.pid);
+
+    const afterStop = await getKeepAliveDaemonStatus(cliStore);
+    assert.equal(afterStop.running, false);
+
+    // Stopping when already stopped is idempotent
+    const stopAgain = await stopKeepAliveDaemon({ store: cliStore });
+    assert.equal(stopAgain.stopped, true);
+    assert.equal(stopAgain.alreadyStopped, true);
+
+    // Config persistentKeepAlive=false refuses daemon spawn cleanly
+    await cliStore.updateConfig({ persistentKeepAlive: false });
+    const cfgOffRes = await ensureKeepAliveDaemon({
+      store: cliStore,
+      colabRunScriptPath: colabRunEntry,
+    });
+    assert.equal(cfgOffRes.started, false);
+    assert.equal(cfgOffRes.reason, 'disabled_by_config');
+  }
+});
+
+test('RuntimeExecutor.inspectRuntimeForKeepAlive and runShellKeepAlive execute noop/probe on companion shell kernel with secret-free output', async (t) => {
+  const { apiMod, execMod, storeMod } = await loadModules();
+  const { RuntimeExecutor } = execMod;
+
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-exec-ka-'));
+  t.after(() => fs.rmSync(tmpData, { recursive: true, force: true }));
+  const store = new storeMod.PluginStore(tmpData);
+  await store.ensureInitialized();
+  await store.updateConfig({ proxyEnabled: false });
+  await store.saveAccount(
+    {
+      id: 'acct-ex',
+      label: 'Exec Acct',
+      email: 'exec@example.com',
+      source: 'oauth',
+      createdAt: new Date().toISOString(),
+    },
+    {
+      type: 'authorized_user',
+      client_id: 'cid',
+      client_secret: 'csec',
+      refresh_token: 'rt-ex',
+    }
+  );
+  await store.upsertRuntimeSession('ep-exec-ka', {
+    accountId: 'acct-ex',
+    proxyUrl: 'https://mock-runtime.example.test',
+    proxyToken: 'ptok-exec',
+    tokenExpiresAt: new Date(Date.now() + 3600_000).toISOString(),
+    shellKernelId: 'kern-shell-1',
+  });
+
+  const execCodes = [];
+  let probeStdout = '__AGY_KA__:ACTIVE\n';
+
+  const mockFetch = async (url) => {
+    const sUrl = String(url);
+    if (sUrl.endsWith('/api/colab/resources')) {
+      return new Response(
+        JSON.stringify({
+          gpus: [{ name: 'A100', memoryUsedBytes: 2 * 1024 ** 3, memoryTotalBytes: 80 * 1024 ** 3, gpuUtilization: 0.45 }],
+          memory: { totalBytes: 80 * 1024 ** 3, usedBytes: 10 * 1024 ** 3 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (sUrl.endsWith('/api/kernels/kern-shell-1')) {
+      return new Response(JSON.stringify({ id: 'kern-shell-1', name: 'python3', execution_state: 'idle' }), { status: 200 });
+    }
+    if (sUrl.endsWith('/api/kernels')) {
+      return new Response(
+        JSON.stringify([{ id: 'kern-shell-1', name: 'python3', execution_state: 'idle', last_activity: '2026-12-09T03:00:00.000Z' }]),
+        { status: 200 }
+      );
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  class FakeWs {
+    static OPEN = 1;
+    static CONNECTING = 0;
+    constructor() {
+      this.readyState = FakeWs.CONNECTING;
+      this.listeners = new Map();
+      queueMicrotask(() => {
+        this.readyState = FakeWs.OPEN;
+        this.emit('open', {});
+      });
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    emit(type, evt) {
+      for (const fn of this.listeners.get(type) || []) fn(evt);
+    }
+    send(raw) {
+      const msg = JSON.parse(raw);
+      const code = msg?.content?.code || '';
+      const msgId = msg?.header?.msg_id;
+      execCodes.push(code);
+      queueMicrotask(() => {
+        if (code.includes('agy_keepalive_probe')) {
+          this.emit('message', {
+            data: JSON.stringify({
+              channel: 'iopub',
+              msg_type: 'stream',
+              parent_header: { msg_id: msgId },
+              content: { name: 'stdout', text: probeStdout },
+            }),
+          });
+        }
+        this.emit('message', {
+          data: JSON.stringify({
+            channel: 'shell',
+            msg_type: 'execute_reply',
+            parent_header: { msg_id: msgId },
+            content: { status: 'ok', execution_count: 1 },
+          }),
+        });
+        this.emit('message', {
+          data: JSON.stringify({
+            channel: 'iopub',
+            msg_type: 'status',
+            parent_header: { msg_id: msgId },
+            content: { execution_state: 'idle' },
+          }),
+        });
+      });
+    }
+    close() {
+      this.readyState = 3;
+    }
+  }
+
+  const fakeAuth = {
+    async getAccessToken() {
+      return 'tok-ex';
+    },
+    invalidateToken() {},
+  };
+  const api = new apiMod.ColabApiClient(store, fakeAuth);
+  const executor = new RuntimeExecutor(store, api, undefined, {
+    fetchFn: mockFetch,
+    webSocketCtor: FakeWs,
+  });
+
+  const inspected = await executor.inspectRuntimeForKeepAlive('ep-exec-ka');
+  assert.equal(inspected.proxyReady, true);
+  assert.equal(inspected.hasShellKernel, true);
+  assert.equal(inspected.resources?.vramUsedGb, 2);
+  assert.equal(inspected.resources?.gpuUtilPct, 45);
+  assert.equal(inspected.kernels?.kernelCount, 1);
+
+  const noopRes = await executor.runShellKeepAlive('ep-exec-ka', 'noop');
+  assert.deepEqual(noopRes, { ok: true, active: true });
+
+  probeStdout = '__AGY_KA__:ACTIVE\n';
+  const activeProbeRes = await executor.runShellKeepAlive('ep-exec-ka', 'probe');
+  assert.deepEqual(activeProbeRes, { ok: true, active: true });
+
+  probeStdout = '__AGY_KA__:IDLE\n';
+  const idleProbeRes = await executor.runShellKeepAlive('ep-exec-ka', 'probe');
+  assert.deepEqual(idleProbeRes, { ok: true, active: false });
+
+  assert.equal(execCodes.length, 3);
+  assert.ok(execCodes[0].includes('agy-colab keepalive noop'));
+  assert.ok(execCodes[1].includes('agy_keepalive_probe'));
 });

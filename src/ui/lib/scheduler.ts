@@ -264,6 +264,8 @@ export function normalizeDashboardSnapshot(
     : fallbackConfig.proxyPool;
 
   const rawDefaultKeepAlive = raw?.config?.defaultKeepAlive;
+  const rawPersistentKeepAlive = raw?.config?.persistentKeepAlive;
+  const rawKernelKeepAlive = raw?.config?.kernelKeepAlive;
   const config: PluginConfig = {
     ...fallbackConfig,
     ...(raw?.config || {}),
@@ -273,6 +275,18 @@ export function normalizeDashboardSnapshot(
         ? rawDefaultKeepAlive
         : typeof fallbackConfig.defaultKeepAlive === 'boolean'
           ? fallbackConfig.defaultKeepAlive
+          : true,
+    persistentKeepAlive:
+      typeof rawPersistentKeepAlive === 'boolean'
+        ? rawPersistentKeepAlive
+        : typeof fallbackConfig.persistentKeepAlive === 'boolean'
+          ? fallbackConfig.persistentKeepAlive
+          : true,
+    kernelKeepAlive:
+      typeof rawKernelKeepAlive === 'boolean'
+        ? rawKernelKeepAlive
+        : typeof fallbackConfig.kernelKeepAlive === 'boolean'
+          ? fallbackConfig.kernelKeepAlive
           : true,
     ...(rawProxyPool !== undefined ? { proxyPool: rawProxyPool } : {}),
     pollIntervalSec: normalizedPoll,
@@ -766,6 +780,14 @@ export function mergeLiveSnapshotWithGuard(
         rt.lastHeartbeatAt !== undefined ? rt.lastHeartbeatAt : prevRt?.lastHeartbeatAt,
       keepAliveError:
         rt.keepAliveError !== undefined ? rt.keepAliveError : prevRt?.keepAliveError,
+      lastKernelPingAt:
+        rt.lastKernelPingAt !== undefined ? rt.lastKernelPingAt : prevRt?.lastKernelPingAt,
+      kernelActionReason:
+        rt.kernelActionReason !== undefined ? rt.kernelActionReason : prevRt?.kernelActionReason,
+      kernelPausedIdle:
+        rt.kernelPausedIdle !== undefined ? rt.kernelPausedIdle : prevRt?.kernelPausedIdle,
+      daemonActive: rt.daemonActive !== undefined ? rt.daemonActive : prevRt?.daemonActive,
+      daemonPid: rt.daemonPid !== undefined ? rt.daemonPid : prevRt?.daemonPid,
     };
   });
 

@@ -7,6 +7,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { ColabApiClient } from './colab/api.js';
 import { AuthManager } from './colab/auth.js';
 import { KeepAliveManager } from './colab/keepalive.js';
+import { ensureKeepAliveDaemon } from './colab/keepalive-daemon.js';
 import { RaceManager } from './colab/racer.js';
 import { RuntimeExecutor } from './colab/runtime-exec.js';
 import { globalProxyPool } from './net/proxy-pool.js';
@@ -82,8 +83,19 @@ async function main(): Promise<void> {
   const auth = new AuthManager(store);
   const api = new ColabApiClient(store, auth);
   const cache = new DashboardCache();
-  const keepAlive = new KeepAliveManager(store, api);
+  const bootVersion = resolveBootVersion('1.3.3');
+  const colabRunScriptPath = path.join(__dirname, 'colab-run.mjs');
+  const keepAlive = new KeepAliveManager(store, api, {
+    ensureDaemonFn: async () => {
+      await ensureKeepAliveDaemon({
+        store,
+        colabRunScriptPath,
+        pluginVersion: bootVersion,
+      });
+    },
+  });
   const executor = new RuntimeExecutor(store, api, keepAlive);
+  keepAlive.setKernelBridge(executor);
   const racer = new RaceManager(store, api, cache, {
     keepAlive,
     autoMountDriveFn: async (card) => {
@@ -92,7 +104,7 @@ async function main(): Promise<void> {
   });
   const updater = new PluginUpdater({
     pluginRoot: PLUGIN_ROOT,
-    currentVersion: resolveBootVersion('1.3.3'),
+    currentVersion: bootVersion,
     store,
     racer,
   });
@@ -168,7 +180,7 @@ async function main(): Promise<void> {
 
   registerAgentTools(server, APP_URI, store, auth, api, cache, racer, SERVER_BOOT_BUILD_ID, updater, keepAlive, {
     taskPingScriptPath: path.join(__dirname, 'task-ping.mjs'),
-    colabRunScriptPath: path.join(__dirname, 'colab-run.mjs'),
+    colabRunScriptPath,
     executor,
   });
   registerAppOnlyTools(

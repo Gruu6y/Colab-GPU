@@ -4,11 +4,44 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
+import { fileURLToPath } from 'node:url';
 import { ColabApiClient, sanitizeDriveAuthRedirectUri } from '../colab/api.js';
 import { AuthManager } from '../colab/auth.js';
+import {
+  ensureKeepAliveDaemon,
+  getKeepAliveDaemonStatus,
+  resolvePluginVersionOnDisk,
+  runKeepAliveDaemonLoop,
+  runKeepAliveOnce,
+  stopKeepAliveDaemon,
+} from '../colab/keepalive-daemon.js';
 import { RuntimeExecutor, normalizeRemoteLinuxPath } from '../colab/runtime-exec.js';
 import { scrubSecretsFromText } from '../net/proxy-pool.js';
 import { PluginStore, resolveDataDir } from '../state/store.js';
+
+const CLI_SCRIPT_PATH = fileURLToPath(import.meta.url);
+const CLI_PLUGIN_ROOT = path.resolve(path.dirname(CLI_SCRIPT_PATH), '..');
+
+async function ensureKeepAliveIfEligible(store: PluginStore, endpoint: string): Promise<void> {
+  try {
+    const [config, leases] = await Promise.all([store.getConfig(), store.getLeases()]);
+    if (!config.persistentKeepAlive) return;
+    const lease = leases[endpoint.trim()];
+    const hasLocalLease = Boolean(lease && (lease.state || lease.sessionName || lease.owner));
+    const enabled =
+      typeof lease?.keepAliveEnabled === 'boolean'
+        ? lease.keepAliveEnabled
+        : hasLocalLease && config.defaultKeepAlive;
+    if (!enabled) return;
+    await ensureKeepAliveDaemon({
+      store,
+      colabRunScriptPath: CLI_SCRIPT_PATH,
+      pluginVersion: resolvePluginVersionOnDisk(CLI_PLUGIN_ROOT),
+    });
+  } catch {
+    // non-fatal best-effort daemon assurance
+  }
+}
 
 function printHelp(): void {
   const lines = [
@@ -29,11 +62,12 @@ function printHelp(): void {
     '  hf-pull     --endpoint <ep> --repo <org/model> [--local-dir </content/models/...>] [--revision <rev>]',
     '              [--allow <glob>] [--ignore <glob>] [--hf-profile <sel>] [--bg] [--job <id>] [--task-id <id>] [--json]',
     '  drive-mount --endpoint <ep> [--path </content/drive>] [--force] [--timeout <sec>] [--no-open] [--no-wait] [--task-id <id>] [--json]',
+    '  keepalive   [--status | --start | --stop | --once | --daemon] [--force] [--json]',
     '',
     'Global Options:',
     '  --data-dir <dir>   Override plugin data directory (default ~/.gemini/config/plugin_data/agy-colab)',
     '  --json             Print compact machine-readable JSON output',
-    '  --help             Show this help message',
+    '  --help             Show help message',
   ];
   process.stdout.write(`${lines.join('\n')}\n`);
 }
@@ -242,6 +276,9 @@ async function run(): Promise<number> {
             ? `已启动后台作业 ${res.jobId} (${res.endpoint})`
             : `远端执行完成 ${res.endpoint}: ${res.ok ? 'OK' : `exit=${res.exitCode ?? 1}`}`
         );
+        if (res.ok && res.background) {
+          await ensureKeepAliveIfEligible(store, endpoint);
+        }
 
         const lines: string[] = [];
         if (res.background) {
@@ -526,6 +563,9 @@ async function run(): Promise<number> {
             ? `已启动权重拉取 ${repo} (job=${res.jobId})`
             : `权重拉取 ${repo}: ${res.ok ? '完成' : '失败'}`
         );
+        if (res.ok && res.background) {
+          await ensureKeepAliveIfEligible(store, endpoint);
+        }
         await outputResult(
           jsonMode,
           secrets,
@@ -664,6 +704,83 @@ async function run(): Promise<number> {
           res
         );
         return 1;
+      }
+
+      case 'keepalive': {
+        const modeDaemon = boolFlag(parsed, 'daemon');
+        const modeStart = boolFlag(parsed, 'start');
+        const modeStop = boolFlag(parsed, 'stop');
+        const modeOnce = boolFlag(parsed, 'once');
+
+        if (modeDaemon) {
+          const res = await runKeepAliveDaemonLoop({
+            store,
+            api,
+            executor,
+            pluginRoot: CLI_PLUGIN_ROOT,
+            pluginVersion: resolvePluginVersionOnDisk(CLI_PLUGIN_ROOT),
+          });
+          await outputResult(
+            jsonMode,
+            secrets,
+            `KeepAlive daemon exited (${res.exitReason}, ticks=${res.ticks})`,
+            res
+          );
+          return 0;
+        }
+
+        if (modeStop) {
+          const res = await stopKeepAliveDaemon({ store });
+          await outputResult(
+            jsonMode,
+            secrets,
+            res.alreadyStopped
+              ? 'KeepAlive background daemon is not running.'
+              : `Stopped KeepAlive background daemon (pid=${res.previousPid ?? 'unknown'}).`,
+            res
+          );
+          return res.stopped ? 0 : 1;
+        }
+
+        if (modeStart) {
+          const res = await ensureKeepAliveDaemon({
+            store,
+            colabRunScriptPath: CLI_SCRIPT_PATH,
+            pluginVersion: resolvePluginVersionOnDisk(CLI_PLUGIN_ROOT),
+            force: boolFlag(parsed, 'force'),
+          });
+          await outputResult(
+            jsonMode,
+            secrets,
+            res.started
+              ? `Started KeepAlive background daemon (pid=${res.pid}).`
+              : res.alreadyRunning
+                ? `KeepAlive background daemon already running (pid=${res.pid}).`
+                : `KeepAlive daemon not started: ${res.reason}${res.error ? ` (${res.error})` : ''}`,
+            res
+          );
+          return res.reason === 'spawn_failed' || res.reason === 'script_missing' ? 1 : 0;
+        }
+
+        if (modeOnce) {
+          const res = await runKeepAliveOnce({ store, api, executor });
+          await outputResult(
+            jsonMode,
+            secrets,
+            `KeepAlive sweep complete: tracked=${res.endpointCount}, enabled=${res.status.enabledCount}`,
+            res
+          );
+          return 0;
+        }
+
+        const status = await getKeepAliveDaemonStatus(store);
+        await outputResult(
+          jsonMode,
+          secrets,
+          `KeepAlive daemon ${status.running ? `RUNNING (pid=${status.pid})` : 'STOPPED'} | tracked=${status.endpointCount} enabled=${status.enabledCount}`,
+          status
+        );
+        return 0;
       }
 
       default:

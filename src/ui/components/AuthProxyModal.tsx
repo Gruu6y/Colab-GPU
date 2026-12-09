@@ -304,6 +304,10 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
   const [idleMinsDraft, setIdleMinsDraft] = useState(() => String(config.idleAlertMinutes ?? 15));
   const [pollSec, setPollSec] = useState(() => normalizePollChoice(config.pollIntervalSec));
   const [defaultKeepAlive, setDefaultKeepAlive] = useState<boolean>(config.defaultKeepAlive ?? true);
+  const [persistentKeepAlive, setPersistentKeepAlive] = useState<boolean>(
+    config.persistentKeepAlive ?? true
+  );
+  const [kernelKeepAlive, setKernelKeepAlive] = useState<boolean>(config.kernelKeepAlive ?? true);
   const wasOpenRef = useRef(false);
 
   useEffect(() => {
@@ -343,6 +347,8 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
       setIdleMinsDraft(String(config.idleAlertMinutes ?? 15));
       setPollSec(normalizePollChoice(config.pollIntervalSec));
       setDefaultKeepAlive(config.defaultKeepAlive ?? true);
+      setPersistentKeepAlive(config.persistentKeepAlive ?? true);
+      setKernelKeepAlive(config.kernelKeepAlive ?? true);
       const nextDrafts: Record<string, string> = {};
       for (const a of accounts) {
         nextDrafts[a.id] = a.note || '';
@@ -964,6 +970,8 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
       idleAlertMinutes: parsedIdle,
       pollIntervalSec: pollSec,
       defaultKeepAlive,
+      persistentKeepAlive,
+      kernelKeepAlive,
     };
 
     if (!mcpClient.isHostConnected()) {
@@ -986,6 +994,8 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
         idleAlertMinutes: next.idleAlertMinutes,
         pollIntervalSec: next.pollIntervalSec,
         defaultKeepAlive: next.defaultKeepAlive,
+        persistentKeepAlive: next.persistentKeepAlive,
+        kernelKeepAlive: next.kernelKeepAlive,
       });
       onConfigUpdated(res.config);
       onAccountAdded(pick('配置已保存并立即生效', 'Settings saved and applied'));
@@ -1873,6 +1883,60 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
                 {pick(
                   '关闭面板后仍由 MCP 服务端持续发送 Colab TFE 保活心跳，防止约 90 分钟无交互回收；幽灵卡 [?] 默认不自动开启。',
                   'Sends Colab TFE keep-alive pings from the MCP server even when the panel is closed; ghost GPUs [?] stay OFF unless toggled manually.'
+                )}
+              </span>
+            </div>
+
+            <div className="field" style={{ gap: 6 }}>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={persistentKeepAlive}
+                className="switch"
+                style={{ justifyContent: 'flex-start' }}
+                onClick={() => setPersistentKeepAlive((v) => !v)}
+              >
+                <span className={`switch-track ${persistentKeepAlive ? 'on' : ''}`}>
+                  <span className="switch-thumb" />
+                </span>
+                <span>
+                  {pick(
+                    '启用独立后台守护进程（重启 IDE / MCP 对话不断连）',
+                    'Detached background keep-alive worker (survives MCP/IDE restarts)'
+                  )}
+                </span>
+              </button>
+              <span className="field-hint">
+                {pick(
+                  '在存在活跃保活 GPU 时自动以独立后台进程运行心跳并在全卡释放后自动退出，避免宿主重启导致掉卡。',
+                  'Runs keep-alive in a singleton detached worker while active GPUs remain enabled and auto-exits when all cards are released.'
+                )}
+              </span>
+            </div>
+
+            <div className="field" style={{ gap: 6 }}>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={kernelKeepAlive}
+                className="switch"
+                style={{ justifyContent: 'flex-start' }}
+                onClick={() => setKernelKeepAlive((v) => !v)}
+              >
+                <span className={`switch-track ${kernelKeepAlive ? 'on' : ''}`}>
+                  <span className="switch-thumb" />
+                </span>
+                <span>
+                  {pick(
+                    '为在跑长任务的「使用中」卡启用伴生内核防回收心跳（闲时自动暂停）',
+                    'Guarded companion kernel heartbeat for in-use background jobs (auto-pauses when idle)'
+                  )}
+                </span>
+              </button>
+              <span className="field-hint">
+                {pick(
+                  '仅对正在跑后台任务的 in_use 卡每 3 分钟刷新一次伴生 shell 内核活跃度；连续 3 次检测到真正空转后自动停跳以防空烧。',
+                  'Refreshes companion shell-kernel activity every 3m for active in_use workloads; pauses automatically after 3 consecutive idle probes so idle VMs still trigger watchdog/reclaim.'
                 )}
               </span>
             </div>

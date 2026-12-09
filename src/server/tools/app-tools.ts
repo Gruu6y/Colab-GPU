@@ -4,6 +4,7 @@ import { z } from 'zod';
 import type { ColabApiClient, ListedAssignment } from '../colab/api.js';
 import type { AuthManager } from '../colab/auth.js';
 import type { KeepAliveManager } from '../colab/keepalive.js';
+import { stopKeepAliveDaemon } from '../colab/keepalive-daemon.js';
 import { verifyHfToken, type VerifyHfTokenResult } from '../colab/hub.js';
 import type { RaceJobSnapshot, RaceManager } from '../colab/racer.js';
 import type { RuntimeExecutor } from '../colab/runtime-exec.js';
@@ -157,6 +158,8 @@ export function registerAppOnlyTools(
         pollIntervalSec: z.number().optional(),
         idleAlertMinutes: z.number().optional(),
         defaultKeepAlive: z.boolean().optional(),
+        persistentKeepAlive: z.boolean().optional(),
+        kernelKeepAlive: z.boolean().optional(),
         defaultStrategy: z.enum(['worry_free', 'economy']).optional(),
         defaultUrgency: z.enum(['urgent', 'normal', 'relaxed']).optional(),
       },
@@ -175,7 +178,14 @@ export function registerAppOnlyTools(
       if (args.proxyEnabled === false) {
         globalProxyPool.recycleNode();
       }
-      keepAlive?.applyDefaultKeepAlive(config.defaultKeepAlive);
+      if (args.persistentKeepAlive === false) {
+        void stopKeepAliveDaemon({ store }).catch(() => {});
+      }
+      keepAlive?.applyConfig({
+        defaultKeepAlive: config.defaultKeepAlive,
+        persistentKeepAlive: config.persistentKeepAlive,
+        kernelKeepAlive: config.kernelKeepAlive,
+      });
       cache?.invalidateAll();
       const proxyPoolStatus = globalProxyPool.getSnapshot(config);
       return {
@@ -833,6 +843,7 @@ export function registerAppOnlyTools(
       const isGhost = !Boolean(
         existingLease && (existingLease.state || existingLease.sessionName || existingLease.owner)
       );
+      const leaseState: 'ready' | 'in_use' = existingLease?.state === 'ready' ? 'ready' : 'in_use';
 
       const res = await store.setLeaseKeepAlive(endpoint, args.enabled, {
         accountId: resolvedAccountId,
@@ -841,8 +852,9 @@ export function registerAppOnlyTools(
         endpoint,
         resolvedAccountId ?? res.lease.accountId,
         args.enabled,
-        { isGhost }
+        { isGhost, leaseState }
       );
+      void keepAlive?.persistStateToStore().catch(() => {});
       cache?.invalidateAll();
 
       return {

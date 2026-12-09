@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fetch as undiciFetch, type RequestInit as UndiciRequestInit } from 'undici';
 import type { RaceManager } from '../colab/racer.js';
+import { stopKeepAliveDaemon } from '../colab/keepalive-daemon.js';
 import { formatReadableNetworkError, httpRequest, type ProxyRoutingConfig } from '../net/http.js';
 import {
   globalProxyPool,
@@ -1418,6 +1419,9 @@ export class PluginUpdater {
       const bundleRoot = locateExtractedBundleRoot(extractDir);
       const validatedVersion = validateExtractedBundle(bundleRoot, targetVersion);
 
+      if (this.store) {
+        await stopKeepAliveDaemon({ store: this.store, timeoutMs: 2500 }).catch(() => {});
+      }
       swapBundleWithRollback(bundleRoot, this.pluginRoot, validatedVersion, this.beforeEntryCopy);
 
       this.appliedVersion = validatedVersion;

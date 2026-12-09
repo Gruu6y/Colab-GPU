@@ -110,6 +110,11 @@ export interface RuntimeDashboardView {
   lastHeartbeatSecAgo?: number | null;
   lastHeartbeatAt?: string | null;
   keepAliveError?: string | null;
+  lastKernelPingAt?: string | null;
+  kernelActionReason?: string | null;
+  kernelPausedIdle?: boolean;
+  daemonActive?: boolean;
+  daemonPid?: number | null;
   driveMounted?: boolean;
   driveMountPath?: string | null;
   driveMountedAt?: string | null;
@@ -409,6 +414,7 @@ export async function buildLiveDashboard(
           endpoint: rt.endpoint,
           accountId: rt.accountId,
           isGhost: rt.isGhost,
+          leaseState: rt.leaseState,
           leaseKeepAlive: postPruneLeases[rt.endpoint]?.keepAliveEnabled,
           tokenExpiresInSeconds: rt.tokenExpiresInSeconds,
         }));
@@ -636,6 +642,11 @@ export async function buildLiveDashboard(
           lastHeartbeatSecAgo: status.lastHeartbeatSecAgo,
           lastHeartbeatAt: status.lastHeartbeatAt,
           keepAliveError: status.lastError,
+          lastKernelPingAt: status.lastKernelPingAt ?? null,
+          kernelActionReason: status.kernelActionReason ?? null,
+          kernelPausedIdle: Boolean(status.kernelPausedIdle),
+          daemonActive: Boolean(status.daemonActive),
+          daemonPid: status.daemonPid ?? null,
         };
       })
     : base.runtimes;

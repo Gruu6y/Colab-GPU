@@ -50,6 +50,8 @@ export interface PluginConfig {
   pollIntervalSec: number;
   idleAlertMinutes: number;
   defaultKeepAlive?: boolean;
+  persistentKeepAlive?: boolean;
+  kernelKeepAlive?: boolean;
   defaultStrategy: GpuStrategy;
   defaultUrgency: TaskUrgency;
 }
@@ -142,6 +144,11 @@ export interface RuntimeView {
   lastHeartbeatSecAgo?: number | null;
   lastHeartbeatAt?: string | null;
   keepAliveError?: string | null;
+  lastKernelPingAt?: string | null;
+  kernelActionReason?: string | null;
+  kernelPausedIdle?: boolean;
+  daemonActive?: boolean;
+  daemonPid?: number | null;
   watchdogHours?: number | null;
   logPath?: string;
   logLines?: string[];
