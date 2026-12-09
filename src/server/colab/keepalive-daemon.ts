@@ -737,13 +737,19 @@ export async function runKeepAliveDaemonLoop(
         break;
       }
 
+      // Keep this timer ref'd: in the detached `colab-run keepalive --daemon` process it is the
+      // only handle holding the event loop open. An unref'd timer lets Node drain and exit silently
+      // right after the first tick (skipping the `finally` cleanup). Stop signals wake it early.
       await new Promise<void>((resolve) => {
-        wakeupResolve = resolve;
         const timer = setTimeout(() => {
           wakeupResolve = null;
           resolve();
         }, tickIntervalMs);
-        timer.unref?.();
+        wakeupResolve = () => {
+          clearTimeout(timer);
+          wakeupResolve = null;
+          resolve();
+        };
       });
     }
   } finally {

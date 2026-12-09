@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -1615,4 +1615,38 @@ test('ensureKeepAliveDaemon never overwrites a detached child that already claim
   const state = await store.readKeepAliveState();
   assert.equal(state.daemon?.pid, fakePid);
   assert.equal(state.daemon?.instanceId, 'real-child-instance');
+});
+
+test('Detached `colab-run keepalive --daemon` process keeps its event loop alive between ticks (no silent exit after first tick)', async (t) => {
+  if (!fs.existsSync(colabRunEntry)) {
+    t.diagnostic('dist/colab-run.mjs missing; run npm run build first');
+    return;
+  }
+  const { storeMod } = await loadModules();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-ka-alive-'));
+  const store = new storeMod.PluginStore(dir);
+  await store.ensureInitialized();
+  await store.updateConfig({ proxyEnabled: false, defaultKeepAlive: true, persistentKeepAlive: true });
+
+  const child = spawn(process.execPath, [colabRunEntry, 'keepalive', '--daemon', '--data-dir', dir, '--json'], {
+    stdio: 'ignore',
+    windowsHide: true,
+  });
+  const exited = new Promise((resolve) => child.once('exit', (code) => resolve(code)));
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await exited;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  // Default tick interval is 10s and idle exit needs 3 empty ticks, so a healthy daemon
+  // must still be running well after its first tick completes.
+  const early = await Promise.race([exited.then((code) => ({ code })), new Promise((r) => setTimeout(() => r(null), 2500))]);
+  assert.equal(early, null, `daemon exited prematurely: ${JSON.stringify(early)}`);
+  assert.equal(child.exitCode, null);
+
+  const { stdout } = await execFileAsync(process.execPath, [colabRunEntry, 'keepalive', '--stop', '--data-dir', dir, '--json']);
+  const stopJson = JSON.parse(stdout.trim());
+  assert.equal(stopJson.previousPid, child.pid);
+  await exited;
 });
