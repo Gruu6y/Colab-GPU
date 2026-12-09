@@ -63,19 +63,47 @@ function resolveUiHtmlPath(): string {
   return candidates[0];
 }
 
+interface UiHtmlCacheEntry {
+  htmlPath: string;
+  mtimeMs: number;
+  serverBuildId: string;
+  rendered: string;
+}
+
+let uiHtmlCache: UiHtmlCacheEntry | null = null;
+
 function readUiHtml(): string {
   const htmlPath = resolveUiHtmlPath();
-  if (!fs.existsSync(htmlPath)) {
+  let htmlMtimeMs: number;
+  try {
+    htmlMtimeMs = fs.statSync(htmlPath).mtimeMs;
+  } catch {
+    uiHtmlCache = null;
     return `<!doctype html><html><body style="font-family:sans-serif;padding:24px;"><h3>agy-colab UI bundle not found</h3><p>Expected at: ${htmlPath}</p><p>Run <code>npm run build</code> to generate dist/ui/index.html.</p></body></html>`;
   }
-  const html = fs.readFileSync(htmlPath, 'utf8');
-  const diskBuildId = computeServerBuildId();
-  const buildIdScript = `<script>window.__AGY_DISK_BUILD_ID__=${JSON.stringify(diskBuildId)};</script>`;
-  const headCloseIdx = html.toLowerCase().lastIndexOf('</head>');
-  if (headCloseIdx >= 0) {
-    return `${html.slice(0, headCloseIdx)}${buildIdScript}${html.slice(headCloseIdx)}`;
+  const serverBuildId = computeServerBuildId();
+  if (
+    uiHtmlCache &&
+    uiHtmlCache.htmlPath === htmlPath &&
+    uiHtmlCache.mtimeMs === htmlMtimeMs &&
+    uiHtmlCache.serverBuildId === serverBuildId
+  ) {
+    return uiHtmlCache.rendered;
   }
-  return `${buildIdScript}${html}`;
+  const html = fs.readFileSync(htmlPath, 'utf8');
+  const buildIdScript = `<script>window.__AGY_DISK_BUILD_ID__=${JSON.stringify(serverBuildId)};</script>`;
+  const headCloseIdx = html.toLowerCase().lastIndexOf('</head>');
+  const rendered =
+    headCloseIdx >= 0
+      ? `${html.slice(0, headCloseIdx)}${buildIdScript}${html.slice(headCloseIdx)}`
+      : `${buildIdScript}${html}`;
+  uiHtmlCache = {
+    htmlPath,
+    mtimeMs: htmlMtimeMs,
+    serverBuildId,
+    rendered,
+  };
+  return rendered;
 }
 
 async function main(): Promise<void> {

@@ -336,8 +336,38 @@ export function normalizeDashboardSnapshot(
   const rawRuntimes = Array.isArray(raw?.runtimes) ? raw.runtimes : [];
   const rawAccounts = Array.isArray(raw?.accounts) ? raw.accounts : [];
 
-  const accounts: AccountView[] = rawAccounts.map((acct) => {
-    const acctRts = rawRuntimes.filter((r) => r.accountId === acct.id);
+  // Single pass: normalize runtimes and index them by accountId for O(accounts + runtimes) assembly.
+  const runtimes: RuntimeView[] = new Array(rawRuntimes.length);
+  const runtimesByAccount = new Map<string, RuntimeView[]>();
+  for (let i = 0; i < rawRuntimes.length; i++) {
+    const rt = rawRuntimes[i];
+    const normalizedRt: RuntimeView = {
+      ...rt,
+      resources: rt.resources ? { ...rt.resources, stale: Boolean(rt.resources.stale) } : null,
+    };
+    runtimes[i] = normalizedRt;
+    let bucket = runtimesByAccount.get(normalizedRt.accountId);
+    if (!bucket) {
+      bucket = [];
+      runtimesByAccount.set(normalizedRt.accountId, bucket);
+    }
+    bucket.push(normalizedRt);
+  }
+
+  const nowIso = new Date().toISOString();
+  const accounts: AccountView[] = new Array(rawAccounts.length);
+  const accountById = new Map<string, AccountView>();
+  let fallbackTotalBalance = 0;
+  let fallbackTotalHourlyBurn = 0;
+  let computedFreshCount = 0;
+  let computedStaleCount = 0;
+  let computedErrorCount = 0;
+  let computedFrozenCount = 0;
+
+  for (let i = 0; i < rawAccounts.length; i++) {
+    const acct = rawAccounts[i];
+    const acctRts = runtimesByAccount.get(acct.id);
+    const acctRtCount = acctRts ? acctRts.length : 0;
     const frozen = Boolean(acct.frozen || acct.syncState === 'frozen');
     const ccuEligibleGpus = Array.isArray(acct.ccu?.eligibleGpus) ? acct.ccu.eligibleGpus : undefined;
     const ccuEligibleTpus = Array.isArray(acct.ccu?.eligibleTpus) ? acct.ccu.eligibleTpus : undefined;
@@ -355,7 +385,7 @@ export function normalizeDashboardSnapshot(
       ? 0
       : typeof acct.activeGpuCount === 'number' && Number.isFinite(acct.activeGpuCount)
         ? acct.activeGpuCount
-        : Math.max(acctRts.length, ccu?.assignmentsCount ?? 0);
+        : Math.max(acctRtCount, ccu?.assignmentsCount ?? 0);
 
     const eligibleGpus = frozen
       ? undefined
@@ -368,8 +398,9 @@ export function normalizeDashboardSnapshot(
         ? acct.eligibleTpus
         : ccuEligibleTpus;
     const status = frozen ? 'ok' : acct.status === 'error' ? 'error' : 'ok';
+    const syncState = normalizeSyncState(acct.syncState, status, frozen);
 
-    return {
+    const accountView: AccountView = {
       id: acct.id,
       label: acct.label,
       email: acct.email,
@@ -385,11 +416,11 @@ export function normalizeDashboardSnapshot(
       detectedTier: typeof acct.detectedTier === 'string' ? acct.detectedTier : undefined,
       expiringBatch: normalizeExpiringBatch(acct.expiringBatch),
       source: acct.source === 'oauth' ? 'oauth' : 'imported',
-      createdAt: acct.createdAt || new Date().toISOString(),
+      createdAt: acct.createdAt || nowIso,
       hasLegacyLink: Boolean(acct.hasLegacyLink),
       lockedByActiveGpu: frozen ? false : activeGpuCount > 0,
       status,
-      syncState: normalizeSyncState(acct.syncState, status, frozen),
+      syncState,
       ...(typeof acct.lastSyncedAt === 'string' ? { lastSyncedAt: acct.lastSyncedAt } : {}),
       ...(typeof acct.consecutiveFailures === 'number'
         ? { consecutiveFailures: frozen ? 0 : acct.consecutiveFailures }
@@ -398,40 +429,57 @@ export function normalizeDashboardSnapshot(
       ...(acct.error && !frozen ? { error: acct.error } : {}),
       ccu,
     };
-  });
-
-  const runtimes: RuntimeView[] = rawRuntimes.map((rt) => {
-    const normalizedRt: RuntimeView = {
-      ...rt,
-      resources: rt.resources ? { ...rt.resources, stale: Boolean(rt.resources.stale) } : null,
-    };
-    if (typeof normalizedRt.hourlyRate === 'number' && Number.isFinite(normalizedRt.hourlyRate)) {
-      return normalizedRt;
+    accounts[i] = accountView;
+    if (!accountById.has(accountView.id)) {
+      accountById.set(accountView.id, accountView);
     }
-    const ownerAcct = accounts.find((a) => a.id === normalizedRt.accountId);
-    const sameAcctCount = rawRuntimes.filter((r) => r.accountId === normalizedRt.accountId).length;
-    const inferredRate =
-      sameAcctCount === 1 && ownerAcct?.ccu?.consumptionRateHourly
-        ? ownerAcct.ccu.consumptionRateHourly
-        : undefined;
-    return inferredRate !== undefined ? { ...normalizedRt, hourlyRate: inferredRate } : normalizedRt;
-  });
+
+    if (ccu) {
+      fallbackTotalBalance += ccu.currentBalance;
+      fallbackTotalHourlyBurn += ccu.consumptionRateHourly;
+    }
+    if (frozen || syncState === 'frozen') {
+      computedFrozenCount += 1;
+    } else if (syncState === 'fresh') {
+      computedFreshCount += 1;
+    } else if (syncState === 'stale') {
+      computedStaleCount += 1;
+    } else if (syncState === 'error') {
+      computedErrorCount += 1;
+    }
+  }
 
   const idleThreshold = Math.max(1, config.idleAlertMinutes || 15);
-  const alerts: DashboardAlert[] = (Array.isArray(raw?.alerts) ? raw.alerts : []).filter(
-    (a) => (a.code as string) !== 'MULTI_GPU_LIMIT'
-  );
+  const alerts: DashboardAlert[] = [];
+  if (Array.isArray(raw?.alerts)) {
+    for (const a of raw.alerts) {
+      if ((a.code as string) !== 'MULTI_GPU_LIMIT') {
+        alerts.push(a);
+      }
+    }
+  }
 
+  const nowMs = Date.now();
   let ghostCount = 0;
   let idleBurnCount = 0;
   let readyCount = 0;
   let inUseCount = 0;
-  for (const rt of runtimes) {
+  for (let i = 0; i < runtimes.length; i++) {
+    const rt = runtimes[i];
+    if (typeof rt.hourlyRate !== 'number' || !Number.isFinite(rt.hourlyRate)) {
+      const sameAcctCount = runtimesByAccount.get(rt.accountId)?.length ?? 0;
+      if (sameAcctCount === 1) {
+        const ownerAcct = accountById.get(rt.accountId);
+        if (ownerAcct?.ccu?.consumptionRateHourly) {
+          rt.hourlyRate = ownerAcct.ccu.consumptionRateHourly;
+        }
+      }
+    }
     const usage = classifyRuntimeUsage(rt, idleThreshold);
     if (usage === 'ghost') {
       ghostCount += 1;
     } else if (usage === 'idle_burn') {
-      if (!isRuntimeSnoozed(rt)) {
+      if (!isRuntimeSnoozed(rt, nowMs)) {
         idleBurnCount += 1;
       } else if (rt.leaseState === 'ready') {
         readyCount += 1;
@@ -448,13 +496,12 @@ export function normalizeDashboardSnapshot(
   const totalBalance =
     typeof raw?.totals?.totalBalance === 'number' && Number.isFinite(raw.totals.totalBalance)
       ? raw.totals.totalBalance
-      : accounts.reduce((s, a) => s + (a.ccu?.currentBalance ?? 0), 0);
+      : fallbackTotalBalance;
   const totalHourlyBurn =
     typeof raw?.totals?.totalHourlyBurn === 'number' && Number.isFinite(raw.totals.totalHourlyBurn)
       ? raw.totals.totalHourlyBurn
-      : accounts.reduce((s, a) => s + (a.ccu?.consumptionRateHourly ?? 0), 0);
+      : fallbackTotalHourlyBurn;
 
-  const computedFrozenCount = accounts.filter((a) => a.frozen || a.syncState === 'frozen').length;
   const syncSummary = raw?.syncSummary
     ? {
         ...raw.syncSummary,
@@ -464,9 +511,9 @@ export function normalizeDashboardSnapshot(
             : computedFrozenCount,
       }
     : {
-        freshCount: accounts.filter((a) => a.syncState === 'fresh').length,
-        staleCount: accounts.filter((a) => a.syncState === 'stale').length,
-        errorCount: accounts.filter((a) => a.syncState === 'error').length,
+        freshCount: computedFreshCount,
+        staleCount: computedStaleCount,
+        errorCount: computedErrorCount,
         frozenCount: computedFrozenCount,
       };
 
@@ -475,70 +522,78 @@ export function normalizeDashboardSnapshot(
   const validStepStatus = (s: unknown): TaskStepStatus =>
     s === 'pending' || s === 'running' || s === 'done' || s === 'failed' ? s : 'pending';
 
-  const tasks: PoolTask[] = Array.isArray(raw?.tasks)
-    ? (raw.tasks as unknown[])
-        .filter((t): t is Partial<PoolTask> =>
-          Boolean(t && typeof t === 'object' && typeof (t as { title?: unknown }).title === 'string')
-        )
-        .map((t, idx): PoolTask => {
-          const steps: PoolTaskStep[] = Array.isArray(t.steps)
-            ? (t.steps as unknown[])
-                .filter((s): s is Partial<PoolTaskStep> =>
-                  Boolean(s && typeof s === 'object' && typeof (s as { name?: unknown }).name === 'string')
-                )
-                .map((s, sIdx) => ({
-                  id: typeof s.id === 'string' && s.id.trim() ? s.id : `step-${sIdx + 1}`,
-                  name: s.name || `步骤 ${sIdx + 1}`,
-                  status: validStepStatus(s.status),
-                  ...(typeof s.note === 'string' && s.note ? { note: s.note } : {}),
-                  ...(typeof s.minVramGb === 'number' && Number.isFinite(s.minVramGb)
-                    ? { minVramGb: s.minVramGb }
-                    : {}),
-                  ...(typeof s.assignedGpu === 'string' && s.assignedGpu ? { assignedGpu: s.assignedGpu } : {}),
-                  ...(typeof s.estMinutes === 'number' && Number.isFinite(s.estMinutes) && s.estMinutes > 0
-                    ? { estMinutes: Math.max(1, Math.round(s.estMinutes)) }
-                    : {}),
-                }))
-            : [];
-          const status = validTaskStatus(t.status);
-          const rawProg =
-            typeof t.progress === 'number' && Number.isFinite(t.progress)
-              ? t.progress
-              : status === 'done'
-                ? 100
-                : 0;
-          const progress = Math.max(0, Math.min(100, Math.round(rawProg)));
-          const autoEta = normalizeAutoEta(t.autoEta);
-          return {
-            id: typeof t.id === 'string' && t.id.trim() ? t.id : `task-${idx + 1}`,
-            title: t.title || '未命名任务',
-            ...(typeof t.summary === 'string' && t.summary ? { summary: t.summary } : {}),
-            ...(typeof t.sourceAgent === 'string' && t.sourceAgent ? { sourceAgent: t.sourceAgent } : {}),
-            status,
-            progress,
-            ...(typeof t.statusText === 'string' && t.statusText ? { statusText: t.statusText } : {}),
-            ...(typeof t.assignedEndpoint === 'string' && t.assignedEndpoint
-              ? { assignedEndpoint: t.assignedEndpoint }
+  const tasks: PoolTask[] = [];
+  if (Array.isArray(raw?.tasks)) {
+    const rawTasks = raw.tasks as unknown[];
+    for (let idx = 0; idx < rawTasks.length; idx++) {
+      const rawTask = rawTasks[idx];
+      if (!rawTask || typeof rawTask !== 'object' || typeof (rawTask as { title?: unknown }).title !== 'string') {
+        continue;
+      }
+      const t = rawTask as Partial<PoolTask>;
+      const steps: PoolTaskStep[] = [];
+      if (Array.isArray(t.steps)) {
+        const rawSteps = t.steps as unknown[];
+        for (let sIdx = 0; sIdx < rawSteps.length; sIdx++) {
+          const rawStep = rawSteps[sIdx];
+          if (!rawStep || typeof rawStep !== 'object' || typeof (rawStep as { name?: unknown }).name !== 'string') {
+            continue;
+          }
+          const s = rawStep as Partial<PoolTaskStep>;
+          steps.push({
+            id: typeof s.id === 'string' && s.id.trim() ? s.id : `step-${sIdx + 1}`,
+            name: s.name || `步骤 ${sIdx + 1}`,
+            status: validStepStatus(s.status),
+            ...(typeof s.note === 'string' && s.note ? { note: s.note } : {}),
+            ...(typeof s.minVramGb === 'number' && Number.isFinite(s.minVramGb)
+              ? { minVramGb: s.minVramGb }
               : {}),
-            ...(typeof t.assignedGpu === 'string' && t.assignedGpu ? { assignedGpu: t.assignedGpu } : {}),
-            ...(typeof t.accountLabel === 'string' && t.accountLabel ? { accountLabel: t.accountLabel } : {}),
-            ...(typeof t.estimatedMinutes === 'number' &&
-            Number.isFinite(t.estimatedMinutes) &&
-            t.estimatedMinutes > 0
-              ? { estimatedMinutes: Math.max(1, Math.round(t.estimatedMinutes)) }
+            ...(typeof s.assignedGpu === 'string' && s.assignedGpu ? { assignedGpu: s.assignedGpu } : {}),
+            ...(typeof s.estMinutes === 'number' && Number.isFinite(s.estMinutes) && s.estMinutes > 0
+              ? { estMinutes: Math.max(1, Math.round(s.estMinutes)) }
               : {}),
-            ...(typeof t.estimatedFinishAt === 'string' && t.estimatedFinishAt
-              ? { estimatedFinishAt: t.estimatedFinishAt }
-              : {}),
-            ...(autoEta ? { autoEta } : {}),
-            steps,
-            createdAt: typeof t.createdAt === 'string' && t.createdAt ? t.createdAt : new Date().toISOString(),
-            ...(typeof t.startedAt === 'string' && t.startedAt ? { startedAt: t.startedAt } : {}),
-            updatedAt: typeof t.updatedAt === 'string' && t.updatedAt ? t.updatedAt : new Date().toISOString(),
-            ...(typeof t.finishedAt === 'string' && t.finishedAt ? { finishedAt: t.finishedAt } : {}),
-          };
-        })
-    : [];
+          });
+        }
+      }
+      const status = validTaskStatus(t.status);
+      const rawProg =
+        typeof t.progress === 'number' && Number.isFinite(t.progress)
+          ? t.progress
+          : status === 'done'
+            ? 100
+            : 0;
+      const progress = Math.max(0, Math.min(100, Math.round(rawProg)));
+      const autoEta = normalizeAutoEta(t.autoEta);
+      tasks.push({
+        id: typeof t.id === 'string' && t.id.trim() ? t.id : `task-${idx + 1}`,
+        title: t.title || '未命名任务',
+        ...(typeof t.summary === 'string' && t.summary ? { summary: t.summary } : {}),
+        ...(typeof t.sourceAgent === 'string' && t.sourceAgent ? { sourceAgent: t.sourceAgent } : {}),
+        status,
+        progress,
+        ...(typeof t.statusText === 'string' && t.statusText ? { statusText: t.statusText } : {}),
+        ...(typeof t.assignedEndpoint === 'string' && t.assignedEndpoint
+          ? { assignedEndpoint: t.assignedEndpoint }
+          : {}),
+        ...(typeof t.assignedGpu === 'string' && t.assignedGpu ? { assignedGpu: t.assignedGpu } : {}),
+        ...(typeof t.accountLabel === 'string' && t.accountLabel ? { accountLabel: t.accountLabel } : {}),
+        ...(typeof t.estimatedMinutes === 'number' &&
+        Number.isFinite(t.estimatedMinutes) &&
+        t.estimatedMinutes > 0
+          ? { estimatedMinutes: Math.max(1, Math.round(t.estimatedMinutes)) }
+          : {}),
+        ...(typeof t.estimatedFinishAt === 'string' && t.estimatedFinishAt
+          ? { estimatedFinishAt: t.estimatedFinishAt }
+          : {}),
+        ...(autoEta ? { autoEta } : {}),
+        steps,
+        createdAt: typeof t.createdAt === 'string' && t.createdAt ? t.createdAt : nowIso,
+        ...(typeof t.startedAt === 'string' && t.startedAt ? { startedAt: t.startedAt } : {}),
+        updatedAt: typeof t.updatedAt === 'string' && t.updatedAt ? t.updatedAt : nowIso,
+        ...(typeof t.finishedAt === 'string' && t.finishedAt ? { finishedAt: t.finishedAt } : {}),
+      });
+    }
+  }
 
   const proxyPoolStatus = normalizeProxyPoolStatus(raw?.proxyPoolStatus);
   const activeRace = normalizeActiveRace(raw?.activeRace);
@@ -636,9 +691,26 @@ export function mergeLiveSnapshotWithGuard(
   const restoredRuntimeAccountIds = new Set<string>();
   const carryForwardErrorRuntimeAccountIds = new Set<string>();
 
+  const prevAcctById = new Map<string, AccountView>();
+  if (prev?.accounts) {
+    for (const a of prev.accounts) {
+      if (!prevAcctById.has(a.id)) prevAcctById.set(a.id, a);
+    }
+  }
+  const prevRtByEp = new Map<string, RuntimeView>();
+  if (prev?.runtimes) {
+    for (const r of prev.runtimes) {
+      if (!prevRtByEp.has(r.endpoint)) prevRtByEp.set(r.endpoint, r);
+    }
+  }
+  const incomingRuntimeAcctIds = new Set<string>();
+  for (const r of incoming.runtimes) {
+    incomingRuntimeAcctIds.add(r.accountId);
+  }
+
   const mergedAccounts: AccountView[] = incoming.accounts.map((acct) => {
-    const prevAcct = prev?.accounts.find((a) => a.id === acct.id);
-    const hasIncomingRuntimes = incoming.runtimes.some((r) => r.accountId === acct.id);
+    const prevAcct = prevAcctById.get(acct.id);
+    const hasIncomingRuntimes = incomingRuntimeAcctIds.has(acct.id);
 
     if (acct.frozen || acct.syncState === 'frozen') {
       tracker.failureStreaks[acct.id] = 0;
@@ -745,20 +817,23 @@ export function mergeLiveSnapshotWithGuard(
     };
   });
 
-  const carriedRuntimes: RuntimeView[] = (prev?.runtimes || [])
-    .filter(
-      (r) =>
-        restoredRuntimeAccountIds.has(r.accountId) ||
-        carryForwardErrorRuntimeAccountIds.has(r.accountId)
-    )
-    .map((r) => ({
-      ...r,
-      resources: r.resources ? { ...r.resources, stale: true } : null,
-    }));
+  const combinedRawRuntimes: RuntimeView[] = [...incoming.runtimes];
+  if (prev?.runtimes && (restoredRuntimeAccountIds.size > 0 || carryForwardErrorRuntimeAccountIds.size > 0)) {
+    for (const r of prev.runtimes) {
+      if (restoredRuntimeAccountIds.has(r.accountId) || carryForwardErrorRuntimeAccountIds.has(r.accountId)) {
+        combinedRawRuntimes.push({
+          ...r,
+          resources: r.resources ? { ...r.resources, stale: true } : null,
+        });
+      }
+    }
+  }
 
-  const combinedRawRuntimes = [...incoming.runtimes, ...carriedRuntimes];
+  const activeEpSet = new Set<string>();
+  const mergedRuntimeCountByAcct = new Map<string, number>();
+  const runtimeByEp = new Map<string, RuntimeView>();
   const mergedRuntimes: RuntimeView[] = combinedRawRuntimes.map((rt) => {
-    const prevRt = prev?.runtimes.find((r) => r.endpoint === rt.endpoint);
+    const prevRt = prevRtByEp.get(rt.endpoint);
 
     let effectiveResources = rt.resources ? { ...rt.resources } : null;
     if (effectiveResources && !effectiveResources.stale) {
@@ -807,7 +882,7 @@ export function mergeLiveSnapshotWithGuard(
       keepConfirmed = rt.keepConfirmed ?? prevRt?.keepConfirmed;
     }
 
-    return {
+    const mergedRt: RuntimeView = {
       ...rt,
       resources: effectiveResources,
       idleMinutes,
@@ -830,9 +905,15 @@ export function mergeLiveSnapshotWithGuard(
       daemonActive: rt.daemonActive !== undefined ? rt.daemonActive : prevRt?.daemonActive,
       daemonPid: rt.daemonPid !== undefined ? rt.daemonPid : prevRt?.daemonPid,
     };
+    activeEpSet.add(mergedRt.endpoint);
+    runtimeByEp.set(mergedRt.endpoint, mergedRt);
+    mergedRuntimeCountByAcct.set(
+      mergedRt.accountId,
+      (mergedRuntimeCountByAcct.get(mergedRt.accountId) ?? 0) + 1
+    );
+    return mergedRt;
   });
 
-  const activeEpSet = new Set(mergedRuntimes.map((r) => r.endpoint));
   for (const ep of Object.keys(tracker.idleSinceMs)) {
     if (!activeEpSet.has(ep)) delete tracker.idleSinceMs[ep];
   }
@@ -840,55 +921,78 @@ export function mergeLiveSnapshotWithGuard(
     if (!activeEpSet.has(ep)) delete tracker.lastResourcesAtMs[ep];
   }
 
+  const accountById = new Map<string, AccountView>();
+  let totalBalance = 0;
+  let totalHourlyBurn = 0;
+  let freshCount = 0;
+  let staleCount = 0;
+  let errorCount = 0;
+  let frozenCount = 0;
+
   const finalAccounts = mergedAccounts.map((acct) => {
+    let finalAcct: AccountView;
     if (acct.frozen || acct.syncState === 'frozen') {
-      return {
+      finalAcct = {
         ...acct,
         frozen: true,
         activeGpuCount: 0,
         lockedByActiveGpu: false,
       };
+    } else {
+      const acctRtCount = mergedRuntimeCountByAcct.get(acct.id) ?? 0;
+      const activeGpuCount = acct.ccu
+        ? Math.max(acctRtCount, acct.ccu.assignmentsCount)
+        : acctRtCount;
+      finalAcct = {
+        ...acct,
+        activeGpuCount,
+        lockedByActiveGpu: activeGpuCount > 0,
+      };
     }
-    const acctRts = mergedRuntimes.filter((r) => r.accountId === acct.id);
-    const activeGpuCount = acct.ccu
-      ? Math.max(acctRts.length, acct.ccu.assignmentsCount)
-      : acctRts.length;
-    return {
-      ...acct,
-      activeGpuCount,
-      lockedByActiveGpu: activeGpuCount > 0,
-    };
+    accountById.set(finalAcct.id, finalAcct);
+    if (finalAcct.ccu) {
+      totalBalance += finalAcct.ccu.currentBalance;
+      totalHourlyBurn += finalAcct.ccu.consumptionRateHourly;
+    }
+    if (finalAcct.frozen || finalAcct.syncState === 'frozen') {
+      frozenCount += 1;
+    } else if (finalAcct.syncState === 'fresh') {
+      freshCount += 1;
+    } else if (finalAcct.syncState === 'stale') {
+      staleCount += 1;
+    } else if (finalAcct.syncState === 'error') {
+      errorCount += 1;
+    }
+    return finalAcct;
   });
 
-  const activeAccountIdSet = new Set(finalAccounts.map((a) => a.id));
   for (const id of Object.keys(tracker.failureStreaks)) {
-    if (!activeAccountIdSet.has(id)) {
+    if (!accountById.has(id)) {
       delete tracker.failureStreaks[id];
     }
   }
 
-  const accountById = new Map(finalAccounts.map((a) => [a.id, a]));
-  const runtimeByEp = new Map(mergedRuntimes.map((r) => [r.endpoint, r]));
-
-  const filteredAlerts: DashboardAlert[] = incoming.alerts.filter((alert) => {
+  const filteredAlerts: DashboardAlert[] = [];
+  const errorAlertAccountIds = new Set<string>();
+  for (const alert of incoming.alerts) {
     if (alert.code === 'ACCOUNT_ERROR') {
       const acct = alert.accountId ? accountById.get(alert.accountId) : undefined;
-      return Boolean(acct && acct.status === 'error');
-    }
-    if (alert.code === 'IDLE_BURN') {
+      if (acct && acct.status === 'error') {
+        filteredAlerts.push(alert);
+        errorAlertAccountIds.add(acct.id);
+      }
+    } else if (alert.code === 'IDLE_BURN') {
       const rt = alert.endpoint ? runtimeByEp.get(alert.endpoint) : undefined;
-      return Boolean(
-        rt && !isRuntimeSnoozed(rt, nowMs) && classifyRuntimeUsage(rt, idleThreshold) === 'idle_burn'
-      );
+      if (rt && !isRuntimeSnoozed(rt, nowMs) && classifyRuntimeUsage(rt, idleThreshold) === 'idle_burn') {
+        filteredAlerts.push(alert);
+      }
+    } else {
+      filteredAlerts.push(alert);
     }
-    return true;
-  });
+  }
 
   for (const acct of finalAccounts) {
-    if (
-      acct.status === 'error' &&
-      !filteredAlerts.some((a) => a.code === 'ACCOUNT_ERROR' && a.accountId === acct.id)
-    ) {
+    if (acct.status === 'error' && !errorAlertAccountIds.has(acct.id)) {
       filteredAlerts.push({
         id: `acct-err-${acct.id}`,
         severity: 'warning',
@@ -923,12 +1027,6 @@ export function mergeLiveSnapshotWithGuard(
     }
   }
 
-  const totalBalance = finalAccounts.reduce((sum, a) => sum + (a.ccu?.currentBalance ?? 0), 0);
-  const totalHourlyBurn = finalAccounts.reduce(
-    (sum, a) => sum + (a.ccu?.consumptionRateHourly ?? 0),
-    0
-  );
-
   return {
     ...incoming,
     accounts: finalAccounts,
@@ -944,10 +1042,10 @@ export function mergeLiveSnapshotWithGuard(
       ghostCount,
     },
     syncSummary: {
-      freshCount: finalAccounts.filter((a) => a.syncState === 'fresh').length,
-      staleCount: finalAccounts.filter((a) => a.syncState === 'stale').length,
-      errorCount: finalAccounts.filter((a) => a.syncState === 'error').length,
-      frozenCount: finalAccounts.filter((a) => a.frozen || a.syncState === 'frozen').length,
+      freshCount,
+      staleCount,
+      errorCount,
+      frozenCount,
     },
   };
 }

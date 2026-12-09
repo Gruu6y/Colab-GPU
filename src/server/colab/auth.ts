@@ -207,7 +207,9 @@ export class AuthManager {
     }
 
     const flight = this.refreshAccessToken(accountId).finally(() => {
-      this.inFlightRefreshes.delete(accountId);
+      if (this.inFlightRefreshes.get(accountId) === flight) {
+        this.inFlightRefreshes.delete(accountId);
+      }
     });
     this.inFlightRefreshes.set(accountId, flight);
     return flight;
@@ -241,12 +243,14 @@ export class AuthManager {
   }
 
   private async refreshAccessToken(accountId: string): Promise<string> {
-    const creds = await this.store.getAccountCredentials(accountId);
+    const [creds, config] = await Promise.all([
+      this.store.getAccountCredentials(accountId),
+      this.store.getConfig(),
+    ]);
     if (!creds || !creds.refresh_token) {
       throw new Error(`账号 ${accountId} 缺少 refresh_token 凭证`);
     }
 
-    const config = await this.store.getConfig();
     const body = new URLSearchParams({
       client_id: creds.client_id,
       client_secret: creds.client_secret,
@@ -328,5 +332,5 @@ export class AuthManager {
 }
 
 function base64Url(buf: Buffer): string {
-  return buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+  return buf.toString('base64url');
 }

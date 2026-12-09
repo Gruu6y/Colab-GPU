@@ -7,7 +7,7 @@ import type {
   AccountMeta,
   PluginStore,
 } from '../state/store.js';
-import { withFileLock, withFileLockSync } from './file-lock.js';
+import { sleepSyncMs, withFileLock, withFileLockSync } from './file-lock.js';
 import { sanitizeId, writeJsonAtomic } from '../state/store.js';
 
 export interface LegacySessionRecord {
@@ -47,16 +47,17 @@ export interface RefreshLegacySessionTokenInput {
 
 const RETRYABLE_WIN_FS_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
 
-function sleepSyncMs(ms: number): void {
-  if (ms <= 0) return;
-  try {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-  } catch {
-    const until = Date.now() + ms;
-    while (Date.now() < until) {
-      // fallback busy wait
-    }
-  }
+interface LegacySessionMapCacheEntry {
+  mtimeMs: number;
+  size: number;
+  value: Record<string, LegacySessionRecord>;
+}
+
+const legacySessionMapCache = new Map<string, LegacySessionMapCacheEntry>();
+
+function normalizeLegacyCacheKey(filePath: string): string {
+  const resolved = path.resolve(filePath);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
 function readLegacyRawObjectWithRetry(sessionsPath: string): Record<string, LegacySessionRecord> | null {
@@ -91,6 +92,7 @@ function readLegacyRawObjectWithRetry(sessionsPath: string): Record<string, Lega
 
 function writeLegacySessionsAtomic(sessionsPath: string, data: Record<string, LegacySessionRecord>): void {
   writeJsonAtomic(sessionsPath, data);
+  legacySessionMapCache.delete(normalizeLegacyCacheKey(sessionsPath));
 }
 
 function getSessionsLockPath(sessionsPath: string): string {
@@ -304,10 +306,7 @@ export function scanLegacyAccounts(
   return discovered;
 }
 
-export function readLegacySessionMap(sessionsPath?: string | null): Record<string, LegacySessionRecord> {
-  if (!sessionsPath || !fs.existsSync(sessionsPath)) return {};
-  const raw = readLegacyRawObjectWithRetry(sessionsPath);
-  if (!raw) return {};
+function buildLegacySessionMap(raw: Record<string, LegacySessionRecord>): Record<string, LegacySessionRecord> {
   const byEndpoint: Record<string, LegacySessionRecord> = {};
   for (const [sessionName, entry] of Object.entries(raw)) {
     if (entry && typeof entry.endpoint === 'string' && entry.endpoint) {
@@ -318,6 +317,41 @@ export function readLegacySessionMap(sessionsPath?: string | null): Record<strin
     }
   }
   return byEndpoint;
+}
+
+export function readLegacySessionMap(sessionsPath?: string | null): Record<string, LegacySessionRecord> {
+  if (!sessionsPath) return {};
+  const key = normalizeLegacyCacheKey(sessionsPath);
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(sessionsPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    legacySessionMapCache.delete(key);
+    if (code === 'ENOENT') {
+      return {};
+    }
+    const fallbackRaw = readLegacyRawObjectWithRetry(sessionsPath);
+    return fallbackRaw ? buildLegacySessionMap(fallbackRaw) : {};
+  }
+
+  const cached = legacySessionMapCache.get(key);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    return structuredClone(cached.value);
+  }
+
+  const raw = readLegacyRawObjectWithRetry(sessionsPath);
+  if (!raw) {
+    legacySessionMapCache.delete(key);
+    return {};
+  }
+  const byEndpoint = buildLegacySessionMap(raw);
+  legacySessionMapCache.set(key, {
+    mtimeMs: stat.mtimeMs,
+    size: stat.size,
+    value: byEndpoint,
+  });
+  return structuredClone(byEndpoint);
 }
 
 export async function importLegacyAccount(

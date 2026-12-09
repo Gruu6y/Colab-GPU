@@ -58,6 +58,11 @@ const STRATEGY_OPTIONS_EN: Array<{ value: ProxyPoolStrategy; label: string }> = 
   { value: 'round_robin', label: 'Round Robin' },
 ];
 
+const CONTROL_CHAR_RE = /[\s\u0000-\u001F\u007F]/;
+const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
+const PROXY_AUTH_MASK_RE = /(\/\/|^)([^/\s?#]+)@/g;
+const NON_DIGIT_RE = /[^\d]/g;
+
 function validateProxyUrlClient(
   raw: string
 ): { ok: true; normalized: string } | { ok: false; error: string } {
@@ -71,7 +76,7 @@ function validateProxyUrlClient(
         : '代理地址不能为空，请以 http:// 或 https:// 开头（例如 http://127.0.0.1:7897）',
     };
   }
-  if (/[\s\u0000-\u001F\u007F]/.test(trimmed)) {
+  if (CONTROL_CHAR_RE.test(trimmed)) {
     return {
       ok: false,
       error: isEn
@@ -79,7 +84,7 @@ function validateProxyUrlClient(
         : '代理地址包含非法空白或控制字符，请检查输入',
     };
   }
-  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
+  if (!URL_SCHEME_RE.test(trimmed)) {
     return {
       ok: false,
       error: isEn
@@ -135,7 +140,7 @@ function validateProxyUrlClient(
 function maskProxyUrlClient(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return '';
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
+  if (URL_SCHEME_RE.test(trimmed)) {
     try {
       const parsed = new URL(trimmed);
       const hasAuth = Boolean(parsed.username || parsed.password);
@@ -152,7 +157,7 @@ function maskProxyUrlClient(raw: string): string {
       // fall through
     }
   }
-  return trimmed.replace(/(\/\/|^)([^/\s?#]+)@/g, '$1***@');
+  return trimmed.replace(PROXY_AUTH_MASK_RE, '$1***@');
 }
 
 function defaultNodeNameFromUrl(url: string, fallbackIndex: number): string {
@@ -1861,7 +1866,7 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
                   className="input tabular"
                   value={idleMinsDraft}
                   placeholder="15"
-                  onChange={(e) => setIdleMinsDraft(e.target.value.replace(/[^\d]/g, ''))}
+                  onChange={(e) => setIdleMinsDraft(e.target.value.replace(NON_DIGIT_RE, ''))}
                 />
                 <span className="field-hint">
                   {pick(

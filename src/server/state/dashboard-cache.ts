@@ -250,7 +250,8 @@ export class DashboardCache {
     context?: RuntimeIdleContext
   ): ReconciledRuntimeTelemetry {
     const now = nowMs ?? this.nowFn();
-    const entry = this.runtimeTelemetry.get(endpoint) ?? {
+    const existingEntry = this.runtimeTelemetry.get(endpoint);
+    const entry = existingEntry ?? {
       lastGoodResources: null,
       lastResourcesAtMs: null,
       idleSinceMs: null,
@@ -347,7 +348,9 @@ export class DashboardCache {
     }
 
     entry.seenCount += 1;
-    this.runtimeTelemetry.set(endpoint, entry);
+    if (!existingEntry) {
+      this.runtimeTelemetry.set(endpoint, entry);
+    }
 
     const baseThreshold = Math.max(1, idleAlertMinutes || 15);
     let candidateReason: IdleReason | null;

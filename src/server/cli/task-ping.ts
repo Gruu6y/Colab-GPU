@@ -59,7 +59,6 @@ export function formatTaskPingHelp(): string {
 }
 
 export function parseTaskPingArgs(argv: string[]): ParsedTaskPingArgs {
-  let help = false;
   let json = false;
   let dataDir: string | undefined;
   let taskId = '';
@@ -71,8 +70,7 @@ export function parseTaskPingArgs(argv: string[]): ParsedTaskPingArgs {
   for (let i = 0; i < argv.length; i += 1) {
     const raw = argv[i];
     if (raw === '-h' || raw === '--help') {
-      help = true;
-      continue;
+      return { help: true, json, dataDir, taskId, patch };
     }
     if (raw === '--json') {
       json = true;
@@ -169,10 +167,6 @@ export function parseTaskPingArgs(argv: string[]): ParsedTaskPingArgs {
     } else {
       throw new Error(`Unexpected positional argument: ${raw}`);
     }
-  }
-
-  if (help) {
-    return { help: true, json, dataDir, taskId, patch };
   }
 
   if (!taskId) {

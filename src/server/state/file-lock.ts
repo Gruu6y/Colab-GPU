@@ -26,6 +26,29 @@ const DEFAULT_RETRY_MIN_MS = 15;
 const DEFAULT_RETRY_MAX_MS = 35;
 const DEFAULT_EMPTY_GRACE_MS = 2_000;
 const RETRYABLE_WIN_FS_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+const ensuredParentDirs = new Set<string>();
+const inProcessLockQueues = new Map<string, Promise<void>>();
+
+function normalizePathKey(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+/**
+ * Ensure the parent directory of `targetPath` exists, memoizing created directories
+ * per process to avoid redundant `mkdirSync(..., { recursive: true })` syscalls.
+ * Pass `force = true` after an `ENOENT` if the directory may have been removed externally.
+ */
+export function ensureParentDirSync(targetPath: string, force = false): void {
+  const dir = path.dirname(path.resolve(targetPath));
+  const key = process.platform === 'win32' ? dir.toLowerCase() : dir;
+  if (!force && ensuredParentDirs.has(key)) {
+    return;
+  }
+  fs.mkdirSync(dir, { recursive: true });
+  ensuredParentDirs.add(key);
+}
 
 export function isPidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) {
@@ -49,7 +72,7 @@ export function isPidAlive(pid: number): boolean {
 export function sleepSyncMs(ms: number): void {
   if (ms <= 0) return;
   try {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+    Atomics.wait(SLEEP_BUF, 0, 0, ms);
   } catch {
     const until = Date.now() + ms;
     while (Date.now() < until) {
@@ -146,7 +169,7 @@ function tryAcquireLockFile(
   domain: string,
   opts: Required<FileLockOptions>
 ): { token: string } | null {
-  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  ensureParentDirSync(lockPath);
 
   for (let innerRetry = 0; innerRetry < 3; innerRetry += 1) {
     const now = opts.nowFn();
@@ -169,6 +192,10 @@ function tryAcquireLockFile(
       return { token };
     } catch (err) {
       const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'ENOENT') {
+        ensureParentDirSync(lockPath, true);
+        continue;
+      }
       if (code && RETRYABLE_WIN_FS_CODES.has(code)) {
         return null;
       }
@@ -237,27 +264,44 @@ export async function withFileLock<T>(
   fn: () => Promise<T>,
   opts?: FileLockOptions
 ): Promise<T> {
-  const resolved = resolveOptions(opts);
-  const deadline = resolved.nowFn() + resolved.timeoutMs;
-  let token: string | null = null;
+  const key = normalizePathKey(lockPath);
+  const prev = inProcessLockQueues.get(key) ?? Promise.resolve();
+  let releaseQueue!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseQueue = resolve;
+  });
+  const tail = prev.then(() => gate, () => gate);
+  inProcessLockQueues.set(key, tail);
 
-  while (true) {
-    const acquired = tryAcquireLockFile(lockPath, domain, resolved);
-    if (acquired) {
-      token = acquired.token;
-      break;
-    }
-    if (resolved.nowFn() >= deadline) {
-      throw new Error(`等待跨进程文件锁超时 (${domain})`);
-    }
-    await sleepAsyncMs(jitteredRetryMs(resolved.retryMinMs, resolved.retryMaxMs));
-  }
-
+  await prev;
   try {
-    return await fn();
+    const resolved = resolveOptions(opts);
+    const deadline = resolved.nowFn() + resolved.timeoutMs;
+    let token: string | null = null;
+
+    while (true) {
+      const acquired = tryAcquireLockFile(lockPath, domain, resolved);
+      if (acquired) {
+        token = acquired.token;
+        break;
+      }
+      if (resolved.nowFn() >= deadline) {
+        throw new Error(`等待跨进程文件锁超时 (${domain})`);
+      }
+      await sleepAsyncMs(jitteredRetryMs(resolved.retryMinMs, resolved.retryMaxMs));
+    }
+
+    try {
+      return await fn();
+    } finally {
+      if (token) {
+        releaseLockFile(lockPath, token);
+      }
+    }
   } finally {
-    if (token) {
-      releaseLockFile(lockPath, token);
+    releaseQueue();
+    if (inProcessLockQueues.get(key) === tail) {
+      inProcessLockQueues.delete(key);
     }
   }
 }

@@ -121,6 +121,79 @@ interface InternalNodeState {
   lastError: string | null;
 }
 
+const SCHEME_PREFIX_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
+const CONTROL_OR_SPACE_RE = /[\s\u0000-\u001F\u007F]/;
+const MASK_PROXY_FALLBACK_RE = /(\/\/|^)([^/\s?#]+)@/g;
+const PROXY_CREDENTIAL_TEXT_RE = /(https?:\/\/)([^/\s?#]+)@/gi;
+const BEARER_TOKEN_RE = /(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi;
+const HF_TOKEN_RE = /\bhf_[A-Za-z0-9]{10,}\b/g;
+const NAMED_SECRET_RE =
+  /((?:HF_TOKEN|HUGGINGFACE_HUB_TOKEN|HUGGING_FACE_HUB_TOKEN|X-Colab-Runtime-Proxy-Token|proxyToken|refresh_token|client_secret|access_token)\s*[:=]\s*['"]?)([^\s'"`\\,;}{]{4,})/gi;
+
+interface PoolSnapshotEntry {
+  kind: 0 | 1 | 2 | 3; // 0: null/undef, 1: string, 2: object, 3: other
+  str: string;
+  id: unknown;
+  name: unknown;
+  url: unknown;
+  enabled: unknown;
+}
+
+interface MemoizedPoolNodes {
+  isArray: boolean;
+  entries: PoolSnapshotEntry[];
+  allNodes: ProxyNodeConfig[];
+  enabledNodes: ProxyNodeConfig[];
+}
+
+interface MemoizedActiveResolution {
+  proxyEnabled: boolean;
+  proxyUrl: string;
+  pool: MemoizedPoolNodes | null;
+  activeNodes: ProxyNodeConfig[];
+  errorMsg: string | null;
+}
+
+const EMPTY_PROXY_NODES: ProxyNodeConfig[] = [];
+const DISABLED_ACTIVE_RESOLUTION: MemoizedActiveResolution = {
+  proxyEnabled: false,
+  proxyUrl: '',
+  pool: null,
+  activeNodes: EMPTY_PROXY_NODES,
+  errorMsg: null,
+};
+
+function poolSnapshotMatches(cached: MemoizedPoolNodes, rawPool: unknown): boolean {
+  const isArr = Array.isArray(rawPool);
+  if (cached.isArray !== isArr) return false;
+  if (!isArr) return true;
+  const entries = cached.entries;
+  if (entries.length !== rawPool.length) return false;
+  for (let i = 0; i < rawPool.length; i += 1) {
+    const item = rawPool[i] as unknown;
+    const entry = entries[i];
+    if (item === null || item === undefined) {
+      if (entry.kind !== 0) return false;
+    } else if (typeof item === 'string') {
+      if (entry.kind !== 1 || entry.str !== item) return false;
+    } else if (typeof item === 'object') {
+      const rec = item as Record<string, unknown>;
+      if (
+        entry.kind !== 2 ||
+        entry.id !== rec.id ||
+        entry.name !== rec.name ||
+        entry.url !== rec.url ||
+        entry.enabled !== rec.enabled
+      ) {
+        return false;
+      }
+    } else if (entry.kind !== 3) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function fnv1a32(input: string): number {
   let hash = 0x811c9dc5;
   for (let i = 0; i < input.length; i += 1) {
@@ -133,8 +206,9 @@ function fnv1a32(input: string): number {
 function defaultAgentFactory(uri: string, connectTimeoutMs = 10_000): ProxyAgent {
   return new ProxyAgent({
     uri,
-    keepAliveTimeout: 3000,
-    keepAliveMaxTimeout: 5000,
+    keepAliveTimeout: 15_000,
+    keepAliveMaxTimeout: 60_000,
+    connections: 32,
     connectTimeout: connectTimeoutMs,
   });
 }
@@ -170,14 +244,14 @@ export function validateProxyUrl(raw: string): ValidateProxyUrlResult {
     };
   }
 
-  if (/[\s\u0000-\u001F\u007F]/.test(trimmed)) {
+  if (CONTROL_OR_SPACE_RE.test(trimmed)) {
     return {
       ok: false,
       error: '代理地址包含非法空白或控制字符，请检查输入',
     };
   }
 
-  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
+  if (!SCHEME_PREFIX_RE.test(trimmed)) {
     return {
       ok: false,
       error: '代理地址缺少协议前缀，不能仅填写 host:port，请以 http:// 或 https:// 开头（例如 http://127.0.0.1:7897）',
@@ -227,7 +301,7 @@ export function maskProxyUrl(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return '';
 
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
+  if (SCHEME_PREFIX_RE.test(trimmed)) {
     try {
       const parsed = new URL(trimmed);
       const hasAuth = Boolean(parsed.username || parsed.password);
@@ -244,12 +318,12 @@ export function maskProxyUrl(raw: string): string {
       // fall through to regex masking
     }
   }
-  return trimmed.replace(/(\/\/|^)([^/\s?#]+)@/g, '$1***@');
+  return trimmed.includes('@') ? trimmed.replace(MASK_PROXY_FALLBACK_RE, '$1***@') : trimmed;
 }
 
 export function scrubProxyCredentialsFromText(text: string): string {
-  if (!text) return text;
-  return text.replace(/(https?:\/\/)([^/\s?#]+)@/gi, '$1***@');
+  if (!text || !text.includes('@') || !text.includes('://')) return text;
+  return text.replace(PROXY_CREDENTIAL_TEXT_RE, '$1***@');
 }
 
 export function maskHfToken(token: string): string {
@@ -264,14 +338,31 @@ export function maskHfToken(token: string): string {
 export function scrubSecretsFromText(text: string, extraSecrets: readonly string[] = []): string {
   if (!text) return text;
   let out = scrubProxyCredentialsFromText(text);
-  // Mask Bearer / Colab proxy / HF / OAuth token-like patterns
-  out = out.replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1***');
-  out = out.replace(/\bhf_[A-Za-z0-9]{10,}\b/g, 'hf_***');
-  out = out.replace(/((?:HF_TOKEN|HUGGINGFACE_HUB_TOKEN|HUGGING_FACE_HUB_TOKEN|X-Colab-Runtime-Proxy-Token|proxyToken|refresh_token|client_secret|access_token)\s*[:=]\s*['"]?)([^\s'"`\\,;}{]{4,})/gi, '$1***');
-  for (const secret of extraSecrets) {
-    const trimmed = typeof secret === 'string' ? secret.trim() : '';
-    if (trimmed.length >= 6 && out.includes(trimmed)) {
-      out = out.split(trimmed).join('***');
+  // Mask Bearer / Colab proxy / HF / OAuth token-like patterns after cheap character pre-checks
+  if (
+    out.length >= 15 &&
+    (out.includes('B') || out.includes('b')) &&
+    (out.includes('e') || out.includes('E')) &&
+    (out.includes('r') || out.includes('R'))
+  ) {
+    out = out.replace(BEARER_TOKEN_RE, '$1***');
+  }
+  if (out.length >= 13 && out.includes('hf_')) {
+    out = out.replace(HF_TOKEN_RE, 'hf_***');
+  }
+  if (
+    out.length >= 13 &&
+    (out.includes(':') || out.includes('=')) &&
+    (out.includes('t') || out.includes('T'))
+  ) {
+    out = out.replace(NAMED_SECRET_RE, '$1***');
+  }
+  if (extraSecrets.length > 0) {
+    for (const secret of extraSecrets) {
+      const trimmed = typeof secret === 'string' ? secret.trim() : '';
+      if (trimmed.length >= 6 && out.includes(trimmed)) {
+        out = out.split(trimmed).join('***');
+      }
     }
   }
   return out;
@@ -571,6 +662,8 @@ export class ProxyPoolManager {
   private rrCursor = 0;
   private fastestTieCursor = 0;
   private lastEnabledNodeCount = 0;
+  private memoizedPool: MemoizedPoolNodes | null = null;
+  private memoizedActive: MemoizedActiveResolution | null = null;
 
   constructor(options?: ProxyPoolManagerOptions) {
     this.now = options?.now ?? (() => Date.now());
@@ -634,6 +727,10 @@ export class ProxyPoolManager {
   }
 
   private getOrCreateAgent(rawUrl: string): ProxyAgent {
+    const directCached = this.agents.get(rawUrl);
+    if (directCached) {
+      return directCached;
+    }
     const validation = validateProxyUrl(rawUrl);
     if (!validation.ok) {
       throw new Error(validation.error);
@@ -649,6 +746,83 @@ export class ProxyPoolManager {
     return created;
   }
 
+  private getMemoizedPool(rawPool: unknown): MemoizedPoolNodes {
+    if (this.memoizedPool && poolSnapshotMatches(this.memoizedPool, rawPool)) {
+      return this.memoizedPool;
+    }
+    const isArray = Array.isArray(rawPool);
+    const entries: PoolSnapshotEntry[] = isArray ? new Array(rawPool.length) : [];
+    if (isArray) {
+      for (let i = 0; i < rawPool.length; i += 1) {
+        const item = rawPool[i] as unknown;
+        if (item === null || item === undefined) {
+          entries[i] = { kind: 0, str: '', id: undefined, name: undefined, url: undefined, enabled: undefined };
+        } else if (typeof item === 'string') {
+          entries[i] = { kind: 1, str: item, id: undefined, name: undefined, url: undefined, enabled: undefined };
+        } else if (typeof item === 'object') {
+          const rec = item as Record<string, unknown>;
+          entries[i] = { kind: 2, str: '', id: rec.id, name: rec.name, url: rec.url, enabled: rec.enabled };
+        } else {
+          entries[i] = { kind: 3, str: '', id: undefined, name: undefined, url: undefined, enabled: undefined };
+        }
+      }
+    }
+    const allNodes = normalizeProxyPoolNodes(rawPool);
+    const enabledNodes = allNodes.filter((n) => n.enabled);
+    const next: MemoizedPoolNodes = { isArray, entries, allNodes, enabledNodes };
+    this.memoizedPool = next;
+    return next;
+  }
+
+  private getMemoizedActive(config: ProxyRoutingConfig): MemoizedActiveResolution {
+    if (!config.proxyEnabled) {
+      return DISABLED_ACTIVE_RESOLUTION;
+    }
+    const rawProxyUrl = typeof config.proxyUrl === 'string' ? config.proxyUrl : '';
+    const pool = this.getMemoizedPool(config.proxyPool);
+    const cached = this.memoizedActive;
+    if (cached && cached.proxyEnabled && cached.proxyUrl === rawProxyUrl && cached.pool === pool) {
+      return cached;
+    }
+
+    let activeNodes: ProxyNodeConfig[] = EMPTY_PROXY_NODES;
+    let errorMsg: string | null = null;
+
+    if (pool.enabledNodes.length > 0) {
+      activeNodes = pool.enabledNodes;
+      for (const node of activeNodes) {
+        this.ensureState(node.id, node.url);
+      }
+    } else {
+      const legacyRaw = rawProxyUrl.trim();
+      if (legacyRaw) {
+        const validation = validateProxyUrl(legacyRaw);
+        if (!validation.ok) {
+          errorMsg = validation.error;
+        } else {
+          const legacyNode: ProxyNodeConfig = {
+            id: LEGACY_DEFAULT_NODE_ID,
+            name: '默认代理',
+            url: validation.normalized,
+            enabled: true,
+          };
+          this.ensureState(legacyNode.id, legacyNode.url);
+          activeNodes = [legacyNode];
+        }
+      }
+    }
+
+    const next: MemoizedActiveResolution = {
+      proxyEnabled: true,
+      proxyUrl: rawProxyUrl,
+      pool,
+      activeNodes,
+      errorMsg,
+    };
+    this.memoizedActive = next;
+    return next;
+  }
+
   /**
    * Resolve active enabled proxy nodes for live traffic.
    * - If !proxyEnabled -> [] (direct mode)
@@ -657,60 +831,34 @@ export class ProxyPoolManager {
    * - Else -> [] (direct mode)
    */
   public resolveActiveNodes(config: ProxyRoutingConfig): ProxyNodeConfig[] {
-    if (!config.proxyEnabled) {
-      return [];
+    const resolved = this.getMemoizedActive(config);
+    if (resolved.errorMsg !== null) {
+      throw new Error(resolved.errorMsg);
     }
-
-    const poolNodes = normalizeProxyPoolNodes(config.proxyPool);
-    const enabledPoolNodes = poolNodes.filter((n) => n.enabled);
-    if (enabledPoolNodes.length > 0) {
-      for (const node of enabledPoolNodes) {
-        this.ensureState(node.id, node.url);
-      }
-      this.lastEnabledNodeCount = enabledPoolNodes.length;
-      return enabledPoolNodes;
+    if (resolved.proxyEnabled) {
+      this.lastEnabledNodeCount = resolved.activeNodes.length;
     }
-
-    const legacyRaw = typeof config.proxyUrl === 'string' ? config.proxyUrl.trim() : '';
-    if (!legacyRaw) {
-      this.lastEnabledNodeCount = 0;
-      return [];
-    }
-
-    const validation = validateProxyUrl(legacyRaw);
-    if (!validation.ok) {
-      throw new Error(validation.error);
-    }
-
-    const legacyNode: ProxyNodeConfig = {
-      id: LEGACY_DEFAULT_NODE_ID,
-      name: '默认代理',
-      url: validation.normalized,
-      enabled: true,
-    };
-    this.ensureState(legacyNode.id, legacyNode.url);
-    this.lastEnabledNodeCount = 1;
-    return [legacyNode];
+    return resolved.activeNodes.length === 0 ? [] : resolved.activeNodes.slice();
   }
 
   public getEnabledNodeCount(config: ProxyRoutingConfig): number {
-    if (!config.proxyEnabled) return 0;
-    const poolNodes = normalizeProxyPoolNodes(config.proxyPool);
-    const enabledPoolNodes = poolNodes.filter((n) => n.enabled);
-    if (enabledPoolNodes.length > 0) return enabledPoolNodes.length;
-    const legacyRaw = typeof config.proxyUrl === 'string' ? config.proxyUrl.trim() : '';
-    if (!legacyRaw) return 0;
-    return validateProxyUrl(legacyRaw).ok ? 1 : 0;
+    const resolved = this.getMemoizedActive(config);
+    return resolved.errorMsg !== null ? 0 : resolved.activeNodes.length;
   }
 
   public hasHealthyAlternate(
     config: ProxyRoutingConfig,
     excludeNodeIds: ReadonlySet<string>
   ): boolean {
-    let activeNodes: ProxyNodeConfig[];
-    try {
-      activeNodes = this.resolveActiveNodes(config);
-    } catch {
+    const resolved = this.getMemoizedActive(config);
+    if (resolved.errorMsg !== null) {
+      return false;
+    }
+    const activeNodes = resolved.activeNodes;
+    if (resolved.proxyEnabled) {
+      this.lastEnabledNodeCount = activeNodes.length;
+    }
+    if (activeNodes.length === 0) {
       return false;
     }
     const nowMs = this.now();
@@ -726,7 +874,14 @@ export class ProxyPoolManager {
     config: ProxyRoutingConfig,
     options?: SelectNodeOptions
   ): SelectedProxyNode | null {
-    const activeNodes = this.resolveActiveNodes(config);
+    const resolved = this.getMemoizedActive(config);
+    if (resolved.errorMsg !== null) {
+      throw new Error(resolved.errorMsg);
+    }
+    const activeNodes = resolved.activeNodes;
+    if (resolved.proxyEnabled) {
+      this.lastEnabledNodeCount = activeNodes.length;
+    }
     if (activeNodes.length === 0) {
       return null;
     }
@@ -993,8 +1148,9 @@ export class ProxyPoolManager {
   }
 
   private resolveSnapshotNodes(config: ProxyRoutingConfig): Array<ProxyNodeConfig & { validationError?: string }> {
-    const poolNodes = normalizeProxyPoolNodes(config.proxyPool);
-    const hasEnabledPoolNode = poolNodes.some((n) => n.enabled);
+    const pool = this.getMemoizedPool(config.proxyPool);
+    const poolNodes = pool.allNodes;
+    const hasEnabledPoolNode = pool.enabledNodes.length > 0;
     const result: Array<ProxyNodeConfig & { validationError?: string }> = [...poolNodes];
 
     const legacyRaw = typeof config.proxyUrl === 'string' ? config.proxyUrl.trim() : '';

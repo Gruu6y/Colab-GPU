@@ -49,7 +49,7 @@ function formatTimeHms(iso: string | undefined, fallback: string): string {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
 }
 
-export const AccountStrip: React.FC<AccountStripProps> = ({
+export const AccountStrip = React.memo(function AccountStrip({
   accounts,
   selectedAccountId,
   totalBalance,
@@ -62,7 +62,7 @@ export const AccountStrip: React.FC<AccountStripProps> = ({
   onToggleFreezeAccount,
   onRequestDeleteAccount,
   onRefresh,
-}) => {
+}: AccountStripProps) {
   const { isEn, pick } = useI18n();
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftNote, setDraftNote] = useState<string>('');
@@ -446,4 +446,4 @@ export const AccountStrip: React.FC<AccountStripProps> = ({
       )}
     </section>
   );
-};
+});

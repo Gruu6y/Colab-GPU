@@ -73,7 +73,7 @@ function formatSyncTimeHm(iso?: string): string {
   return `${hh}:${mm}`;
 }
 
-export const StatusBeacon: React.FC<StatusBeaconProps> = ({
+export const StatusBeacon = React.memo(function StatusBeacon({
   activePage,
   hostConnected,
   loading,
@@ -100,7 +100,7 @@ export const StatusBeacon: React.FC<StatusBeaconProps> = ({
   onOpenSettings,
   onOpenUpdateTab,
   onEmergencyStopAlert,
-}) => {
+}: StatusBeaconProps) {
   const { isEn, toggleLocale, pick } = useI18n();
   const hasCritical = alerts.some((a) => a.severity === 'critical');
   const effectiveRaces = races ?? (race ? [race] : []);
@@ -467,4 +467,4 @@ export const StatusBeacon: React.FC<StatusBeaconProps> = ({
       ))}
     </header>
   );
-};
+});

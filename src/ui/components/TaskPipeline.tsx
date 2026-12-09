@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useI18n } from '../lib/i18n';
 import type { PoolTask, RuntimeView, TaskStatus, TaskStepStatus } from '../types';
 
@@ -233,10 +233,29 @@ function formatEtaBadge(
   return null;
 }
 
-export const TaskPipeline: React.FC<TaskPipelineProps> = ({ tasks, runtimes }) => {
+export const TaskPipeline = React.memo(function TaskPipeline({ tasks, runtimes }: TaskPipelineProps) {
   const { isEn, pick } = useI18n();
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
-  const hasActiveTasks = tasks.some((t) => t.status === 'running' || t.status === 'queued');
+
+  const { runningCount, queuedCount, failedCount, doneCount, hasActiveTasks } = useMemo(() => {
+    let running = 0;
+    let queued = 0;
+    let failed = 0;
+    let done = 0;
+    for (const t of tasks) {
+      if (t.status === 'running') running += 1;
+      else if (t.status === 'queued') queued += 1;
+      else if (t.status === 'failed') failed += 1;
+      else if (t.status === 'done') done += 1;
+    }
+    return {
+      runningCount: running,
+      queuedCount: queued,
+      failedCount: failed,
+      doneCount: done,
+      hasActiveTasks: running > 0 || queued > 0,
+    };
+  }, [tasks]);
 
   useEffect(() => {
     if (!hasActiveTasks) return;
@@ -248,12 +267,15 @@ export const TaskPipeline: React.FC<TaskPipelineProps> = ({ tasks, runtimes }) =
   }, [hasActiveTasks]);
 
   const runtimesLoaded = Array.isArray(runtimes);
-  const runtimeByEndpoint = new Map((runtimesLoaded ? runtimes : []).map((rt) => [rt.endpoint, rt]));
-
-  const runningCount = tasks.filter((t) => t.status === 'running').length;
-  const queuedCount = tasks.filter((t) => t.status === 'queued').length;
-  const failedCount = tasks.filter((t) => t.status === 'failed').length;
-  const doneCount = tasks.filter((t) => t.status === 'done').length;
+  const runtimeByEndpoint = useMemo(() => {
+    const map = new Map<string, RuntimeView>();
+    if (Array.isArray(runtimes)) {
+      for (const rt of runtimes) {
+        map.set(rt.endpoint, rt);
+      }
+    }
+    return map;
+  }, [runtimes]);
 
   return (
     <section className="task-board" aria-label={pick('任务池进展列表', 'Task Pool Progress List')}>
@@ -307,19 +329,23 @@ export const TaskPipeline: React.FC<TaskPipelineProps> = ({ tasks, runtimes }) =
           {tasks.map((task) => {
             const meta = statusMeta(task.status, isEn);
             const pct = Math.max(0, Math.min(100, Math.round(task.progress)));
-            const boundEndpoints = Array.from(
-              new Set(
-                [
-                  ...(Array.isArray(task.assignedEndpoints) ? task.assignedEndpoints : []),
-                  ...(task.assignedEndpoint ? [task.assignedEndpoint] : []),
-                  ...(task.status === 'running'
-                    ? task.steps
-                        .filter((s) => s.status === 'running' && Boolean(s.assignedEndpoint))
-                        .map((s) => s.assignedEndpoint as string)
-                    : []),
-                ].filter((ep) => Boolean(ep && ep.trim())),
-              ),
-            );
+            const boundEndpointSet = new Set<string>();
+            if (Array.isArray(task.assignedEndpoints)) {
+              for (const ep of task.assignedEndpoints) {
+                if (ep && ep.trim()) boundEndpointSet.add(ep);
+              }
+            }
+            if (task.assignedEndpoint && task.assignedEndpoint.trim()) {
+              boundEndpointSet.add(task.assignedEndpoint);
+            }
+            if (task.status === 'running') {
+              for (const s of task.steps) {
+                if (s.status === 'running' && s.assignedEndpoint && s.assignedEndpoint.trim()) {
+                  boundEndpointSet.add(s.assignedEndpoint);
+                }
+              }
+            }
+            const boundEndpoints = Array.from(boundEndpointSet);
             const offlineEndpoints =
               runtimesLoaded && task.status === 'running'
                 ? boundEndpoints.filter((ep) => !runtimeByEndpoint.has(ep))
@@ -489,4 +515,4 @@ export const TaskPipeline: React.FC<TaskPipelineProps> = ({ tasks, runtimes }) =
       )}
     </section>
   );
-};
+});

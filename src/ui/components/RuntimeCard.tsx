@@ -23,6 +23,8 @@ const SNOOZE_CHOICES = [
   { minutes: 240, label: '4h' },
 ] as const;
 
+const STEP_LINE_RE = /step\s+\d+\/\d+/i;
+
 function formatDuration(sec?: number): string | null {
   if (typeof sec !== 'number' || !Number.isFinite(sec) || sec < 0) return null;
   const total = Math.floor(sec);
@@ -108,7 +110,7 @@ function formatSnoozeRemaining(
   return isEn ? `~${remMin}m left · until ${hh}:${mm}` : `约剩 ${remMin} 分钟 · 至 ${hh}:${mm}`;
 }
 
-export const RuntimeCard: React.FC<RuntimeCardProps> = ({
+export const RuntimeCard = React.memo(function RuntimeCard({
   runtime,
   idleAlertMinutes = 15,
   onRequestStop,
@@ -119,7 +121,7 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
   onRefreshLog,
   onRestartKernel,
   onMountDrive,
-}) => {
+}: RuntimeCardProps) {
   const { isEn, pick } = useI18n();
   const [showLogs, setShowLogs] = useState<boolean>(
     Boolean(onRefreshLog && runtime.logLines && runtime.logLines.length > 0)
@@ -745,7 +747,7 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
           <div className="log-box">
             {runtime.logLines && runtime.logLines.length > 0 ? (
               runtime.logLines.map((line, i) => {
-                const hasStep = /step\s+\d+\/\d+/i.test(line);
+                const hasStep = STEP_LINE_RE.test(line);
                 return (
                   <div key={i} className={hasStep ? 'log-line-step' : undefined}>
                     {line}
@@ -808,4 +810,4 @@ export const RuntimeCard: React.FC<RuntimeCardProps> = ({
       </div>
     </article>
   );
-};
+});

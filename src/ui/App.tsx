@@ -229,6 +229,16 @@ export const App: React.FC = () => {
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updateChecking, setUpdateChecking] = useState(false);
   const [updateApplying, setUpdateApplying] = useState(false);
+  const hostConnectedRef = useRef(hostConnected);
+  hostConnectedRef.current = hostConnected;
+  const dashboardRef = useRef(dashboard);
+  dashboardRef.current = dashboard;
+  const selectedAccountIdRef = useRef(selectedAccountId);
+  selectedAccountIdRef.current = selectedAccountId;
+  const reconnectingRef = useRef(reconnecting);
+  reconnectingRef.current = reconnecting;
+  const notifyTestingRef = useRef(notifyTesting);
+  notifyTestingRef.current = notifyTesting;
   const updateCheckedOnBootRef = useRef(false);
   const toastTimer = useRef<number | null>(null);
   const keepAliveRefreshTimersRef = useRef<Set<number>>(new Set());
@@ -523,7 +533,10 @@ export const App: React.FC = () => {
   }, [hostConnected, dashboard.config?.pollIntervalSec, fetchLive]);
 
   // Live backend race job polling while active
-  const runningRaces = races.filter((r) => r.status === 'running' || r.status === 'cleaning');
+  const runningRaces = useMemo(
+    () => races.filter((r) => r.status === 'running' || r.status === 'cleaning'),
+    [races]
+  );
   const isLiveRaceRunning = Boolean(hostConnected && runningRaces.length > 0);
   const raceProgressRef = useRef<Map<string, { wonCount: number; status: ActiveRaceState['status'] }>>(
     new Map()
@@ -716,8 +729,8 @@ export const App: React.FC = () => {
     void handleCheckUpdate(false);
   }, [hostConnected, handleCheckUpdate]);
 
-  const handleReconnectHost = async () => {
-    if (reconnecting) return;
+  const handleReconnectHost = useCallback(async () => {
+    if (reconnectingRef.current) return;
     setReconnecting(true);
     try {
       if (mcpClient.isHostConnected()) {
@@ -742,136 +755,138 @@ export const App: React.FC = () => {
     } finally {
       setReconnecting(false);
     }
-  };
+  }, [fetchLive, pick, showToast]);
 
-  const handleToggleKeepConfirmed = async (
-    endpoint: string,
-    keep: boolean,
-    snoozeMinutes = 60
-  ) => {
-    if (!hostConnected) {
-      showToast(
-        pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
-      );
-      return;
-    }
-    const target = dashboard.runtimes.find((r) => r.endpoint === endpoint);
-    const targetName = target?.sessionName || endpoint;
-    const effectiveMinutes = keep
-      ? Math.max(1, Math.min(720, Math.round(snoozeMinutes || 60)))
-      : 0;
-    const nextSnoozeUntil = keep
-      ? new Date(Date.now() + effectiveMinutes * 60_000).toISOString()
-      : null;
-    fetchSeqRef.current += 1;
-
-    const patchRuntime = (snap: DashboardSnapshot): DashboardSnapshot => ({
-      ...snap,
-      runtimes: snap.runtimes.map((r) =>
-        r.endpoint === endpoint
-          ? { ...r, keepConfirmed: keep, snoozeUntil: nextSnoozeUntil }
-          : r
-      ),
-    });
-    setDashboard((prev) => patchRuntime(prev));
-    if (lastLiveSnapRef.current) {
-      lastLiveSnapRef.current = patchRuntime(lastLiveSnapRef.current);
-    }
-
-    try {
-      await mcpClient.callTool('app_snooze_idle', {
-        endpoint,
-        snoozeMinutes: effectiveMinutes,
-        owner: target?.owner,
-        sessionName: target?.sessionName,
-        accountId: target?.accountId,
-      });
-      showToast(
-        keep
-          ? isEn
-            ? `Snoozed ${targetName} for ${formatSnoozeDurationLabel(effectiveMinutes, true)}; will re-alert if still idle`
-            : `已静默保留 ${targetName} ${formatSnoozeDurationLabel(effectiveMinutes, false)}，到期若仍空置会再次提醒`
-          : isEn
-            ? `Resumed idle alerts for ${targetName}`
-            : `已恢复 ${targetName} 空烧提醒`
-      );
-      void fetchLive({ silent: true });
-    } catch (err) {
-      const errStr = err instanceof Error ? err.message : String(err);
-      showToast(
-        isEn
-          ? `Failed to update snooze, syncing state: ${errStr}`
-          : `${keep ? '保留' : '恢复提醒'}写入失败，正在同步真实状态: ${errStr}`
-      );
-      void fetchLive({ silent: true });
-    }
-  };
-
-  const handleToggleKeepAlive = async (endpoint: string, nextValue: boolean) => {
-    if (!hostConnected) {
-      showToast(
-        pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
-      );
-      return;
-    }
-    const target = dashboard.runtimes.find((r) => r.endpoint === endpoint);
-    const targetName = target?.sessionName || endpoint;
-    fetchSeqRef.current += 1;
-
-    const patchRuntime = (snap: DashboardSnapshot): DashboardSnapshot => ({
-      ...snap,
-      runtimes: snap.runtimes.map((r) =>
-        r.endpoint === endpoint
-          ? {
-              ...r,
-              keepAliveEnabled: nextValue,
-              keepAliveError: null,
-              lastHeartbeatSecAgo: nextValue ? r.lastHeartbeatSecAgo : null,
-            }
-          : r
-      ),
-    });
-    setDashboard((prev) => patchRuntime(prev));
-    if (lastLiveSnapRef.current) {
-      lastLiveSnapRef.current = patchRuntime(lastLiveSnapRef.current);
-    }
-
-    try {
-      await mcpClient.callTool('app_set_keepalive', {
-        endpoint,
-        enabled: nextValue,
-        accountId: target?.accountId,
-      });
-      showToast(
-        nextValue
-          ? isEn
-            ? `Enabled 60s background keep-alive for ${targetName}`
-            : `已为 ${targetName} 开启 60s 后台保活`
-          : isEn
-            ? `Disabled background keep-alive for ${targetName}`
-            : `已为 ${targetName} 关闭后台保活`
-      );
-      void fetchLive({ silent: true });
-      if (nextValue) {
-        const timerId = window.setTimeout(() => {
-          keepAliveRefreshTimersRef.current.delete(timerId);
-          void fetchLive({ silent: true });
-        }, 2000);
-        keepAliveRefreshTimersRef.current.add(timerId);
+  const handleToggleKeepConfirmed = useCallback(
+    async (endpoint: string, keep: boolean, snoozeMinutes = 60) => {
+      if (!hostConnectedRef.current) {
+        showToast(
+          pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
+        );
+        return;
       }
-    } catch (err) {
-      const errStr = err instanceof Error ? err.message : String(err);
-      showToast(
-        isEn
-          ? `Failed to update keep-alive, syncing state: ${errStr}`
-          : `保活设置写入失败，正在同步真实状态: ${errStr}`
-      );
-      void fetchLive({ silent: true });
-    }
-  };
+      const target = dashboardRef.current.runtimes.find((r) => r.endpoint === endpoint);
+      const targetName = target?.sessionName || endpoint;
+      const effectiveMinutes = keep
+        ? Math.max(1, Math.min(720, Math.round(snoozeMinutes || 60)))
+        : 0;
+      const nextSnoozeUntil = keep
+        ? new Date(Date.now() + effectiveMinutes * 60_000).toISOString()
+        : null;
+      fetchSeqRef.current += 1;
 
-  const handleRefresh = async () => {
-    if (!hostConnected) {
+      const patchRuntime = (snap: DashboardSnapshot): DashboardSnapshot => ({
+        ...snap,
+        runtimes: snap.runtimes.map((r) =>
+          r.endpoint === endpoint
+            ? { ...r, keepConfirmed: keep, snoozeUntil: nextSnoozeUntil }
+            : r
+        ),
+      });
+      setDashboard((prev) => patchRuntime(prev));
+      if (lastLiveSnapRef.current) {
+        lastLiveSnapRef.current = patchRuntime(lastLiveSnapRef.current);
+      }
+
+      try {
+        await mcpClient.callTool('app_snooze_idle', {
+          endpoint,
+          snoozeMinutes: effectiveMinutes,
+          owner: target?.owner,
+          sessionName: target?.sessionName,
+          accountId: target?.accountId,
+        });
+        showToast(
+          keep
+            ? isEnRef.current
+              ? `Snoozed ${targetName} for ${formatSnoozeDurationLabel(effectiveMinutes, true)}; will re-alert if still idle`
+              : `已静默保留 ${targetName} ${formatSnoozeDurationLabel(effectiveMinutes, false)}，到期若仍空置会再次提醒`
+            : isEnRef.current
+              ? `Resumed idle alerts for ${targetName}`
+              : `已恢复 ${targetName} 空烧提醒`
+        );
+        void fetchLive({ silent: true });
+      } catch (err) {
+        const errStr = err instanceof Error ? err.message : String(err);
+        showToast(
+          isEnRef.current
+            ? `Failed to update snooze, syncing state: ${errStr}`
+            : `${keep ? '保留' : '恢复提醒'}写入失败，正在同步真实状态: ${errStr}`
+        );
+        void fetchLive({ silent: true });
+      }
+    },
+    [fetchLive, pick, showToast]
+  );
+
+  const handleToggleKeepAlive = useCallback(
+    async (endpoint: string, nextValue: boolean) => {
+      if (!hostConnectedRef.current) {
+        showToast(
+          pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
+        );
+        return;
+      }
+      const target = dashboardRef.current.runtimes.find((r) => r.endpoint === endpoint);
+      const targetName = target?.sessionName || endpoint;
+      fetchSeqRef.current += 1;
+
+      const patchRuntime = (snap: DashboardSnapshot): DashboardSnapshot => ({
+        ...snap,
+        runtimes: snap.runtimes.map((r) =>
+          r.endpoint === endpoint
+            ? {
+                ...r,
+                keepAliveEnabled: nextValue,
+                keepAliveError: null,
+                lastHeartbeatSecAgo: nextValue ? r.lastHeartbeatSecAgo : null,
+              }
+            : r
+        ),
+      });
+      setDashboard((prev) => patchRuntime(prev));
+      if (lastLiveSnapRef.current) {
+        lastLiveSnapRef.current = patchRuntime(lastLiveSnapRef.current);
+      }
+
+      try {
+        await mcpClient.callTool('app_set_keepalive', {
+          endpoint,
+          enabled: nextValue,
+          accountId: target?.accountId,
+        });
+        showToast(
+          nextValue
+            ? isEnRef.current
+              ? `Enabled 60s background keep-alive for ${targetName}`
+              : `已为 ${targetName} 开启 60s 后台保活`
+            : isEnRef.current
+              ? `Disabled background keep-alive for ${targetName}`
+              : `已为 ${targetName} 关闭后台保活`
+        );
+        void fetchLive({ silent: true });
+        if (nextValue) {
+          const timerId = window.setTimeout(() => {
+            keepAliveRefreshTimersRef.current.delete(timerId);
+            void fetchLive({ silent: true });
+          }, 2000);
+          keepAliveRefreshTimersRef.current.add(timerId);
+        }
+      } catch (err) {
+        const errStr = err instanceof Error ? err.message : String(err);
+        showToast(
+          isEnRef.current
+            ? `Failed to update keep-alive, syncing state: ${errStr}`
+            : `保活设置写入失败，正在同步真实状态: ${errStr}`
+        );
+        void fetchLive({ silent: true });
+      }
+    },
+    [fetchLive, pick, showToast]
+  );
+
+  const handleRefresh = useCallback(async () => {
+    if (!hostConnectedRef.current) {
       if (isEmbeddedHost) {
         await handleReconnectHost();
       } else {
@@ -886,326 +901,350 @@ export const App: React.FC = () => {
     }
     const ok = await fetchLive({ silent: false, force: true });
     if (ok) showToast(pick('已拉取最新 Colab 状态', 'Fetched latest Colab state'));
-  };
+  }, [fetchLive, handleReconnectHost, isEmbeddedHost, pick, showToast]);
 
-  const handleUpdateAccountNote = async (accountId: string, note: string) => {
-    if (!hostConnected) {
-      showToast(
-        pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
-      );
-      return;
-    }
-    const cleanNote = note.trim();
-    fetchSeqRef.current += 1;
+  const handleUpdateAccountNote = useCallback(
+    async (accountId: string, note: string) => {
+      if (!hostConnectedRef.current) {
+        showToast(
+          pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
+        );
+        return;
+      }
+      const cleanNote = note.trim();
+      fetchSeqRef.current += 1;
 
-    setDashboard((prev) => ({
-      ...prev,
-      accounts: prev.accounts.map((a) => (a.id === accountId ? { ...a, note: cleanNote } : a)),
-    }));
-    if (lastLiveSnapRef.current) {
-      lastLiveSnapRef.current = {
-        ...lastLiveSnapRef.current,
-        accounts: lastLiveSnapRef.current.accounts.map((a) =>
-          a.id === accountId ? { ...a, note: cleanNote } : a
-        ),
-      };
-    }
+      setDashboard((prev) => ({
+        ...prev,
+        accounts: prev.accounts.map((a) => (a.id === accountId ? { ...a, note: cleanNote } : a)),
+      }));
+      if (lastLiveSnapRef.current) {
+        lastLiveSnapRef.current = {
+          ...lastLiveSnapRef.current,
+          accounts: lastLiveSnapRef.current.accounts.map((a) =>
+            a.id === accountId ? { ...a, note: cleanNote } : a
+          ),
+        };
+      }
 
-    try {
-      const res = await mcpClient.callTool<{ account?: { note?: string } }>(
-        'app_account_update',
-        {
-          accountId,
-          note: cleanNote,
+      try {
+        const res = await mcpClient.callTool<{ account?: { note?: string } }>(
+          'app_account_update',
+          {
+            accountId,
+            note: cleanNote,
+          }
+        );
+        if (res?.account && 'note' in res.account) {
+          delete pendingNotesRef.current[accountId];
+          writePendingNotes(pendingNotesRef.current);
+          await fetchLive({ force: true });
+          showToast(pick('备注已保存', 'Note saved'));
+        } else {
+          pendingNotesRef.current[accountId] = cleanNote;
+          writePendingNotes(pendingNotesRef.current);
+          setBackendStale(true);
+          showToast(
+            pick(
+              '备注已暂存；重载 agy-colab 插件后将自动写入磁盘',
+              'Note staged; will persist automatically once agy-colab plugin is reloaded'
+            )
+          );
         }
-      );
-      if (res?.account && 'note' in res.account) {
-        delete pendingNotesRef.current[accountId];
-        writePendingNotes(pendingNotesRef.current);
-        await fetchLive({ force: true });
-        showToast(pick('备注已保存', 'Note saved'));
-      } else {
-        pendingNotesRef.current[accountId] = cleanNote;
-        writePendingNotes(pendingNotesRef.current);
-        setBackendStale(true);
+      } catch (err) {
         showToast(
           pick(
-            '备注已暂存；重载 agy-colab 插件后将自动写入磁盘',
-            'Note staged; will persist automatically once agy-colab plugin is reloaded'
+            `更新失败: ${err instanceof Error ? err.message : String(err)}`,
+            `Update failed: ${err instanceof Error ? err.message : String(err)}`
           )
         );
       }
-    } catch (err) {
-      showToast(
-        pick(
-          `更新失败: ${err instanceof Error ? err.message : String(err)}`,
-          `Update failed: ${err instanceof Error ? err.message : String(err)}`
-        )
-      );
-    }
-  };
+    },
+    [fetchLive, pick, showToast]
+  );
 
-  const handleRenameAccount = async (accountId: string, label: string) => {
-    const cleanLabel = label.trim();
-    if (!cleanLabel) {
-      throw new Error(pick('账号别名不能为空', 'Account label cannot be empty'));
-    }
-    if (!hostConnected) {
-      const err = new Error(
-        pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
-      );
-      showToast(err.message);
-      throw err;
-    }
-    fetchSeqRef.current += 1;
+  const handleRenameAccount = useCallback(
+    async (accountId: string, label: string) => {
+      const cleanLabel = label.trim();
+      if (!cleanLabel) {
+        throw new Error(pick('账号别名不能为空', 'Account label cannot be empty'));
+      }
+      if (!hostConnectedRef.current) {
+        const err = new Error(
+          pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
+        );
+        showToast(err.message);
+        throw err;
+      }
+      fetchSeqRef.current += 1;
 
-    setDashboard((prev) => ({
-      ...prev,
-      accounts: prev.accounts.map((a) => (a.id === accountId ? { ...a, label: cleanLabel } : a)),
-    }));
-    if (lastLiveSnapRef.current) {
-      lastLiveSnapRef.current = {
-        ...lastLiveSnapRef.current,
-        accounts: lastLiveSnapRef.current.accounts.map((a) =>
-          a.id === accountId ? { ...a, label: cleanLabel } : a
-        ),
-      };
-    }
-    try {
-      await mcpClient.callTool<{ account?: { label?: string } }>('app_account_update', {
-        accountId,
-        label: cleanLabel,
-      });
-      await fetchLive({ silent: true, force: true });
-      showToast(pick(`账号别名已更新为「${cleanLabel}」`, `Renamed account to "${cleanLabel}"`));
-    } catch (err) {
-      void fetchLive({ silent: true });
-      const msg = err instanceof Error ? err.message : String(err);
-      showToast(pick(`重命名失败: ${msg}`, `Rename failed: ${msg}`));
-      throw err;
-    }
-  };
+      setDashboard((prev) => ({
+        ...prev,
+        accounts: prev.accounts.map((a) => (a.id === accountId ? { ...a, label: cleanLabel } : a)),
+      }));
+      if (lastLiveSnapRef.current) {
+        lastLiveSnapRef.current = {
+          ...lastLiveSnapRef.current,
+          accounts: lastLiveSnapRef.current.accounts.map((a) =>
+            a.id === accountId ? { ...a, label: cleanLabel } : a
+          ),
+        };
+      }
+      try {
+        await mcpClient.callTool<{ account?: { label?: string } }>('app_account_update', {
+          accountId,
+          label: cleanLabel,
+        });
+        await fetchLive({ silent: true, force: true });
+        showToast(pick(`账号别名已更新为「${cleanLabel}」`, `Renamed account to "${cleanLabel}"`));
+      } catch (err) {
+        void fetchLive({ silent: true });
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast(pick(`重命名失败: ${msg}`, `Rename failed: ${msg}`));
+        throw err;
+      }
+    },
+    [fetchLive, pick, showToast]
+  );
 
-  const handleToggleAccountAutoMountDrive = async (accountId: string, enabled: boolean) => {
-    if (!hostConnected) {
-      const err = new Error(
-        pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
-      );
-      showToast(err.message);
-      throw err;
-    }
-    const target = dashboard.accounts.find((a) => a.id === accountId);
-    const label = target?.label || accountId;
-    fetchSeqRef.current += 1;
+  const handleToggleAccountAutoMountDrive = useCallback(
+    async (accountId: string, enabled: boolean) => {
+      if (!hostConnectedRef.current) {
+        const err = new Error(
+          pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
+        );
+        showToast(err.message);
+        throw err;
+      }
+      const target = dashboardRef.current.accounts.find((a) => a.id === accountId);
+      const label = target?.label || accountId;
+      fetchSeqRef.current += 1;
 
-    setDashboard((prev) => ({
-      ...prev,
-      accounts: prev.accounts.map((a) =>
-        a.id === accountId ? { ...a, autoMountDrive: enabled } : a
-      ),
-    }));
-    if (lastLiveSnapRef.current) {
-      lastLiveSnapRef.current = {
-        ...lastLiveSnapRef.current,
-        accounts: lastLiveSnapRef.current.accounts.map((a) =>
+      setDashboard((prev) => ({
+        ...prev,
+        accounts: prev.accounts.map((a) =>
           a.id === accountId ? { ...a, autoMountDrive: enabled } : a
         ),
-      };
-    }
-
-    try {
-      await mcpClient.callTool<{ account?: { autoMountDrive?: boolean } }>('app_account_update', {
-        accountId,
-        autoMountDrive: enabled,
-      });
-      await fetchLive({ silent: true, force: true });
-      showToast(
-        enabled
-          ? pick(
-              `已为「${label}」开启开卡自动静默挂载 Drive（仅对已完成首次授权的账号生效）`,
-              `Enabled silent Drive auto-mount on startup for "${label}" (authorized accounts only)`
-            )
-          : pick(
-              `已为「${label}」关闭开卡自动挂载 Drive`,
-              `Disabled Drive auto-mount on startup for "${label}"`
-            )
-      );
-    } catch (err) {
-      void fetchLive({ silent: true });
-      const msg = err instanceof Error ? err.message : String(err);
-      showToast(pick(`自动挂载设置更新失败: ${msg}`, `Failed to update auto-mount: ${msg}`));
-      throw err;
-    }
-  };
-
-  const handleToggleFreezeAccount = async (accountId: string, frozen: boolean, force = false) => {
-    if (!hostConnected) {
-      const err = new Error(
-        pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
-      );
-      showToast(err.message);
-      throw err;
-    }
-    const target = dashboard.accounts.find((a) => a.id === accountId);
-    const targetLabel = target?.label || accountId;
-    fetchSeqRef.current += 1;
-    setAccountActionBusyId(accountId);
-
-    try {
-      await mcpClient.setAccountFrozen(accountId, frozen, force);
-      await fetchLive({ force: true });
-      showToast(
-        frozen
-          ? pick(
-              `已冻结凭据 ${targetLabel}（已停止同步与抢卡）`,
-              `Frozen credentials for ${targetLabel} (sync & racing paused)`
-            )
-          : pick(`已解冻凭据 ${targetLabel}`, `Unfrozen credentials for ${targetLabel}`)
-      );
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      showToast(
-        frozen
-          ? pick(`冻结凭据失败: ${msg}`, `Failed to freeze credentials: ${msg}`)
-          : pick(`解冻凭据失败: ${msg}`, `Failed to unfreeze credentials: ${msg}`)
-      );
-      throw err;
-    } finally {
-      setAccountActionBusyId(null);
-    }
-  };
-
-  const handleQuickToggleFreezeFromStrip = async (accountId: string, frozen: boolean) => {
-    try {
-      await handleToggleFreezeAccount(accountId, frozen, false);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (frozen && isLiveCheckForceableError(msg)) {
-        setModalState({
-          open: true,
-          tab: 'accounts',
-          focusAccount: { accountId, mode: 'force-freeze', reason: msg },
-        });
+      }));
+      if (lastLiveSnapRef.current) {
+        lastLiveSnapRef.current = {
+          ...lastLiveSnapRef.current,
+          accounts: lastLiveSnapRef.current.accounts.map((a) =>
+            a.id === accountId ? { ...a, autoMountDrive: enabled } : a
+          ),
+        };
       }
-    }
-  };
 
-  const handleRequestDeleteFromStrip = (accountId: string) => {
+      try {
+        await mcpClient.callTool<{ account?: { autoMountDrive?: boolean } }>('app_account_update', {
+          accountId,
+          autoMountDrive: enabled,
+        });
+        await fetchLive({ silent: true, force: true });
+        showToast(
+          enabled
+            ? pick(
+                `已为「${label}」开启开卡自动静默挂载 Drive（仅对已完成首次授权的账号生效）`,
+                `Enabled silent Drive auto-mount on startup for "${label}" (authorized accounts only)`
+              )
+            : pick(
+                `已为「${label}」关闭开卡自动挂载 Drive`,
+                `Disabled Drive auto-mount on startup for "${label}"`
+              )
+        );
+      } catch (err) {
+        void fetchLive({ silent: true });
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast(pick(`自动挂载设置更新失败: ${msg}`, `Failed to update auto-mount: ${msg}`));
+        throw err;
+      }
+    },
+    [fetchLive, pick, showToast]
+  );
+
+  const handleToggleFreezeAccount = useCallback(
+    async (accountId: string, frozen: boolean, force = false) => {
+      if (!hostConnectedRef.current) {
+        const err = new Error(
+          pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
+        );
+        showToast(err.message);
+        throw err;
+      }
+      const target = dashboardRef.current.accounts.find((a) => a.id === accountId);
+      const targetLabel = target?.label || accountId;
+      fetchSeqRef.current += 1;
+      setAccountActionBusyId(accountId);
+
+      try {
+        await mcpClient.setAccountFrozen(accountId, frozen, force);
+        await fetchLive({ force: true });
+        showToast(
+          frozen
+            ? pick(
+                `已冻结凭据 ${targetLabel}（已停止同步与抢卡）`,
+                `Frozen credentials for ${targetLabel} (sync & racing paused)`
+              )
+            : pick(`已解冻凭据 ${targetLabel}`, `Unfrozen credentials for ${targetLabel}`)
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast(
+          frozen
+            ? pick(`冻结凭据失败: ${msg}`, `Failed to freeze credentials: ${msg}`)
+            : pick(`解冻凭据失败: ${msg}`, `Failed to unfreeze credentials: ${msg}`)
+        );
+        throw err;
+      } finally {
+        setAccountActionBusyId(null);
+      }
+    },
+    [fetchLive, pick, showToast]
+  );
+
+  const handleQuickToggleFreezeFromStrip = useCallback(
+    async (accountId: string, frozen: boolean) => {
+      try {
+        await handleToggleFreezeAccount(accountId, frozen, false);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (frozen && isLiveCheckForceableError(msg)) {
+          setModalState({
+            open: true,
+            tab: 'accounts',
+            focusAccount: { accountId, mode: 'force-freeze', reason: msg },
+          });
+        }
+      }
+    },
+    [handleToggleFreezeAccount]
+  );
+
+  const handleRequestDeleteFromStrip = useCallback((accountId: string) => {
     setModalState({
       open: true,
       tab: 'accounts',
       focusAccount: { accountId, mode: 'delete' },
     });
-  };
+  }, []);
 
-  const handleRemoveAccount = async (accountId: string, force = false) => {
-    if (!hostConnected) {
-      const err = new Error(
-        pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
-      );
-      showToast(err.message);
-      throw err;
-    }
-    const target = dashboard.accounts.find((a) => a.id === accountId);
-    const targetLabel = target?.label || accountId;
-    fetchSeqRef.current += 1;
-    setAccountActionBusyId(accountId);
-
-    try {
-      await mcpClient.removeAccount(accountId, force);
-      if (accountId in pendingNotesRef.current) {
-        delete pendingNotesRef.current[accountId];
-        writePendingNotes(pendingNotesRef.current);
+  const handleRemoveAccount = useCallback(
+    async (accountId: string, force = false) => {
+      if (!hostConnectedRef.current) {
+        const err = new Error(
+          pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
+        );
+        showToast(err.message);
+        throw err;
       }
-      delete syncTrackerRef.current.failureStreaks[accountId];
-      if (selectedAccountId === accountId) {
-        setSelectedAccountId(null);
+      const target = dashboardRef.current.accounts.find((a) => a.id === accountId);
+      const targetLabel = target?.label || accountId;
+      fetchSeqRef.current += 1;
+      setAccountActionBusyId(accountId);
+
+      try {
+        await mcpClient.removeAccount(accountId, force);
+        if (accountId in pendingNotesRef.current) {
+          delete pendingNotesRef.current[accountId];
+          writePendingNotes(pendingNotesRef.current);
+        }
+        delete syncTrackerRef.current.failureStreaks[accountId];
+        if (selectedAccountIdRef.current === accountId) {
+          setSelectedAccountId(null);
+        }
+        await fetchLive({ force: true });
+        showToast(pick(`已删除凭据 ${targetLabel}`, `Removed credentials for ${targetLabel}`));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast(pick(`移除账号失败: ${msg}`, `Failed to remove account: ${msg}`));
+        throw err;
+      } finally {
+        setAccountActionBusyId(null);
       }
-      await fetchLive({ force: true });
-      showToast(pick(`已删除凭据 ${targetLabel}`, `Removed credentials for ${targetLabel}`));
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      showToast(pick(`移除账号失败: ${msg}`, `Failed to remove account: ${msg}`));
-      throw err;
-    } finally {
-      setAccountActionBusyId(null);
-    }
-  };
+    },
+    [fetchLive, pick, showToast]
+  );
 
-  const handleStartRace = async (input: StartRaceInput) => {
-    const specs = SPEC_PRIORITY_ORDER.filter((id) => input.specs.includes(id));
-    if (specs.length === 0) {
-      showToast(pick('请至少选择一种要抢的显卡', 'Select at least one target GPU spec'));
-      return;
-    }
-    if (!hostConnected) {
-      showToast(
-        pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
-      );
-      return;
-    }
-    const minVramGb = minVramForSpecs(specs);
-
-    setRaceBusy(true);
-    try {
-      const res = await mcpClient.callTool<{
-        race: ActiveRaceState;
-        races?: ActiveRaceState[];
-      }>('app_race_start', {
-        specs,
-        minVramGb,
-        count: input.count,
-        ...(input.accountId ? { accountId: input.accountId } : {}),
-      });
-      if (Array.isArray(res?.races)) {
-        setRaces(res.races);
-        setRacerExpanded(false);
-      } else if (res?.race) {
-        setRaces((prev) => [...prev.filter((r) => r.id !== res.race.id), res.race]);
-        setRacerExpanded(false);
+  const handleStartRace = useCallback(
+    async (input: StartRaceInput) => {
+      const specs = SPEC_PRIORITY_ORDER.filter((id) => input.specs.includes(id));
+      if (specs.length === 0) {
+        showToast(pick('请至少选择一种要抢的显卡', 'Select at least one target GPU spec'));
+        return;
       }
-    } catch (err) {
-      showToast(
-        pick(
-          `启动抢卡失败: ${err instanceof Error ? err.message : String(err)}`,
-          `Failed to start race: ${err instanceof Error ? err.message : String(err)}`
-        )
-      );
-    } finally {
-      setRaceBusy(false);
-    }
-  };
-
-  const handleStopRace = async (raceId?: string) => {
-    if (!hostConnected) {
-      showToast(
-        pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
-      );
-      return;
-    }
-    try {
-      const res = await mcpClient.callTool<{
-        race: ActiveRaceState | null;
-        races?: ActiveRaceState[];
-      }>('app_race_stop', raceId ? { raceId } : {});
-      if (Array.isArray(res?.races)) {
-        setRaces(res.races);
-      } else if (res?.race) {
-        setRaces((prev) => prev.map((r) => (r.id === res.race!.id ? res.race! : r)));
+      if (!hostConnectedRef.current) {
+        showToast(
+          pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
+        );
+        return;
       }
-      void fetchLive({ silent: true });
-    } catch (err) {
-      showToast(
-        pick(
-          `停止失败: ${err instanceof Error ? err.message : String(err)}`,
-          `Stop failed: ${err instanceof Error ? err.message : String(err)}`
-        )
-      );
-    }
-  };
+      const minVramGb = minVramForSpecs(specs);
 
-  const handleDismissRace = async (raceId?: string) => {
-    if (hostConnected) {
+      setRaceBusy(true);
+      try {
+        const res = await mcpClient.callTool<{
+          race: ActiveRaceState;
+          races?: ActiveRaceState[];
+        }>('app_race_start', {
+          specs,
+          minVramGb,
+          count: input.count,
+          ...(input.accountId ? { accountId: input.accountId } : {}),
+        });
+        if (Array.isArray(res?.races)) {
+          setRaces(res.races);
+          setRacerExpanded(false);
+        } else if (res?.race) {
+          setRaces((prev) => [...prev.filter((r) => r.id !== res.race.id), res.race]);
+          setRacerExpanded(false);
+        }
+      } catch (err) {
+        showToast(
+          pick(
+            `启动抢卡失败: ${err instanceof Error ? err.message : String(err)}`,
+            `Failed to start race: ${err instanceof Error ? err.message : String(err)}`
+          )
+        );
+      } finally {
+        setRaceBusy(false);
+      }
+    },
+    [pick, showToast]
+  );
+
+  const handleStopRace = useCallback(
+    async (raceId?: string) => {
+      if (!hostConnectedRef.current) {
+        showToast(
+          pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
+        );
+        return;
+      }
+      try {
+        const res = await mcpClient.callTool<{
+          race: ActiveRaceState | null;
+          races?: ActiveRaceState[];
+        }>('app_race_stop', raceId ? { raceId } : {});
+        if (Array.isArray(res?.races)) {
+          setRaces(res.races);
+        } else if (res?.race) {
+          setRaces((prev) => prev.map((r) => (r.id === res.race!.id ? res.race! : r)));
+        }
+        void fetchLive({ silent: true });
+      } catch (err) {
+        showToast(
+          pick(
+            `停止失败: ${err instanceof Error ? err.message : String(err)}`,
+            `Stop failed: ${err instanceof Error ? err.message : String(err)}`
+          )
+        );
+      }
+    },
+    [fetchLive, pick, showToast]
+  );
+
+  const handleDismissRace = useCallback(async (raceId?: string) => {
+    if (hostConnectedRef.current) {
       const res = await mcpClient
         .callTool<{ races?: ActiveRaceState[] }>(
           'app_race_dismiss',
@@ -1218,63 +1257,77 @@ export const App: React.FC = () => {
       }
     }
     setRaces((prev) => (raceId ? prev.filter((r) => r.id !== raceId) : []));
-  };
+  }, []);
 
-  const handleToggleRaceNotify = async (patch: {
-    raceNotifyDesktop?: boolean;
-    raceNotifySound?: boolean;
-  }) => {
-    if (!hostConnected) {
-      showToast(
-        pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
-      );
-      return;
-    }
+  const handleToggleRaceNotify = useCallback(
+    async (patch: { raceNotifyDesktop?: boolean; raceNotifySound?: boolean }) => {
+      if (!hostConnectedRef.current) {
+        showToast(
+          pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
+        );
+        return;
+      }
 
-    const prevConfig = dashboard.config;
-    const applyConfigPatch = (nextPatch: Partial<PluginConfig>) => {
-      setDashboard((prev) => ({
-        ...prev,
-        config: {
-          ...DEFAULT_LIVE_CONFIG,
-          ...prev.config,
-          ...nextPatch,
-        },
-      }));
-      if (lastLiveSnapRef.current) {
-        lastLiveSnapRef.current = {
-          ...lastLiveSnapRef.current,
+      const prevConfig = dashboardRef.current.config;
+      const applyConfigPatch = (nextPatch: Partial<PluginConfig>) => {
+        setDashboard((prev) => ({
+          ...prev,
           config: {
             ...DEFAULT_LIVE_CONFIG,
-            ...lastLiveSnapRef.current.config,
+            ...prev.config,
             ...nextPatch,
           },
-        };
-      }
-    };
+        }));
+        if (lastLiveSnapRef.current) {
+          lastLiveSnapRef.current = {
+            ...lastLiveSnapRef.current,
+            config: {
+              ...DEFAULT_LIVE_CONFIG,
+              ...lastLiveSnapRef.current.config,
+              ...nextPatch,
+            },
+          };
+        }
+      };
 
-    applyConfigPatch(patch);
-    try {
-      const res = await mcpClient.callTool<{ config?: PluginConfig }>('app_set_config', patch);
-      if (res?.config) {
-        applyConfigPatch(res.config);
+      applyConfigPatch(patch);
+      try {
+        const res = await mcpClient.callTool<{ config?: PluginConfig }>('app_set_config', patch);
+        if (res?.config) {
+          applyConfigPatch(res.config);
+        }
+      } catch (err) {
+        applyConfigPatch(prevConfig);
+        showToast(
+          pick(
+            `保存提醒设置失败: ${err instanceof Error ? err.message : String(err)}`,
+            `Failed to save alert preference: ${err instanceof Error ? err.message : String(err)}`
+          )
+        );
+        void fetchLive({ silent: true });
       }
-    } catch (err) {
-      applyConfigPatch(prevConfig);
-      showToast(
-        pick(
-          `保存提醒设置失败: ${err instanceof Error ? err.message : String(err)}`,
-          `Failed to save alert preference: ${err instanceof Error ? err.message : String(err)}`
-        )
-      );
-      void fetchLive({ silent: true });
-    }
-  };
+    },
+    [fetchLive, pick, showToast]
+  );
 
-  const handleTestRaceNotify = async () => {
-    if (notifyTesting) return;
-    const wantDesktop = dashboard.config?.raceNotifyDesktop ?? true;
-    const wantSound = dashboard.config?.raceNotifySound ?? true;
+  const handleToggleNotifyDesktop = useCallback(
+    (enabled: boolean) => {
+      void handleToggleRaceNotify({ raceNotifyDesktop: enabled });
+    },
+    [handleToggleRaceNotify]
+  );
+
+  const handleToggleNotifySound = useCallback(
+    (enabled: boolean) => {
+      void handleToggleRaceNotify({ raceNotifySound: enabled });
+    },
+    [handleToggleRaceNotify]
+  );
+
+  const handleTestRaceNotify = useCallback(async () => {
+    if (notifyTestingRef.current) return;
+    const wantDesktop = dashboardRef.current.config?.raceNotifyDesktop ?? true;
+    const wantSound = dashboardRef.current.config?.raceNotifySound ?? true;
     if (!wantDesktop && !wantSound) {
       showToast(
         pick(
@@ -1284,7 +1337,7 @@ export const App: React.FC = () => {
       );
       return;
     }
-    if (!hostConnected) {
+    if (!hostConnectedRef.current) {
       showToast(
         pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
       );
@@ -1356,50 +1409,53 @@ export const App: React.FC = () => {
     } finally {
       setNotifyTesting(false);
     }
-  };
+  }, [pick, showToast]);
 
-  const handleConfirmStop = async (rt: RuntimeView) => {
-    if (!hostConnected) {
-      showToast(
-        pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
-      );
-      return;
-    }
-    setStopBusy(true);
-    fetchSeqRef.current += 1;
-    try {
-      const res = await mcpClient.callTool<{ stopped: boolean; remainingCount: number }>(
-        'app_stop_runtime',
-        { accountId: rt.accountId, endpoint: rt.endpoint }
-      );
-      if (res.stopped) {
-        delete syncTrackerRef.current.idleSinceMs[rt.endpoint];
-        delete syncTrackerRef.current.lastResourcesAtMs[rt.endpoint];
-        if (lastLiveSnapRef.current) {
-          lastLiveSnapRef.current = {
-            ...lastLiveSnapRef.current,
-            runtimes: lastLiveSnapRef.current.runtimes.filter((r) => r.endpoint !== rt.endpoint),
-          };
-        }
+  const handleConfirmStop = useCallback(
+    async (rt: RuntimeView) => {
+      if (!hostConnectedRef.current) {
+        showToast(
+          pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
+        );
+        return;
       }
-      showToast(
-        res.stopped
-          ? pick(`已停机并核验释放 ${rt.sessionName}`, `Stopped and verified release of ${rt.sessionName}`)
-          : pick('停机核验未归零，请重试', 'Stop verification did not reach zero; please retry')
-      );
-      setConfirmRuntime(null);
-      await fetchLive({ force: true });
-    } catch (err) {
-      showToast(
-        pick(
-          `停机失败: ${err instanceof Error ? err.message : String(err)}`,
-          `Stop failed: ${err instanceof Error ? err.message : String(err)}`
-        )
-      );
-    } finally {
-      setStopBusy(false);
-    }
-  };
+      setStopBusy(true);
+      fetchSeqRef.current += 1;
+      try {
+        const res = await mcpClient.callTool<{ stopped: boolean; remainingCount: number }>(
+          'app_stop_runtime',
+          { accountId: rt.accountId, endpoint: rt.endpoint }
+        );
+        if (res.stopped) {
+          delete syncTrackerRef.current.idleSinceMs[rt.endpoint];
+          delete syncTrackerRef.current.lastResourcesAtMs[rt.endpoint];
+          if (lastLiveSnapRef.current) {
+            lastLiveSnapRef.current = {
+              ...lastLiveSnapRef.current,
+              runtimes: lastLiveSnapRef.current.runtimes.filter((r) => r.endpoint !== rt.endpoint),
+            };
+          }
+        }
+        showToast(
+          res.stopped
+            ? pick(`已停机并核验释放 ${rt.sessionName}`, `Stopped and verified release of ${rt.sessionName}`)
+            : pick('停机核验未归零，请重试', 'Stop verification did not reach zero; please retry')
+        );
+        setConfirmRuntime(null);
+        await fetchLive({ force: true });
+      } catch (err) {
+        showToast(
+          pick(
+            `停机失败: ${err instanceof Error ? err.message : String(err)}`,
+            `Stop failed: ${err instanceof Error ? err.message : String(err)}`
+          )
+        );
+      } finally {
+        setStopBusy(false);
+      }
+    },
+    [fetchLive, pick, showToast]
+  );
 
   const applyOptimisticRuntimePatch = useCallback(
     (
@@ -1439,124 +1495,306 @@ export const App: React.FC = () => {
     []
   );
 
-  const handleUpdateLease = async (endpoint: string, owner: string) => {
-    if (!hostConnected) {
-      showToast(
-        pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
-      );
-      return;
-    }
-    const cleanOwner = owner.trim();
-    const rt = dashboard.runtimes.find((r) => r.endpoint === endpoint);
-    fetchSeqRef.current += 1;
+  const handleUpdateLease = useCallback(
+    async (endpoint: string, owner: string) => {
+      if (!hostConnectedRef.current) {
+        showToast(
+          pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
+        );
+        return;
+      }
+      const cleanOwner = owner.trim();
+      const rt = dashboardRef.current.runtimes.find((r) => r.endpoint === endpoint);
+      fetchSeqRef.current += 1;
 
-    const prevSnap = applyOptimisticRuntimePatch(
-      endpoint,
-      (cur) => {
-        const nextIsGhost = cleanOwner ? false : cur.isGhost;
-        const fallbackOwner =
-          cur.sessionName && !cur.sessionName.startsWith('[?]')
-            ? `session:${cur.sessionName}`
-            : '未登记归属';
-        return {
-          ...cur,
-          leaseState: 'in_use',
-          isGhost: nextIsGhost,
-          owner: cleanOwner || fallbackOwner,
-          ...(cleanOwner ? { ownerNote: '' } : {}),
-        };
-      },
-      { clearGhostAlert: Boolean(cleanOwner) }
-    );
-
-    try {
-      await mcpClient.callTool('app_update_lease', {
+      const prevSnap = applyOptimisticRuntimePatch(
         endpoint,
-        owner: cleanOwner,
-        ...(rt
+        (cur) => {
+          const nextIsGhost = cleanOwner ? false : cur.isGhost;
+          const fallbackOwner =
+            cur.sessionName && !cur.sessionName.startsWith('[?]')
+              ? `session:${cur.sessionName}`
+              : '未登记归属';
+          return {
+            ...cur,
+            leaseState: 'in_use',
+            isGhost: nextIsGhost,
+            owner: cleanOwner || fallbackOwner,
+            ...(cleanOwner ? { ownerNote: '' } : {}),
+          };
+        },
+        { clearGhostAlert: Boolean(cleanOwner) }
+      );
+
+      try {
+        await mcpClient.callTool('app_update_lease', {
+          endpoint,
+          owner: cleanOwner,
+          ...(rt
+            ? {
+                accountId: rt.accountId,
+                sessionName: rt.sessionName.startsWith('[?]') ? rt.endpoint : rt.sessionName,
+                accelerator: rt.accelerator,
+                machineShape: rt.machineShape === 'High-RAM' ? 'High-RAM' : 'Standard',
+                vramGb: rt.resources?.vramTotalGb ?? null,
+              }
+            : {}),
+        });
+        showToast(
+          cleanOwner
+            ? pick(`已更新归属标签：${cleanOwner}`, `Updated lease owner: ${cleanOwner}`)
+            : pick('已清除自定义归属标签', 'Cleared custom lease owner')
+        );
+        await fetchLive({ force: true, bypassInFlight: true });
+      } catch (err) {
+        if (prevSnap) {
+          lastLiveSnapRef.current = prevSnap;
+          setDashboard(prevSnap);
+        }
+        showToast(
+          pick(
+            `更新归属失败: ${err instanceof Error ? err.message : String(err)}`,
+            `Failed to update lease: ${err instanceof Error ? err.message : String(err)}`
+          )
+        );
+      }
+    },
+    [applyOptimisticRuntimePatch, fetchLive, pick, showToast]
+  );
+
+  const handleSetLeaseReady = useCallback(
+    async (rt: RuntimeView) => {
+      if (!hostConnectedRef.current) {
+        showToast(
+          pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
+        );
+        return;
+      }
+      fetchSeqRef.current += 1;
+
+      const prevSnap = applyOptimisticRuntimePatch(
+        rt.endpoint,
+        (cur) => ({
+          ...cur,
+          leaseState: 'ready',
+          isGhost: false,
+          sessionName: cur.sessionName.startsWith('[?]') ? cur.endpoint : cur.sessionName,
+          owner: '待用 · 等待 Agent 认领',
+          snoozeUntil: null,
+          keepConfirmed: false,
+        }),
+        { clearGhostAlert: true }
+      );
+
+      try {
+        await mcpClient.callTool('app_update_lease', {
+          endpoint: rt.endpoint,
+          owner: '',
+          state: 'ready',
+          accountId: rt.accountId,
+          sessionName: rt.sessionName.startsWith('[?]') ? rt.endpoint : rt.sessionName,
+          accelerator: rt.accelerator,
+          machineShape: rt.machineShape === 'High-RAM' ? 'High-RAM' : 'Standard',
+          vramGb: rt.resources?.vramTotalGb ?? null,
+        });
+        showToast(
+          pick(
+            `已将 ${rt.sessionName} 放入待用 (READY) 池，Agent 可直接发现认领`,
+            `Moved ${rt.sessionName} into READY pool for Agent discover/claim`
+          )
+        );
+        await fetchLive({ force: true, bypassInFlight: true });
+      } catch (err) {
+        if (prevSnap) {
+          lastLiveSnapRef.current = prevSnap;
+          setDashboard(prevSnap);
+        }
+        showToast(
+          pick(
+            `设为待用失败: ${err instanceof Error ? err.message : String(err)}`,
+            `Failed to set card READY: ${err instanceof Error ? err.message : String(err)}`
+          )
+        );
+      }
+    },
+    [applyOptimisticRuntimePatch, fetchLive, pick, showToast]
+  );
+
+  const handleToggleRacer = useCallback(() => {
+    setRacerExpanded((v) => !v);
+  }, []);
+
+  const handleCloseRacer = useCallback(() => {
+    setRacerExpanded(false);
+  }, []);
+
+  const handleOpenSettings = useCallback(() => {
+    setModalState({
+      open: true,
+      tab: dashboardRef.current.accounts.length === 0 ? 'import' : 'accounts',
+      focusAccount: null,
+    });
+  }, []);
+
+  const handleOpenUpdateTab = useCallback(() => {
+    setModalState({
+      open: true,
+      tab: 'update',
+      focusAccount: null,
+    });
+  }, []);
+
+  const handleOpenAuthModal = useCallback(() => {
+    setModalState({ open: true, tab: 'oauth', focusAccount: null });
+  }, []);
+
+  const handleOpenAccountManageModal = useCallback(() => {
+    setModalState({ open: true, tab: 'accounts', focusAccount: null });
+  }, []);
+
+  const handleCloseModal = useCallback(() => {
+    setModalState((s) => ({ ...s, open: false, focusAccount: null }));
+  }, []);
+
+  const handleEmergencyStopAlert = useCallback(
+    (alert: DashboardSnapshot['alerts'][number]) => {
+      setActivePage('pools');
+      const target = dashboardRef.current.runtimes.find((r) => r.endpoint === alert.endpoint);
+      if (target) setConfirmRuntime(target);
+    },
+    []
+  );
+
+  const handleNavigatePools = useCallback(() => {
+    setActivePage('pools');
+  }, []);
+
+  const handleConfigUpdated = useCallback(
+    (nextCfg: PluginConfig) => {
+      setDashboard((prev) => {
+        const mergedCfg: PluginConfig = {
+          ...DEFAULT_LIVE_CONFIG,
+          ...prev.config,
+          ...(nextCfg || {}),
+        };
+        return {
+          ...prev,
+          config: mergedCfg,
+        };
+      });
+      if (hostConnectedRef.current) {
+        void fetchLive({ silent: true, force: true });
+      }
+    },
+    [fetchLive]
+  );
+
+  const handleAccountAdded = useCallback(
+    (msg: string) => {
+      showToast(msg);
+      if (hostConnectedRef.current) {
+        void fetchLive({ force: true });
+      }
+    },
+    [fetchLive, showToast]
+  );
+
+  const handleCloseConfirmDialog = useCallback(() => {
+    setConfirmRuntime(null);
+  }, []);
+
+  const handleCloseDriveMountModal = useCallback(() => {
+    setDriveMountRuntime(null);
+  }, []);
+
+  const handleDriveMounted = useCallback(
+    (res: DriveMountResult) => {
+      const mountedAt = new Date().toISOString();
+      setDashboard((prev) => ({
+        ...prev,
+        runtimes: prev.runtimes.map((rt) =>
+          rt.endpoint === res.endpoint
+            ? {
+                ...rt,
+                driveMounted: true,
+                driveMountPath: res.mountPath,
+                driveMountedAt: mountedAt,
+                driveAutoMountStatus: 'mounted',
+                driveAutoMountNote: null,
+              }
+            : rt
+        ),
+      }));
+      setDriveMountRuntime((prev) =>
+        prev && prev.endpoint === res.endpoint
           ? {
-              accountId: rt.accountId,
-              sessionName: rt.sessionName.startsWith('[?]') ? rt.endpoint : rt.sessionName,
-              accelerator: rt.accelerator,
-              machineShape: rt.machineShape === 'High-RAM' ? 'High-RAM' : 'Standard',
-              vramGb: rt.resources?.vramTotalGb ?? null,
+              ...prev,
+              driveMounted: true,
+              driveMountPath: res.mountPath,
+              driveMountedAt: mountedAt,
+              driveAutoMountStatus: 'mounted',
+              driveAutoMountNote: null,
             }
-          : {}),
-      });
-      showToast(
-        cleanOwner
-          ? pick(`已更新归属标签：${cleanOwner}`, `Updated lease owner: ${cleanOwner}`)
-          : pick('已清除自定义归属标签', 'Cleared custom lease owner')
+          : prev
       );
-      await fetchLive({ force: true, bypassInFlight: true });
-    } catch (err) {
-      if (prevSnap) {
-        lastLiveSnapRef.current = prevSnap;
-        setDashboard(prevSnap);
+      showToast(
+        isEnRef.current
+          ? `Google Drive mounted at ${res.mountPath}`
+          : `Google Drive 已挂载至 ${res.mountPath}`
+      );
+      if (hostConnectedRef.current) {
+        void fetchLive({ silent: true, force: true });
       }
-      showToast(
-        pick(
-          `更新归属失败: ${err instanceof Error ? err.message : String(err)}`,
-          `Failed to update lease: ${err instanceof Error ? err.message : String(err)}`
-        )
-      );
+    },
+    [fetchLive, showToast]
+  );
+
+  const visibleRuntimes = useMemo(
+    () =>
+      selectedAccountId
+        ? dashboard.runtimes.filter((r) => r.accountId === selectedAccountId)
+        : dashboard.runtimes,
+    [dashboard.runtimes, selectedAccountId]
+  );
+
+  const tasks = useMemo(() => dashboard.tasks || [], [dashboard.tasks]);
+  const { runningTaskCount, queuedTaskCount } = useMemo(() => {
+    let running = 0;
+    let queued = 0;
+    for (const t of tasks) {
+      if (t.status === 'running') running += 1;
+      else if (t.status === 'queued') queued += 1;
     }
-  };
+    return { runningTaskCount: running, queuedTaskCount: queued };
+  }, [tasks]);
 
-  const handleSetLeaseReady = async (rt: RuntimeView) => {
-    if (!hostConnected) {
-      showToast(
-        pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
-      );
-      return;
+  const readyPoolCount = useMemo(() => {
+    if (typeof dashboard.totals.readyCount === 'number') {
+      return dashboard.totals.readyCount;
     }
-    fetchSeqRef.current += 1;
-
-    const prevSnap = applyOptimisticRuntimePatch(
-      rt.endpoint,
-      (cur) => ({
-        ...cur,
-        leaseState: 'ready',
-        isGhost: false,
-        sessionName: cur.sessionName.startsWith('[?]') ? cur.endpoint : cur.sessionName,
-        owner: '待用 · 等待 Agent 认领',
-        snoozeUntil: null,
-        keepConfirmed: false,
-      }),
-      { clearGhostAlert: true }
-    );
-
-    try {
-      await mcpClient.callTool('app_update_lease', {
-        endpoint: rt.endpoint,
-        owner: '',
-        state: 'ready',
-        accountId: rt.accountId,
-        sessionName: rt.sessionName.startsWith('[?]') ? rt.endpoint : rt.sessionName,
-        accelerator: rt.accelerator,
-        machineShape: rt.machineShape === 'High-RAM' ? 'High-RAM' : 'Standard',
-        vramGb: rt.resources?.vramTotalGb ?? null,
-      });
-      showToast(
-        pick(
-          `已将 ${rt.sessionName} 放入待用 (READY) 池，Agent 可直接发现认领`,
-          `Moved ${rt.sessionName} into READY pool for Agent discover/claim`
-        )
-      );
-      await fetchLive({ force: true, bypassInFlight: true });
-    } catch (err) {
-      if (prevSnap) {
-        lastLiveSnapRef.current = prevSnap;
-        setDashboard(prevSnap);
+    let count = 0;
+    for (const rt of dashboard.runtimes) {
+      if (!rt.isGhost && rt.leaseState === 'ready' && !(rt.idleReason && !isRuntimeSnoozed(rt))) {
+        count += 1;
       }
-      showToast(
-        pick(
-          `设为待用失败: ${err instanceof Error ? err.message : String(err)}`,
-          `Failed to set card READY: ${err instanceof Error ? err.message : String(err)}`
-        )
-      );
     }
-  };
+    return count;
+  }, [dashboard.totals.readyCount, dashboard.runtimes]);
+
+  const boundTasksForConfirm = useMemo(() => {
+    if (!confirmRuntime) return [];
+    return tasks.filter((t) => {
+      if (t.status !== 'running') return false;
+      if (t.assignedEndpoint === confirmRuntime.endpoint) return true;
+      if (Array.isArray(t.assignedEndpoints) && t.assignedEndpoints.includes(confirmRuntime.endpoint)) {
+        return true;
+      }
+      for (const s of t.steps) {
+        if (s.status === 'running' && s.assignedEndpoint === confirmRuntime.endpoint) return true;
+      }
+      return false;
+    });
+  }, [confirmRuntime, tasks]);
 
   if (connectingHost) {
     return (
@@ -1592,21 +1830,6 @@ export const App: React.FC = () => {
       </div>
     );
   }
-
-  const visibleRuntimes = selectedAccountId
-    ? dashboard.runtimes.filter((r) => r.accountId === selectedAccountId)
-    : dashboard.runtimes;
-
-  const tasks = dashboard.tasks || [];
-  const runningTaskCount = tasks.filter((t) => t.status === 'running').length;
-  const queuedTaskCount = tasks.filter((t) => t.status === 'queued').length;
-  const readyPoolCount =
-    typeof dashboard.totals.readyCount === 'number'
-      ? dashboard.totals.readyCount
-      : dashboard.runtimes.filter(
-          (rt) =>
-            !rt.isGhost && rt.leaseState === 'ready' && !(rt.idleReason && !isRuntimeSnoozed(rt))
-        ).length;
 
   const proxyPool = dashboard.proxyPoolStatus;
   const proxyEnabled = Boolean(dashboard.config?.proxyEnabled);
@@ -1652,23 +1875,6 @@ export const App: React.FC = () => {
                 ? `Healthy · ${proxySummaryText}`
                 : `运行正常 · ${proxySummaryText}`;
 
-  const boundTasksForConfirm = confirmRuntime
-    ? tasks.filter((t) => {
-        if (t.status !== 'running') return false;
-        const eps = new Set<string>();
-        if (t.assignedEndpoint) eps.add(t.assignedEndpoint);
-        if (Array.isArray(t.assignedEndpoints)) {
-          for (const ep of t.assignedEndpoints) {
-            if (ep) eps.add(ep);
-          }
-        }
-        for (const s of t.steps) {
-          if (s.status === 'running' && s.assignedEndpoint) eps.add(s.assignedEndpoint);
-        }
-        return eps.has(confirmRuntime.endpoint);
-      })
-    : [];
-
   return (
     <div className="app-shell">
       <StatusBeacon
@@ -1693,29 +1899,11 @@ export const App: React.FC = () => {
         racerOpen={racerExpanded}
         alerts={dashboard.alerts}
         onChangePage={setActivePage}
-        onRefresh={() => void handleRefresh()}
-        onToggleRacer={() => {
-          setRacerExpanded((v) => !v);
-        }}
-        onOpenSettings={() =>
-          setModalState({
-            open: true,
-            tab: dashboard.accounts.length === 0 ? 'import' : 'accounts',
-            focusAccount: null,
-          })
-        }
-        onOpenUpdateTab={() =>
-          setModalState({
-            open: true,
-            tab: 'update',
-            focusAccount: null,
-          })
-        }
-        onEmergencyStopAlert={(alert) => {
-          setActivePage('pools');
-          const target = dashboard.runtimes.find((r) => r.endpoint === alert.endpoint);
-          if (target) setConfirmRuntime(target);
-        }}
+        onRefresh={handleRefresh}
+        onToggleRacer={handleToggleRacer}
+        onOpenSettings={handleOpenSettings}
+        onOpenUpdateTab={handleOpenUpdateTab}
+        onEmergencyStopAlert={handleEmergencyStopAlert}
       />
 
       {!hostConnected && !isEmbeddedHost && (
@@ -1772,13 +1960,13 @@ export const App: React.FC = () => {
         notifyDesktop={dashboard.config?.raceNotifyDesktop ?? true}
         notifySound={dashboard.config?.raceNotifySound ?? true}
         notifyTesting={notifyTesting}
-        onToggleNotifyDesktop={(enabled) => void handleToggleRaceNotify({ raceNotifyDesktop: enabled })}
-        onToggleNotifySound={(enabled) => void handleToggleRaceNotify({ raceNotifySound: enabled })}
-        onTestNotify={() => void handleTestRaceNotify()}
-        onClose={() => setRacerExpanded(false)}
-        onStartRace={(input) => void handleStartRace(input)}
-        onStopRace={(raceId) => void handleStopRace(raceId)}
-        onDismissRace={(raceId) => void handleDismissRace(raceId)}
+        onToggleNotifyDesktop={handleToggleNotifyDesktop}
+        onToggleNotifySound={handleToggleNotifySound}
+        onTestNotify={handleTestRaceNotify}
+        onClose={handleCloseRacer}
+        onStartRace={handleStartRace}
+        onStopRace={handleStopRace}
+        onDismissRace={handleDismissRace}
       />
 
       {activePage === 'pools' ? (
@@ -1791,14 +1979,12 @@ export const App: React.FC = () => {
               backendStale={backendStale}
               busyAccountId={accountActionBusyId}
               onSelectAccount={setSelectedAccountId}
-              onOpenAuthModal={() => setModalState({ open: true, tab: 'oauth', focusAccount: null })}
-              onOpenAccountManageModal={() =>
-                setModalState({ open: true, tab: 'accounts', focusAccount: null })
-              }
+              onOpenAuthModal={handleOpenAuthModal}
+              onOpenAccountManageModal={handleOpenAccountManageModal}
               onUpdateAccountNote={handleUpdateAccountNote}
               onToggleFreezeAccount={handleQuickToggleFreezeFromStrip}
               onRequestDeleteAccount={handleRequestDeleteFromStrip}
-              onRefresh={() => void handleRefresh()}
+              onRefresh={handleRefresh}
             />
           </div>
 
@@ -1950,14 +2136,12 @@ export const App: React.FC = () => {
                     key={rt.endpoint}
                     runtime={rt}
                     idleAlertMinutes={dashboard.config?.idleAlertMinutes}
-                    onRequestStop={(target) => setConfirmRuntime(target)}
-                    onUpdateLease={(ep, owner) => handleUpdateLease(ep, owner)}
-                    onSetLeaseReady={(target) => handleSetLeaseReady(target)}
-                    onToggleKeepAlive={(ep, next) => void handleToggleKeepAlive(ep, next)}
-                    onToggleKeepConfirmed={(ep, keep, mins) =>
-                      void handleToggleKeepConfirmed(ep, keep, mins)
-                    }
-                    onMountDrive={(target) => setDriveMountRuntime(target)}
+                    onRequestStop={setConfirmRuntime}
+                    onUpdateLease={handleUpdateLease}
+                    onSetLeaseReady={handleSetLeaseReady}
+                    onToggleKeepAlive={handleToggleKeepAlive}
+                    onToggleKeepConfirmed={handleToggleKeepConfirmed}
+                    onMountDrive={setDriveMountRuntime}
                   />
                 ))}
               </div>
@@ -2002,105 +2186,54 @@ export const App: React.FC = () => {
         <ModelHubPage
           runtimes={dashboard.runtimes}
           hostConnected={hostConnected}
-          onNavigatePools={() => setActivePage('pools')}
+          onNavigatePools={handleNavigatePools}
           onHubSummaryChange={handleHubSummaryChange}
         />
       )}
 
-      <AuthProxyModal
-        open={modalState.open}
-        initialTab={modalState.tab}
-        initialFocusAccount={modalState.focusAccount ?? null}
-        config={dashboard.config || DEFAULT_LIVE_CONFIG}
-        accounts={dashboard.accounts}
-        proxyPoolStatus={dashboard.proxyPoolStatus ?? null}
-        pluginVersion={dashboard.pluginVersion}
-        updateInfo={updateInfo}
-        updateChecking={updateChecking}
-        updateApplying={updateApplying}
-        isRaceRunning={isLiveRaceRunning}
-        onCheckUpdate={handleCheckUpdate}
-        onApplyUpdate={handleApplyUpdate}
-        onClose={() => setModalState((s) => ({ ...s, open: false, focusAccount: null }))}
-        onConfigUpdated={(nextCfg) => {
-          setDashboard((prev) => {
-            const mergedCfg: PluginConfig = {
-              ...DEFAULT_LIVE_CONFIG,
-              ...prev.config,
-              ...(nextCfg || {}),
-            };
-            return {
-              ...prev,
-              config: mergedCfg,
-            };
-          });
-          if (hostConnected) {
-            void fetchLive({ silent: true, force: true });
-          }
-        }}
-        onUpdateAccountNote={handleUpdateAccountNote}
-        onRenameAccount={handleRenameAccount}
-        onToggleAutoMountDrive={handleToggleAccountAutoMountDrive}
-        onToggleFreezeAccount={handleToggleFreezeAccount}
-        onRemoveAccount={handleRemoveAccount}
-        onAccountAdded={(msg) => {
-          showToast(msg);
-          if (hostConnected) {
-            void fetchLive({ force: true });
-          }
-        }}
-      />
+      {modalState.open && (
+        <AuthProxyModal
+          open={modalState.open}
+          initialTab={modalState.tab}
+          initialFocusAccount={modalState.focusAccount ?? null}
+          config={dashboard.config || DEFAULT_LIVE_CONFIG}
+          accounts={dashboard.accounts}
+          proxyPoolStatus={dashboard.proxyPoolStatus ?? null}
+          pluginVersion={dashboard.pluginVersion}
+          updateInfo={updateInfo}
+          updateChecking={updateChecking}
+          updateApplying={updateApplying}
+          isRaceRunning={isLiveRaceRunning}
+          onCheckUpdate={handleCheckUpdate}
+          onApplyUpdate={handleApplyUpdate}
+          onClose={handleCloseModal}
+          onConfigUpdated={handleConfigUpdated}
+          onUpdateAccountNote={handleUpdateAccountNote}
+          onRenameAccount={handleRenameAccount}
+          onToggleAutoMountDrive={handleToggleAccountAutoMountDrive}
+          onToggleFreezeAccount={handleToggleFreezeAccount}
+          onRemoveAccount={handleRemoveAccount}
+          onAccountAdded={handleAccountAdded}
+        />
+      )}
 
-      <ConfirmDialog
-        runtime={confirmRuntime}
-        boundTasks={boundTasksForConfirm}
-        busy={stopBusy}
-        onCancel={() => setConfirmRuntime(null)}
-        onConfirm={(rt) => void handleConfirmStop(rt)}
-      />
+      {confirmRuntime && (
+        <ConfirmDialog
+          runtime={confirmRuntime}
+          boundTasks={boundTasksForConfirm}
+          busy={stopBusy}
+          onCancel={handleCloseConfirmDialog}
+          onConfirm={handleConfirmStop}
+        />
+      )}
 
-      <DriveMountModal
-        runtime={driveMountRuntime}
-        onClose={() => setDriveMountRuntime(null)}
-        onMounted={(res: DriveMountResult) => {
-          const mountedAt = new Date().toISOString();
-          setDashboard((prev) => ({
-            ...prev,
-            runtimes: prev.runtimes.map((rt) =>
-              rt.endpoint === res.endpoint
-                ? {
-                    ...rt,
-                    driveMounted: true,
-                    driveMountPath: res.mountPath,
-                    driveMountedAt: mountedAt,
-                    driveAutoMountStatus: 'mounted',
-                    driveAutoMountNote: null,
-                  }
-                : rt
-            ),
-          }));
-          setDriveMountRuntime((prev) =>
-            prev && prev.endpoint === res.endpoint
-              ? {
-                  ...prev,
-                  driveMounted: true,
-                  driveMountPath: res.mountPath,
-                  driveMountedAt: mountedAt,
-                  driveAutoMountStatus: 'mounted',
-                  driveAutoMountNote: null,
-                }
-              : prev
-          );
-          showToast(
-            isEn
-              ? `Google Drive mounted at ${res.mountPath}`
-              : `Google Drive 已挂载至 ${res.mountPath}`
-          );
-          if (hostConnected) {
-            void fetchLive({ silent: true, force: true });
-          }
-        }}
-      />
+      {driveMountRuntime && (
+        <DriveMountModal
+          runtime={driveMountRuntime}
+          onClose={handleCloseDriveMountModal}
+          onMounted={handleDriveMounted}
+        />
+      )}
 
       {toast && <div className="toast">{toast}</div>}
     </div>

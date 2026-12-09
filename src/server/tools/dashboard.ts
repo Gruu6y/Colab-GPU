@@ -234,26 +234,33 @@ export async function buildLiveDashboard(
     );
 
     const activeTaskUpdatedByEndpoint = new Map<string, string>();
+    const activeTaskUpdatedMsByEndpoint = new Map<string, number>();
     const activeTaskEstimatedFinishByEndpoint = new Map<string, string>();
+    const activeTaskEstimatedFinishMsByEndpoint = new Map<string, number>();
     for (const t of runningTasks) {
       // Prefer the zero-token auto-calibrated ETA (tqdm / steps / progress rate / history) over the Agent's guess.
       const finishIso = effectiveFinishAt(t);
       const finishMs = finishIso ? Date.parse(finishIso) : NaN;
+      const updatedMs = Date.parse(t.updatedAt);
       for (const ep of getActiveTaskBoundEndpoints(t)) {
-        const prevAt = activeTaskUpdatedByEndpoint.get(ep);
-        if (!prevAt || Date.parse(t.updatedAt) > Date.parse(prevAt)) {
+        const prevUpdatedMs = activeTaskUpdatedMsByEndpoint.get(ep);
+        if (prevUpdatedMs === undefined || updatedMs > prevUpdatedMs) {
           activeTaskUpdatedByEndpoint.set(ep, t.updatedAt);
+          activeTaskUpdatedMsByEndpoint.set(ep, updatedMs);
         }
         if (Number.isFinite(finishMs) && finishIso) {
-          const prevFinish = activeTaskEstimatedFinishByEndpoint.get(ep);
-          if (!prevFinish || finishMs > Date.parse(prevFinish)) {
+          const prevFinishMs = activeTaskEstimatedFinishMsByEndpoint.get(ep);
+          if (prevFinishMs === undefined || finishMs > prevFinishMs) {
             activeTaskEstimatedFinishByEndpoint.set(ep, finishIso);
+            activeTaskEstimatedFinishMsByEndpoint.set(ep, finishMs);
           }
         }
       }
     }
 
-    const perAccount = await mapWithConcurrency(accountMetas, 2, async (meta: AccountMeta) => {
+    const enabledNodes = globalProxyPool.getEnabledNodeCount(config);
+    const accountConcurrency = Math.min(6, Math.max(3, enabledNodes * 2));
+    const perAccount = await mapWithConcurrency(accountMetas, accountConcurrency, async (meta: AccountMeta) => {
       if (meta.frozen) {
         options?.keepAlive?.untrackAccount(meta.id);
         const expiringBatch = await store.getAccountExpiringBatch(meta.id);
@@ -407,12 +414,19 @@ export async function buildLiveDashboard(
       });
 
       if (reconciled.assignmentsFresh && assignmentsSettled.status === 'fulfilled') {
-        await store.pruneMissingLeases(
-          meta.id,
-          new Set(assignmentsSettled.value.map((a) => a.endpoint)),
-          { eligibleUpdatedAt }
-        );
-        const postPruneLeases = await store.getLeases();
+        const liveSet = new Set(assignmentsSettled.value.map((a) => a.endpoint));
+        const needsPrune =
+          Object.keys(eligibleUpdatedAt).some((ep) => !liveSet.has(ep)) ||
+          Object.entries(latestLeases).some(
+            ([ep, entry]) => entry?.accountId === meta.id && !liveSet.has(ep)
+          );
+        let postPruneLeases = latestLeases;
+        if (needsPrune) {
+          const prunedCount = await store.pruneMissingLeases(meta.id, liveSet, { eligibleUpdatedAt });
+          if (prunedCount > 0) {
+            postPruneLeases = await store.getLeases();
+          }
+        }
         const observedForAccount: ObservedKeepAliveRuntime[] = reconciled.runtimes.map((rt) => ({
           endpoint: rt.endpoint,
           accountId: rt.accountId,
@@ -596,12 +610,20 @@ export async function buildLiveDashboard(
       }
     }
 
-    const totalBalance = accounts.reduce((sum, a) => sum + (a.ccu?.currentBalance ?? 0), 0);
-    const totalHourlyBurn = accounts.reduce((sum, a) => sum + (a.ccu?.consumptionRateHourly ?? 0), 0);
-    const freshCount = accounts.filter((a) => a.syncState === 'fresh').length;
-    const staleCount = accounts.filter((a) => a.syncState === 'stale').length;
-    const errorCount = accounts.filter((a) => a.syncState === 'error' || a.status === 'error').length;
-    const frozenCount = accounts.filter((a) => a.frozen || a.syncState === 'frozen').length;
+    let totalBalance = 0;
+    let totalHourlyBurn = 0;
+    let freshCount = 0;
+    let staleCount = 0;
+    let errorCount = 0;
+    let frozenCount = 0;
+    for (const a of accounts) {
+      totalBalance += a.ccu?.currentBalance ?? 0;
+      totalHourlyBurn += a.ccu?.consumptionRateHourly ?? 0;
+      if (a.syncState === 'fresh') freshCount += 1;
+      else if (a.syncState === 'stale') staleCount += 1;
+      if (a.syncState === 'error' || a.status === 'error') errorCount += 1;
+      if (a.frozen || a.syncState === 'frozen') frozenCount += 1;
+    }
 
     return {
       mode: 'live',
