@@ -6,6 +6,7 @@ import {
   type LegacySessionRecord,
 } from '../state/legacy-sync.js';
 import {
+  effectiveFinishAt,
   getActiveTaskBoundEndpoints,
   type PersistedKeepAliveDaemonInfo,
   type PersistedKeepAliveEndpointStatus,
@@ -1058,7 +1059,7 @@ export class KeepAliveManager {
       for (const task of tasks) {
         if (task.status !== 'running') continue;
         const updatedMs = this.parseTimestampMs(task.updatedAt);
-        const finishMs = this.parseTimestampMs(task.estimatedFinishAt);
+        const finishMs = this.parseTimestampMs(effectiveFinishAt(task));
         const isFresh = updatedMs !== null && nowMs - updatedMs <= 15 * 60_000;
         const withinEta = finishMs !== null && finishMs > nowMs;
         if (!isFresh && !withinEta) continue;
