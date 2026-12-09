@@ -49,6 +49,8 @@ export interface PluginConfig {
   kernelKeepAlive: boolean;
   defaultStrategy: GpuStrategy;
   defaultUrgency: TaskUrgency;
+  raceNotifyDesktop: boolean;
+  raceNotifySound: boolean;
 }
 
 export interface PersistedKeepAliveDaemonInfo {
@@ -986,6 +988,8 @@ export class PluginStore {
           kernelKeepAlive: true,
           defaultStrategy: 'worry_free',
           defaultUrgency: 'normal',
+          raceNotifyDesktop: true,
+          raceNotifySound: true,
         };
         writeJsonIfAbsent(this.configPath, initialConfig);
       }
@@ -1050,6 +1054,8 @@ export class PluginStore {
       defaultStrategy: raw.defaultStrategy === 'economy' ? 'economy' : 'worry_free',
       defaultUrgency:
         raw.defaultUrgency === 'urgent' || raw.defaultUrgency === 'relaxed' ? raw.defaultUrgency : 'normal',
+      raceNotifyDesktop: typeof raw.raceNotifyDesktop === 'boolean' ? raw.raceNotifyDesktop : true,
+      raceNotifySound: typeof raw.raceNotifySound === 'boolean' ? raw.raceNotifySound : true,
     };
   }
 
@@ -1117,6 +1123,10 @@ export class PluginStore {
           patch.defaultUrgency === 'urgent' || patch.defaultUrgency === 'normal' || patch.defaultUrgency === 'relaxed'
             ? patch.defaultUrgency
             : current.defaultUrgency,
+        raceNotifyDesktop:
+          typeof patch.raceNotifyDesktop === 'boolean' ? patch.raceNotifyDesktop : current.raceNotifyDesktop,
+        raceNotifySound:
+          typeof patch.raceNotifySound === 'boolean' ? patch.raceNotifySound : current.raceNotifySound,
       };
       writeJsonAtomic(this.configPath, next);
       return next;

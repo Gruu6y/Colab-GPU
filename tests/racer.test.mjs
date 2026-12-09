@@ -2467,7 +2467,7 @@ test('Bug #3 regression: ColabApiClient.assignGpu classifies 403/outcome quota, 
       if (callIdx === 1) {
         return { ok: true, status: 200, text: JSON.stringify({ token: 'xsrf-tok' }) };
       }
-      throw new Error('请求超时 (25000ms)');
+      throw new Error('请求超时 (45000ms)');
     };
     const rTimeout = await timeoutClient.assignGpu('acct-c', { accelerator: 'A100' });
     assert.equal(rTimeout.ok, false);
@@ -2500,7 +2500,7 @@ test('Bug #1 & #3 regression: RaceManager retries registerReadyCard and reports 
         return [{ endpoint: 'ep-existing-active', accelerator: 'A100', shape: 1 }];
       },
       async assignGpu() {
-        return { ok: false, code: 'UPSTREAM_TIMEOUT', status: 0, message: '请求超时 (25000ms)', ambiguousPost: true };
+        return { ok: false, code: 'UPSTREAM_TIMEOUT', status: 0, message: '请求超时 (45000ms)', ambiguousPost: true };
       },
       async stopAndVerify() {
         return { stopped: true, remainingCount: 0, remainingEndpoints: [] };
@@ -3332,6 +3332,339 @@ test('RaceManager triggers non-blocking autoMountDriveFn only for accounts with 
     await racer.stopAndWait(3000);
     await new Promise((r) => setTimeout(r, 15));
     assert.equal(autoMountCalls.length, 1, 'autoMountDriveFn must not run for accounts with autoMountDrive=false');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('RaceManager carries over pendingNotebookHash across UPSTREAM_TIMEOUT/NETWORK_ERROR and clears after win or non-pending error', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-race-nbh-'));
+  const dataDir = path.join(tmpDir, 'data');
+
+  try {
+    const { store: storeMod, racer: racerMod } = mods;
+    const store = new storeMod.PluginStore(dataDir);
+    await store.ensureInitialized();
+    await store.saveAccount(
+      {
+        id: 'acct-nbh',
+        label: 'NbhTester',
+        email: 'nbh@example.com',
+        source: 'oauth',
+        createdAt: new Date().toISOString(),
+      },
+      makeCreds('nbh')
+    );
+
+    const l4CallHashes = [];
+    let l4Step = 0;
+    const mockApi = {
+      async getCcuInfo() {
+        return {
+          currentBalance: 100,
+          balanceKnown: true,
+          consumptionRateHourly: 0,
+          assignmentsCount: 0,
+          eligibleGpus: ['A100', 'L4', 'T4'],
+        };
+      },
+      async listAssignments() {
+        return [];
+      },
+      async assignGpu(_accountId, opts) {
+        if (opts.accelerator !== 'L4') {
+          return { ok: false, code: 'NOT_ENTITLED', status: 403, message: 'disabled lane for test' };
+        }
+        l4CallHashes.push(opts.notebookHash ?? null);
+        l4Step += 1;
+        if (l4Step === 1) {
+          return {
+            ok: false,
+            code: 'UPSTREAM_TIMEOUT',
+            status: 0,
+            message: '请求超时 (45000ms)',
+            ambiguousPost: true,
+            pendingNotebookHash: 'nbh-carry-123',
+          };
+        }
+        if (l4Step === 2) {
+          return {
+            ok: false,
+            code: 'NETWORK_ERROR',
+            status: 0,
+            message: '网络波动',
+            ambiguousPost: true,
+            pendingNotebookHash: 'nbh-carry-123',
+          };
+        }
+        if (l4Step === 3) {
+          // Win on carry-over notebookHash -> should clear pendingNotebookHash for subsequent attempts
+          return {
+            ok: true,
+            endpoint: 'ep-nbh-win-1',
+            accelerator: 'L4',
+            machineShape: 'Standard',
+            runtimeProxyInfo: {
+              url: 'https://ep-nbh-win-1.mock',
+              token: 'tok-1',
+              tokenExpiresInSeconds: 3600,
+            },
+          };
+        }
+        if (l4Step === 4) {
+          // Next attempt after win has no notebookHash; return UPSTREAM_TIMEOUT with new hash
+          return {
+            ok: false,
+            code: 'UPSTREAM_TIMEOUT',
+            status: 0,
+            message: '请求超时 (45000ms)',
+            ambiguousPost: true,
+            pendingNotebookHash: 'nbh-carry-456',
+          };
+        }
+        if (l4Step === 5) {
+          // NO_CAPACITY clears pendingNotebookHash
+          return {
+            ok: false,
+            code: 'NO_CAPACITY',
+            status: 503,
+            message: '暂无库存',
+          };
+        }
+        return {
+          ok: true,
+          endpoint: 'ep-nbh-win-2',
+          accelerator: 'L4',
+          machineShape: 'Standard',
+          runtimeProxyInfo: {
+            url: 'https://ep-nbh-win-2.mock',
+            token: 'tok-2',
+            tokenExpiresInSeconds: 3600,
+          },
+        };
+      },
+      async stopAndVerify() {
+        return { stopped: true, remainingCount: 0, remainingEndpoints: [] };
+      },
+    };
+
+    const racer = new racerMod.RaceManager(store, mockApi, undefined, {
+      sleepFn: fastSleep,
+      launchStaggerMaxMs: 0,
+      noCapacityDelayRangeMs: [1, 1],
+      networkErrorDelayRangeMs: [1, 1],
+      verifyPollIntervalMs: 1,
+      cleanupSecondPassDelayMs: 1,
+      maxPerAccountConcurrency: 1,
+    });
+
+    const snap = await racer.start({
+      specs: ['A100_40', 'L4', 'T4'],
+      count: 2,
+      accountId: 'acct-nbh',
+      owner: 'nbh-owner',
+    });
+
+    for (let i = 0; i < 120; i += 1) {
+      const cur = racer.getSnapshot(snap.id);
+      if (cur && cur.status !== 'running' && cur.status !== 'cleaning') break;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    await racer.stopAndWait(3000);
+
+    const finalSnap = racer.getSnapshot(snap.id);
+    assert.equal(finalSnap?.status, 'completed');
+    assert.equal(finalSnap?.wonCount, 2);
+    assert.deepEqual(l4CallHashes, [
+      null,
+      'nbh-carry-123',
+      'nbh-carry-123',
+      null,
+      'nbh-carry-456',
+      null,
+    ]);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('RaceManager triggers debounced/immediate notifications, updates backendSoundWonCount, respects config, and stays silent on 0-card exit', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-race-notify-'));
+  const dataDir = path.join(tmpDir, 'data');
+
+  try {
+    const { store: storeMod, racer: racerMod } = mods;
+    const store = new storeMod.PluginStore(dataDir);
+    await store.ensureInitialized();
+    await store.saveAccount(
+      {
+        id: 'acct-n1',
+        label: 'Alpha',
+        email: 'alpha@example.com',
+        source: 'oauth',
+        createdAt: new Date().toISOString(),
+      },
+      makeCreds('n1')
+    );
+    await store.saveAccount(
+      {
+        id: 'acct-n2',
+        label: 'Beta',
+        email: 'beta@example.com',
+        source: 'oauth',
+        createdAt: new Date().toISOString(),
+      },
+      makeCreds('n2')
+    );
+
+    const notifyCalls = [];
+    const mockNotifier = {
+      async notify(payload) {
+        notifyCalls.push(payload);
+        return {
+          desktopSent: Boolean(payload.desktop),
+          soundPlayed: Boolean(payload.sound),
+          platform: 'win32',
+        };
+      },
+    };
+
+    let winMode = 'one_card';
+    let counter = 0;
+    const mockApi = {
+      async getCcuInfo() {
+        return {
+          currentBalance: 100,
+          balanceKnown: true,
+          consumptionRateHourly: 0,
+          assignmentsCount: 0,
+          eligibleGpus: ['L4'],
+        };
+      },
+      async listAssignments() {
+        return [];
+      },
+      async assignGpu(accountId) {
+        if (winMode === 'zero_card') {
+          return { ok: false, code: 'NO_CAPACITY', status: 503, message: '暂无库存' };
+        }
+        if (winMode === 'partial_two_of_three') {
+          if (counter >= 2) {
+            return { ok: false, code: 'NO_CAPACITY', status: 503, message: '暂无库存' };
+          }
+        }
+        counter += 1;
+        const ep = `ep-notify-${accountId}-${counter}`;
+        return {
+          ok: true,
+          endpoint: ep,
+          accelerator: 'L4',
+          machineShape: 'Standard',
+          runtimeProxyInfo: {
+            url: `https://${ep}.mock`,
+            token: `tok-${counter}`,
+            tokenExpiresInSeconds: 3600,
+          },
+        };
+      },
+      async stopAndVerify() {
+        return { stopped: true, remainingCount: 0, remainingEndpoints: [] };
+      },
+    };
+
+    const waitDone = async (racer, jobId) => {
+      for (let i = 0; i < 150; i += 1) {
+        const s = racer.getSnapshot(jobId);
+        if (s && s.status !== 'running' && s.status !== 'cleaning') return s;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      return racer.getSnapshot(jobId);
+    };
+
+    // 1. 1/1 immediate win (ignores large notifyDebounceMs)
+    const racerImmediate = new racerMod.RaceManager(store, mockApi, undefined, {
+      sleepFn: fastSleep,
+      launchStaggerMaxMs: 0,
+      noCapacityDelayRangeMs: [2, 2],
+      verifyPollIntervalMs: 1,
+      cleanupSecondPassDelayMs: 1,
+      notifier: mockNotifier,
+      notifyDebounceMs: 5000,
+    });
+    const job1 = await racerImmediate.start({ specs: ['L4'], count: 1, accountId: 'acct-n1', owner: 'n-owner' });
+    const snap1 = await waitDone(racerImmediate, job1.id);
+    assert.equal(snap1?.status, 'completed');
+    assert.equal(notifyCalls.length, 1);
+    assert.equal(notifyCalls[0].title, 'Colab GPU · 抢卡成功');
+    assert.ok(notifyCalls[0].body.includes('L4') && notifyCalls[0].body.includes('Alpha'));
+    assert.equal(notifyCalls[0].desktop, true);
+    assert.equal(notifyCalls[0].sound, true);
+    assert.equal(snap1?.backendSoundWonCount, 1);
+
+    // 2. Simultaneous multi-card wins merged within notifyDebounceMs (2 partial wins out of 3 target)
+    notifyCalls.length = 0;
+    counter = 0;
+    winMode = 'partial_two_of_three';
+    const racerMerge = new racerMod.RaceManager(store, mockApi, undefined, {
+      sleepFn: fastSleep,
+      launchStaggerMaxMs: 0,
+      noCapacityDelayRangeMs: [2, 2],
+      verifyPollIntervalMs: 1,
+      cleanupSecondPassDelayMs: 1,
+      notifier: mockNotifier,
+      notifyDebounceMs: 25,
+    });
+    const job2 = await racerMerge.start({
+      specs: ['L4'],
+      count: 3,
+      maxAccounts: 2,
+      maxDurationMs: 120,
+      owner: 'n-owner',
+    });
+    const snap2 = await waitDone(racerMerge, job2.id);
+    assert.equal(snap2?.wonCount, 2);
+    assert.equal(notifyCalls.length, 1, 'Simultaneous partial wins within debounce window must merge into one notification');
+    assert.equal(notifyCalls[0].title, 'Colab GPU · 新显卡已到位');
+    assert.ok(notifyCalls[0].body.includes('2/3'));
+    assert.equal(snap2?.backendSoundWonCount, 2);
+
+    // 3. Config toggles: desktop=false, sound=true -> passes desktop:false, sound:true and sets backendSoundWonCount
+    notifyCalls.length = 0;
+    counter = 0;
+    winMode = 'one_card';
+    await store.updateConfig({ raceNotifyDesktop: false, raceNotifySound: true });
+    const job3 = await racerImmediate.start({ specs: ['L4'], count: 1, accountId: 'acct-n1', owner: 'n-owner' });
+    const snap3 = await waitDone(racerImmediate, job3.id);
+    assert.equal(notifyCalls.length, 1);
+    assert.equal(notifyCalls[0].desktop, false);
+    assert.equal(notifyCalls[0].sound, true);
+    assert.equal(snap3?.backendSoundWonCount, 1);
+
+    // 4. Config toggles: desktop=false, sound=false -> no notification sent
+    notifyCalls.length = 0;
+    counter = 0;
+    await store.updateConfig({ raceNotifyDesktop: false, raceNotifySound: false });
+    const job4 = await racerImmediate.start({ specs: ['L4'], count: 1, accountId: 'acct-n1', owner: 'n-owner' });
+    const snap4 = await waitDone(racerImmediate, job4.id);
+    assert.equal(snap4?.wonCount, 1);
+    assert.equal(notifyCalls.length, 0);
+    assert.equal(snap4?.backendSoundWonCount, undefined);
+
+    // 5. Zero-card timeout/stop -> never notifies even when enabled
+    notifyCalls.length = 0;
+    winMode = 'zero_card';
+    await store.updateConfig({ raceNotifyDesktop: true, raceNotifySound: true });
+    const job5 = await racerImmediate.start({
+      specs: ['L4'],
+      count: 1,
+      accountId: 'acct-n1',
+      maxDurationMs: 40,
+      owner: 'n-owner',
+    });
+    const snap5 = await waitDone(racerImmediate, job5.id);
+    assert.equal(snap5?.status, 'failed');
+    assert.equal(snap5?.wonCount, 0);
+    assert.equal(notifyCalls.length, 0);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

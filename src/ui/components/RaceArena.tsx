@@ -19,6 +19,12 @@ interface RaceArenaProps {
   races: ActiveRaceState[];
   expanded: boolean;
   busy?: boolean;
+  notifyDesktop?: boolean;
+  notifySound?: boolean;
+  notifyTesting?: boolean;
+  onToggleNotifyDesktop?: (enabled: boolean) => void;
+  onToggleNotifySound?: (enabled: boolean) => void;
+  onTestNotify?: () => void;
   onClose: () => void;
   onStartRace: (input: StartRaceInput) => void;
   onStopRace: (raceId: string) => void;
@@ -135,6 +141,12 @@ export const RaceArena: React.FC<RaceArenaProps> = ({
   races,
   expanded,
   busy = false,
+  notifyDesktop = true,
+  notifySound = true,
+  notifyTesting = false,
+  onToggleNotifyDesktop,
+  onToggleNotifySound,
+  onTestNotify,
   onClose,
   onStartRace,
   onStopRace,
@@ -383,16 +395,48 @@ export const RaceArena: React.FC<RaceArenaProps> = ({
 
               <div className="race-live-actions">
                 {isItemRunning ? (
-                  <button
-                    type="button"
-                    className="btn btn-danger"
-                    disabled={raceItem.status === 'cleaning'}
-                    onClick={() => onStopRace(raceItem.id)}
-                  >
-                    {raceItem.status === 'cleaning'
-                      ? pick('清尾中…', 'Cleaning…')
-                      : pick('■ 停抢', '■ Stop')}
-                  </button>
+                  <>
+                    {onToggleNotifySound && (
+                      <button
+                        type="button"
+                        className={`race-notify-pill compact ${notifySound ? 'active' : 'muted'}`}
+                        aria-pressed={notifySound}
+                        title={
+                          notifySound
+                            ? pick('提示音已开启（点击静音）', 'Sound alert ON (click to mute)')
+                            : pick('提示音已静音（点击开启）', 'Sound alert muted (click to unmute)')
+                        }
+                        onClick={() => onToggleNotifySound(!notifySound)}
+                      >
+                        {notifySound ? '🔊' : '🔇'}
+                      </button>
+                    )}
+                    {onToggleNotifyDesktop && (
+                      <button
+                        type="button"
+                        className={`race-notify-pill compact ${notifyDesktop ? 'active' : 'muted'}`}
+                        aria-pressed={notifyDesktop}
+                        title={
+                          notifyDesktop
+                            ? pick('桌面弹窗已开启（点击免打扰）', 'Desktop popup ON (click to silence)')
+                            : pick('桌面弹窗已免打扰（点击开启）', 'Desktop popup silenced (click to enable)')
+                        }
+                        onClick={() => onToggleNotifyDesktop(!notifyDesktop)}
+                      >
+                        {notifyDesktop ? '🔔' : '🔕'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-danger"
+                      disabled={raceItem.status === 'cleaning'}
+                      onClick={() => onStopRace(raceItem.id)}
+                    >
+                      {raceItem.status === 'cleaning'
+                        ? pick('清尾中…', 'Cleaning…')
+                        : pick('■ 停抢', '■ Stop')}
+                    </button>
+                  </>
                 ) : (
                   <>
                     {(raceItem.status === 'stopped' || raceItem.status === 'failed') && (
@@ -470,6 +514,47 @@ export const RaceArena: React.FC<RaceArenaProps> = ({
             </span>
           </div>
           <div className="quick-preset-row">
+            {onToggleNotifySound && (
+              <button
+                type="button"
+                className={`race-notify-pill ${notifySound ? 'active' : 'muted'}`}
+                aria-pressed={notifySound}
+                title={
+                  notifySound
+                    ? pick('抢到卡时播放提示音（点击静音）', 'Play sound chime when a GPU is won (click to mute)')
+                    : pick('抢卡提示音已静音（点击开启）', 'Sound chime muted (click to unmute)')
+                }
+                onClick={() => onToggleNotifySound(!notifySound)}
+              >
+                {notifySound ? pick('🔊 提示音', '🔊 Sound') : pick('🔇 静音', '🔇 Muted')}
+              </button>
+            )}
+            {onToggleNotifyDesktop && (
+              <button
+                type="button"
+                className={`race-notify-pill ${notifyDesktop ? 'active' : 'muted'}`}
+                aria-pressed={notifyDesktop}
+                title={
+                  notifyDesktop
+                    ? pick('抢到卡时弹出系统桌面通知（点击免打扰）', 'Show desktop notification when a GPU is won (click to silence)')
+                    : pick('抢卡桌面弹窗已关闭（点击开启）', 'Desktop notification silenced (click to enable)')
+                }
+                onClick={() => onToggleNotifyDesktop(!notifyDesktop)}
+              >
+                {notifyDesktop ? pick('🔔 弹窗', '🔔 Popup') : pick('🔕 免打扰', '🔕 Silent')}
+              </button>
+            )}
+            {onTestNotify && (
+              <button
+                type="button"
+                className="race-notify-btn"
+                disabled={notifyTesting}
+                title={pick('试听提示音与系统桌面弹窗', 'Test win sound and desktop popup')}
+                onClick={onTestNotify}
+              >
+                {notifyTesting ? pick('测试中…', 'Testing…') : pick('试听', 'Test')}
+              </button>
+            )}
             {QUICK_PRESETS.map((preset) => {
               const matched = sameSpecSet(selectedSpecs, preset.specs);
               return (

@@ -308,6 +308,12 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
     config.persistentKeepAlive ?? true
   );
   const [kernelKeepAlive, setKernelKeepAlive] = useState<boolean>(config.kernelKeepAlive ?? true);
+  const [raceNotifyDesktop, setRaceNotifyDesktop] = useState<boolean>(
+    config.raceNotifyDesktop ?? true
+  );
+  const [raceNotifySound, setRaceNotifySound] = useState<boolean>(
+    config.raceNotifySound ?? true
+  );
   const wasOpenRef = useRef(false);
 
   useEffect(() => {
@@ -349,6 +355,8 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
       setDefaultKeepAlive(config.defaultKeepAlive ?? true);
       setPersistentKeepAlive(config.persistentKeepAlive ?? true);
       setKernelKeepAlive(config.kernelKeepAlive ?? true);
+      setRaceNotifyDesktop(config.raceNotifyDesktop ?? true);
+      setRaceNotifySound(config.raceNotifySound ?? true);
       const nextDrafts: Record<string, string> = {};
       for (const a of accounts) {
         nextDrafts[a.id] = a.note || '';
@@ -972,6 +980,8 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
       defaultKeepAlive,
       persistentKeepAlive,
       kernelKeepAlive,
+      raceNotifyDesktop,
+      raceNotifySound,
     };
 
     if (!mcpClient.isHostConnected()) {
@@ -996,6 +1006,8 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
         defaultKeepAlive: next.defaultKeepAlive,
         persistentKeepAlive: next.persistentKeepAlive,
         kernelKeepAlive: next.kernelKeepAlive,
+        raceNotifyDesktop: next.raceNotifyDesktop,
+        raceNotifySound: next.raceNotifySound,
       });
       onConfigUpdated(res.config);
       onAccountAdded(pick('配置已保存并立即生效', 'Settings saved and applied'));
@@ -1937,6 +1949,60 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
                 {pick(
                   '仅对正在跑后台任务的 in_use 卡每 3 分钟刷新一次伴生 shell 内核活跃度；连续 3 次检测到真正空转后自动停跳以防空烧。',
                   'Refreshes companion shell-kernel activity every 3m for active in_use workloads; pauses automatically after 3 consecutive idle probes so idle VMs still trigger watchdog/reclaim.'
+                )}
+              </span>
+            </div>
+
+            <div className="field" style={{ gap: 6 }}>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={raceNotifyDesktop}
+                className="switch"
+                style={{ justifyContent: 'flex-start' }}
+                onClick={() => setRaceNotifyDesktop((v) => !v)}
+              >
+                <span className={`switch-track ${raceNotifyDesktop ? 'on' : ''}`}>
+                  <span className="switch-thumb" />
+                </span>
+                <span>
+                  {pick(
+                    '并发抢卡成功时发送系统桌面通知弹窗',
+                    'Show system desktop popup when a GPU race wins'
+                  )}
+                </span>
+              </button>
+              <span className="field-hint">
+                {pick(
+                  '在抢到目标显卡并完成锁定后，通过系统原生通知气泡提醒（面板后台运行或折叠时也能收到）。',
+                  'Dispatches a native OS notification toast as soon as a GPU is won and locked, even when the panel is minimized or in the background.'
+                )}
+              </span>
+            </div>
+
+            <div className="field" style={{ gap: 6 }}>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={raceNotifySound}
+                className="switch"
+                style={{ justifyContent: 'flex-start' }}
+                onClick={() => setRaceNotifySound((v) => !v)}
+              >
+                <span className={`switch-track ${raceNotifySound ? 'on' : ''}`}>
+                  <span className="switch-thumb" />
+                </span>
+                <span>
+                  {pick(
+                    '并发抢卡成功时播放提示音',
+                    'Play audio chime when a GPU race wins'
+                  )}
+                </span>
+              </button>
+              <span className="field-hint">
+                {pick(
+                  '优先由本地系统音频播放提醒音效；若系统音频不可用，则由面板 Web Audio 合成清脆双音和弦作为兜底。',
+                  'Plays a native system sound alert first and falls back to a crisp Web Audio two-tone chime inside the panel when needed.'
                 )}
               </span>
             </div>

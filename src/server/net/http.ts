@@ -128,6 +128,7 @@ export interface HttpOptions {
   proxyConfig: ProxyRoutingConfig;
   accountId?: string;
   allowFailover?: boolean;
+  recordTimeoutAsNodeFailure?: boolean;
   /** Optional proxy pool override (defaults to globalProxyPool; useful for isolated tests). */
   proxyPool?: ProxyPoolManager;
   /** Optional fetch implementation override (defaults to undici fetch; useful for isolated tests). */
@@ -281,8 +282,9 @@ export async function httpRequest(url: string, opts: HttpOptions): Promise<HttpR
 
       const retryable = isRetryableNetworkError(err);
       const proxyAuth = isProxyAuthError(err);
+      const skipTimeoutNodeFailure = localTimedOut && opts.recordTimeoutAsNodeFailure === false;
 
-      if (selected && (retryable || proxyAuth)) {
+      if (selected && (retryable || proxyAuth) && !skipTimeoutNodeFailure) {
         // Solo-proxy request timeout must NOT recycle the ProxyAgent and break unrelated concurrent requests
         pool.recordFailure(selected.node.id, formatReadableNetworkError(err), false, {
           poolSize,

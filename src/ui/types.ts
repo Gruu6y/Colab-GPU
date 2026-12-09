@@ -52,6 +52,8 @@ export interface PluginConfig {
   defaultKeepAlive?: boolean;
   persistentKeepAlive?: boolean;
   kernelKeepAlive?: boolean;
+  raceNotifyDesktop?: boolean;
+  raceNotifySound?: boolean;
   defaultStrategy: GpuStrategy;
   defaultUrgency: TaskUrgency;
 }
@@ -341,6 +343,7 @@ export interface ActiveRaceState {
   tierLabel: string;
   targetCount: number;
   wonCount: number;
+  backendSoundWonCount?: number;
   wonCards: WonCardSummary[];
   startedAt: string;
   updatedAt?: string;

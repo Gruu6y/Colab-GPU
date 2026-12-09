@@ -8,6 +8,7 @@ import { ColabApiClient } from './colab/api.js';
 import { AuthManager } from './colab/auth.js';
 import { KeepAliveManager } from './colab/keepalive.js';
 import { ensureKeepAliveDaemon } from './colab/keepalive-daemon.js';
+import { createRaceNotifier } from './colab/notifier.js';
 import { RaceManager } from './colab/racer.js';
 import { RuntimeExecutor } from './colab/runtime-exec.js';
 import { globalProxyPool } from './net/proxy-pool.js';
@@ -96,8 +97,10 @@ async function main(): Promise<void> {
   });
   const executor = new RuntimeExecutor(store, api, keepAlive);
   keepAlive.setKernelBridge(executor);
+  const notifier = createRaceNotifier();
   const racer = new RaceManager(store, api, cache, {
     keepAlive,
+    notifier,
     autoMountDriveFn: async (card) => {
       await executor.trySilentAutoMountDrive(card.endpoint);
     },
@@ -194,7 +197,8 @@ async function main(): Promise<void> {
     SERVER_BOOT_BUILD_ID,
     updater,
     keepAlive,
-    executor
+    executor,
+    notifier
   );
 
   keepAlive.start();

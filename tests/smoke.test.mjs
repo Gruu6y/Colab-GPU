@@ -67,7 +67,7 @@ class StdioMcpClient {
 test('MCP stdio server initializes, serves ui:// resource, and enforces visibility metadata', async () => {
   const tempDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-test-'));
   const proc = spawn(process.execPath, [serverEntry], {
-    env: { ...process.env, AGY_COLAB_DATA_DIR: tempDataDir },
+    env: { ...process.env, AGY_COLAB_DATA_DIR: tempDataDir, AGY_COLAB_DISABLE_OS_NOTIFY: '1' },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
 
@@ -205,7 +205,14 @@ test('MCP stdio server initializes, serves ui:// resource, and enforces visibili
     const colabTools = toolsRes.tools.filter((t) => t.name.startsWith('colab_'));
     const appTools = toolsRes.tools.filter((t) => t.name.startsWith('app_'));
     assert.equal(colabTools.length, 18, `Expected 18 colab_* tools, got ${colabTools.length}`);
-    assert.equal(appTools.length, 32, `Expected 32 app_* tools, got ${appTools.length}`);
+    assert.equal(appTools.length, 33, `Expected 33 app_* tools, got ${appTools.length}`);
+
+    // Verify app_test_race_notify stays app-only and no colab_* tool exposes notify test/config
+    assert.ok(byName.app_test_race_notify, 'app_test_race_notify must exist');
+    assert.deepEqual(byName.app_test_race_notify._meta?.ui?.visibility, ['app']);
+    for (const tool of colabTools) {
+      assert.ok(!/notify/i.test(tool.name), `Model-visible tool ${tool.name} must not expose notify test/config`);
+    }
 
     const resRead = await client.request('resources/read', { uri: 'ui://agy-colab/panel.html' });
     assert.equal(resRead.contents[0].mimeType, 'text/html;profile=mcp-app');
@@ -331,19 +338,23 @@ test('MCP stdio server initializes, serves ui:// resource, and enforces visibili
     assert.ok(!serialized.includes('refresh_token'));
     assert.ok(!serialized.includes('client_secret'));
 
-    // Verify app_set_config persists defaultKeepAlive, persistentKeepAlive, and kernelKeepAlive toggles
+    // Verify app_set_config persists defaultKeepAlive, persistentKeepAlive, kernelKeepAlive, and raceNotify* toggles
     const disableDefaultRes = await client.request('tools/call', {
       name: 'app_set_config',
       arguments: {
         defaultKeepAlive: false,
         persistentKeepAlive: false,
         kernelKeepAlive: false,
+        raceNotifyDesktop: false,
+        raceNotifySound: false,
       },
     });
     assert.ok(!disableDefaultRes.isError);
     assert.equal(disableDefaultRes.structuredContent.config.defaultKeepAlive, false);
     assert.equal(disableDefaultRes.structuredContent.config.persistentKeepAlive, false);
     assert.equal(disableDefaultRes.structuredContent.config.kernelKeepAlive, false);
+    assert.equal(disableDefaultRes.structuredContent.config.raceNotifyDesktop, false);
+    assert.equal(disableDefaultRes.structuredContent.config.raceNotifySound, false);
 
     const enableDefaultRes = await client.request('tools/call', {
       name: 'app_set_config',
@@ -351,12 +362,26 @@ test('MCP stdio server initializes, serves ui:// resource, and enforces visibili
         defaultKeepAlive: true,
         persistentKeepAlive: true,
         kernelKeepAlive: true,
+        raceNotifyDesktop: true,
+        raceNotifySound: true,
       },
     });
     assert.ok(!enableDefaultRes.isError);
     assert.equal(enableDefaultRes.structuredContent.config.defaultKeepAlive, true);
     assert.equal(enableDefaultRes.structuredContent.config.persistentKeepAlive, true);
     assert.equal(enableDefaultRes.structuredContent.config.kernelKeepAlive, true);
+    assert.equal(enableDefaultRes.structuredContent.config.raceNotifyDesktop, true);
+    assert.equal(enableDefaultRes.structuredContent.config.raceNotifySound, true);
+
+    // Verify app_test_race_notify executes cleanly under AGY_COLAB_DISABLE_OS_NOTIFY=1
+    const notifyTestRes = await client.request('tools/call', {
+      name: 'app_test_race_notify',
+      arguments: { locale: 'en' },
+    });
+    assert.ok(!notifyTestRes.isError);
+    assert.equal(notifyTestRes.structuredContent.desktopSent, false);
+    assert.equal(notifyTestRes.structuredContent.soundPlayed, false);
+    assert.equal(notifyTestRes.structuredContent.platform, process.platform);
 
     // Verify app_set_keepalive toggles per-endpoint keepalive and persists to leases.json
     const setKaRes = await client.request('tools/call', {
