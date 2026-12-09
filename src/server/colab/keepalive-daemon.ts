@@ -82,6 +82,12 @@ function parseIsoMs(raw: string | null | undefined): number | null {
   return Number.isFinite(ms) ? ms : null;
 }
 
+const SPAWN_PLACEHOLDER_PREFIX = 'spawning-';
+
+function isSpawnPlaceholder(daemon: PersistedKeepAliveDaemonInfo | null | undefined, pid: number): boolean {
+  return Boolean(daemon && daemon.pid === pid && daemon.instanceId.startsWith(`${SPAWN_PLACEHOLDER_PREFIX}${pid}-`));
+}
+
 function isStopRequestedAfterStart(state: PersistedKeepAliveState, daemon: PersistedKeepAliveDaemonInfo | null): boolean {
   const stopMs = parseIsoMs(state.stopRequestedAt);
   if (stopMs === null) return false;
@@ -287,22 +293,29 @@ export async function ensureKeepAliveDaemon(options: {
       }
 
       const nowIso = new Date(nowFn()).toISOString();
-      await store.mutateKeepAliveState((current) => ({
-        next: {
-          ...current,
-          stopRequestedAt: null,
-          daemon: {
-            pid,
-            instanceId: `spawning-${pid}-${crypto.randomBytes(4).toString('hex')}`,
-            startedAt: nowIso,
+      await store.mutateKeepAliveState((current) => {
+        // The detached child may already have claimed the slot (slow parent / fast child boot).
+        // Never overwrite its real instanceId with a placeholder, or it would exit as `superseded`.
+        if (current.daemon?.pid === pid && !isSpawnPlaceholder(current.daemon, pid)) {
+          return { next: current, result: undefined };
+        }
+        return {
+          next: {
+            ...current,
+            stopRequestedAt: null,
+            daemon: {
+              pid,
+              instanceId: `${SPAWN_PLACEHOLDER_PREFIX}${pid}-${crypto.randomBytes(4).toString('hex')}`,
+              startedAt: nowIso,
+              updatedAt: nowIso,
+              ...(options.pluginVersion ? { pluginVersion: options.pluginVersion } : {}),
+              platform: process.platform,
+            },
             updatedAt: nowIso,
-            ...(options.pluginVersion ? { pluginVersion: options.pluginVersion } : {}),
-            platform: process.platform,
           },
-          updatedAt: nowIso,
-        },
-        result: undefined,
-      }));
+          result: undefined,
+        };
+      });
 
       return {
         started: true,
@@ -652,7 +665,11 @@ export async function runKeepAliveDaemonLoop(
       }
 
       const preState = await store.readKeepAliveState();
-      if (preState.daemon && preState.daemon.instanceId !== instanceId) {
+      if (
+        preState.daemon &&
+        preState.daemon.instanceId !== instanceId &&
+        !isSpawnPlaceholder(preState.daemon, process.pid)
+      ) {
         exitReason = 'superseded';
         break;
       }
@@ -681,7 +698,11 @@ export async function runKeepAliveDaemonLoop(
       const updatedIso = new Date(nowFn()).toISOString();
       await keepAlive.persistStateToStore({ pruneUntracked: true });
       await store.mutateKeepAliveState((current) => {
-        if (current.daemon && current.daemon.instanceId !== instanceId) {
+        if (
+          current.daemon &&
+          current.daemon.instanceId !== instanceId &&
+          !isSpawnPlaceholder(current.daemon, process.pid)
+        ) {
           return { next: current, result: undefined };
         }
         return {
@@ -735,7 +756,7 @@ export async function runKeepAliveDaemonLoop(
     if (fs.existsSync(store.dataDir) && fs.existsSync(store.configPath)) {
       await store
         .mutateKeepAliveState((current) => {
-          if (current.daemon?.instanceId !== instanceId) {
+          if (current.daemon?.instanceId !== instanceId && !isSpawnPlaceholder(current.daemon, process.pid)) {
             return { next: current, result: undefined };
           }
           return {

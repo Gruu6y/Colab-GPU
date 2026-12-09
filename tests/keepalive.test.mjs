@@ -1562,3 +1562,57 @@ test('RuntimeExecutor.inspectRuntimeForKeepAlive and runShellKeepAlive execute n
   assert.ok(execCodes[0].includes('agy-colab keepalive noop'));
   assert.ok(execCodes[1].includes('agy_keepalive_probe'));
 });
+
+test('ensureKeepAliveDaemon never overwrites a detached child that already claimed the slot (spawn placeholder race)', async (t) => {
+  const { keepAliveDaemonMod, storeMod } = await loadModules();
+  const { ensureKeepAliveDaemon } = keepAliveDaemonMod;
+
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-ka-race-'));
+  t.after(() => fs.rmSync(tmpData, { recursive: true, force: true }));
+  const store = new storeMod.PluginStore(tmpData);
+  await store.ensureInitialized();
+  await store.updateConfig({ proxyEnabled: false, persistentKeepAlive: true });
+
+  const fakePid = 424242;
+  const fakeScript = path.join(tmpData, 'colab-run.mjs');
+  fs.writeFileSync(fakeScript, '// placeholder');
+
+  // Fake spawn: the "child" boots fast and claims the slot with its real instanceId
+  // before the parent records its spawning placeholder.
+  const spawnFn = () => {
+    const child = { pid: fakePid, unref() {} };
+    return child;
+  };
+  const claimedAt = new Date().toISOString();
+  const res = await ensureKeepAliveDaemon({
+    store,
+    colabRunScriptPath: fakeScript,
+    isPidAliveFn: () => false,
+    spawnFn: (...args) => {
+      const child = spawnFn(...args);
+      // Simulate the child's atomic claim landing first (queued ahead of the parent write).
+      void store.mutateKeepAliveState((current) => ({
+        next: {
+          ...current,
+          stopRequestedAt: null,
+          daemon: {
+            pid: fakePid,
+            instanceId: 'real-child-instance',
+            startedAt: claimedAt,
+            updatedAt: claimedAt,
+            platform: process.platform,
+          },
+          updatedAt: claimedAt,
+        },
+        result: undefined,
+      }));
+      return child;
+    },
+  });
+  assert.equal(res.started, true);
+  assert.equal(res.pid, fakePid);
+
+  const state = await store.readKeepAliveState();
+  assert.equal(state.daemon?.pid, fakePid);
+  assert.equal(state.daemon?.instanceId, 'real-child-instance');
+});
