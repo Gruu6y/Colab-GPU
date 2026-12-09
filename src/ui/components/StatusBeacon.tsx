@@ -1,5 +1,6 @@
 import React from 'react';
 import { useI18n } from '../lib/i18n';
+import { mcpClient } from '../lib/mcp-client';
 import type {
   ActiveRaceState,
   AppPage,
@@ -102,6 +103,7 @@ export const StatusBeacon = React.memo(function StatusBeacon({
   onEmergencyStopAlert,
 }: StatusBeaconProps) {
   const { isEn, toggleLocale, pick } = useI18n();
+  const isLoopbackConsole = mcpClient.isLoopbackConsole();
   const hasCritical = alerts.some((a) => a.severity === 'critical');
   const effectiveRaces = races ?? (race ? [race] : []);
   const runningRaces = effectiveRaces.filter(
@@ -303,10 +305,17 @@ export const StatusBeacon = React.memo(function StatusBeacon({
               type="button"
               className="update-pill applied tabular"
               onClick={onOpenUpdateTab || onOpenSettings}
-              title={pick(
-                `已下载并安装 v${updateInfo.appliedVersion}，请在 Plugins Manager 关闭再开启 agy-colab 生效`,
-                `Installed v${updateInfo.appliedVersion} on disk. Toggle agy-colab off/on in Plugins Manager to activate.`
-              )}
+              title={
+                isLoopbackConsole
+                  ? pick(
+                      `已下载并安装 v${updateInfo.appliedVersion}，重启当前宿主（Codex / DSH）MCP 会话并刷新此页面生效`,
+                      `Installed v${updateInfo.appliedVersion} on disk. Restart your MCP host session (Codex / DSH) and refresh this page to activate.`
+                    )
+                  : pick(
+                      `已下载并安装 v${updateInfo.appliedVersion}，请在 Plugins Manager 关闭再开启 agy-colab 生效`,
+                      `Installed v${updateInfo.appliedVersion} on disk. Toggle agy-colab off/on in Plugins Manager to activate.`
+                    )
+              }
             >
               {isEn
                 ? `✓ v${updateInfo.appliedVersion} · Reload`
@@ -328,10 +337,17 @@ export const StatusBeacon = React.memo(function StatusBeacon({
             backendStale && (
               <span
                 className="badge run"
-                title={pick(
-                  '插件前端已更新，但后台 MCP 进程仍为旧版；请在 Plugins Manager 关闭再开启 agy-colab（或重载窗口）以启用最新能力',
-                  'UI bundle updated on disk while host MCP server process is older. Toggle agy-colab off/on in Plugins Manager to reload.'
-                )}
+                title={
+                  isLoopbackConsole
+                    ? pick(
+                        '插件前端已更新，但后台 MCP 进程仍为旧版；请重启当前宿主（Codex / DSH）MCP 会话并刷新此页面以启用最新能力',
+                        'UI bundle updated on disk while host MCP server process is older. Restart your MCP host session (Codex / DSH) and refresh this page to activate.'
+                      )
+                    : pick(
+                        '插件前端已更新，但后台 MCP 进程仍为旧版；请在 Plugins Manager 关闭再开启 agy-colab（或重载窗口）以启用最新能力',
+                        'UI bundle updated on disk while host MCP server process is older. Toggle agy-colab off/on in Plugins Manager to reload.'
+                      )
+                }
               >
                 {pick('后端待重载', 'Reload Needed')}
               </span>

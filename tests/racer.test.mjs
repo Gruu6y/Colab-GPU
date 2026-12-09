@@ -1542,7 +1542,13 @@ test('Built dist/server.mjs exposes app_race_* (app-only) and colab_race_* (mode
   try {
     await request('initialize', {
       protocolVersion: '2025-03-26',
-      capabilities: {},
+      capabilities: {
+        extensions: {
+          'io.modelcontextprotocol/ui': {
+            mimeTypes: ['text/html;profile=mcp-app'],
+          },
+        },
+      },
       clientInfo: { name: 'racer-mcp-test', version: '1.0.0' },
     });
     proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} }) + '\n');

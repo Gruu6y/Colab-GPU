@@ -1,22 +1,21 @@
 # Colab GPU Roadmap & Host Harness Matrix / 路线图与宿主兼容矩阵
 
-> **Current Release**: 🟢 **`v1.0.0` (Stable)** — Production baseline for multi-account Colab GPU racing, multi-exit proxy routing, idle-burn protection, and Agent Task Pool collaboration.
+> **Current Release**: 🟢 **`v1.3.4` (Stable)** — Production multi-account Colab GPU racer with native runtime execution & Google Drive mount, Zero-Leak Model Hub, detached keep-alive daemon, 0-token Auto-ETA, and universal multi-harness MCP support (`ui://` Sidecar + `127.0.0.1` Web Console).
 
 ---
 
 ## 1. Host Harness Support Matrix / 宿主 Harness 支持状态
 
-This plugin currently supports **Google Antigravity** first as its reference MCP App harness.
-**Whenever a user opens an Issue requesting another coding harness or MCP host**, support for that harness will be prioritized and added right away!
+Colab GPU natively ships an interactive `ui://` Sidecar for **Google Antigravity**, provides one-command single-source `--harness` registration for **OpenAI Codex** ([#26](https://github.com/Gruu6y/Colab-GPU/issues/26)) and **DeepSeek Harness** ([#27](https://github.com/Gruu6y/Colab-GPU/issues/27)), and works out-of-the-box with **any standard MCP client** via capability-negotiated stdio tools (`18` `colab_*` tools, zero `app_*` context bloat) and the authenticated `127.0.0.1` Web Console. Need a dedicated one-command `--harness` installer preset? Open an Issue and we will add it promptly!
 
-本插件当前**暂时只支持 Google Antigravity**；**只要有用户提出 Issue 要求适配其他 Harness**，就会立刻跟进增加对应支持！
+本插件原生提供 **Google Antigravity** `ui://` Sidecar 面板，已支持一键单源 `--harness` 注册至 **OpenAI Codex**（[#26](https://github.com/Gruu6y/Colab-GPU/issues/26)）与 **DeepSeek Harness**（[#27](https://github.com/Gruu6y/Colab-GPU/issues/27)），并可通过协议能力协商与 `127.0.0.1` Web 控制台**零代码改动兼容任意标准 MCP 客户端**；如需为其他宿主增加一键 `--harness` 预设，欢迎提 Issue 跟进！
 
-| Host Harness / MCP Client | Status | Capabilities Supported | How to Request |
+| Host Harness / MCP Client | Status | Capabilities Supported | Preset / Request |
 | :--- | :--- | :--- | :--- |
-| **Google Antigravity** | ✅ **Supported (`v1.0.0`)** | Full MCP Stdio + Interactive Sidecar MCP App (`ui://`) + `colab-agent-workflow` Skill + one-command installer | Built-in |
-| **Claude Code** | 🙋 **On-Demand** | Standard MCP Stdio (`colab_*` tools + `SKILL.md`); optional local web UI bridge | [Request via Issue](https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml) |
-| **Cursor / Windsurf / Cline / Zed** | 🙋 **On-Demand** | MCP Stdio toolset + host rules/skill export + optional localhost dashboard | [Request via Issue](https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml) |
-| **OpenAI Codex CLI / Custom MCP Hosts** | 🙋 **On-Demand** | Portable MCP Stdio bundle + tailored instructions/wrappers | [Request via Issue](https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml) |
+| **Google Antigravity** | ✅ **Native (`v1.0.0+`)** | Full MCP Stdio + Interactive Sidecar MCP App (`ui://`) + `colab-agent-workflow` Skill + one-command installer | Built-in (`--harness agy` / default) |
+| **OpenAI Codex (App & CLI)** | ✅ **Supported (`--harness codex`, [#26](https://github.com/Gruu6y/Colab-GPU/issues/26))** | Single-source managed `~/.codex/config.toml` (`tool_timeout_sec = 330`, `env_vars`), symlinked `colab-agent-workflow` Skill, capability-gated `colab_*` tools, and `127.0.0.1` Web Console | Built-in (`--harness codex`) |
+| **DeepSeek Harness (DSH)** | ✅ **Supported (`--harness dsh`, [#27](https://github.com/Gruu6y/Colab-GPU/issues/27))** | Single-source managed `~/.dsh/profiles/*/cordis.patch.yml` (`toolCallTimeoutMs: 330000`), symlinked `colab-agent-workflow` Skill, capability-gated `colab_*` tools, and `127.0.0.1` Web Console | Built-in (`--harness dsh`) |
+| **Claude Code / Cursor / Windsurf / Gemini CLI / Cline / Zed / Any MCP Host** | ✅ **Universal MCP Compatible** | Works out-of-the-box with zero code changes via stdio registration of `dist/server.mjs` + `127.0.0.1` Web Console (`colab_open_panel` / `colab-run.mjs ui`); dedicated `--harness` installer presets available on request via Issue | [Request `--harness` Preset](https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml) |
 
 ---
 
@@ -35,12 +34,16 @@ This plugin currently supports **Google Antigravity** first as its reference MCP
 
 ---
 
-## 3. Planned Post-`1.0.0` Milestones
+## 3. Milestones / 里程碑
 
-- **`v1.0.x` Patch Line**:
-  - Immediate harness adapters triggered by user Issues (`harness_request.yml`).
+- **`v1.1` – `v1.3.4+` (✅ Shipped / 已交付)**:
+  - Native Jupyter WebSocket/HTTP execution (`colab_exec`, `colab_exec_logs`, `colab_files`, `colab_kernel`, `colab-run.mjs`) and native `/content/drive` Google Drive mounting (`colab_mount_drive` + silent auto-mount).
+  - Zero-Leak `🤗 Model Hub` credential vault (`0600` `hub-secrets.json`, online `whoami-v2` verification, silent runtime injection).
+  - Detached singleton keep-alive daemon (`colab-run keepalive --daemon`) with idle-guarded kernel pulses and automatic `proxyToken` renewal.
+  - Local 0-LLM-token Auto-ETA calibrated from `tqdm` / Keras / `AGY_PROGRESS` logs, step timings, progress rate, and per-agent history.
+  - Universal MCP capability bridge (`io.modelcontextprotocol/ui` auto-negotiation keeping all `33` `app_*` tools out of standard MCP hosts' context), authenticated single-instance `127.0.0.1` Web Console (`colab_open_panel` / `colab-run.mjs ui`), and single-source `--harness codex|dsh|all` / `--uninstall-harness` installer ([#26](https://github.com/Gruu6y/Colab-GPU/issues/26), [#27](https://github.com/Gruu6y/Colab-GPU/issues/27)).
+- **Upcoming / 后续规划**:
+  - Dedicated one-command `--harness` installer presets for additional MCP hosts on demand via [`harness_request.yml`](https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml).
   - Colab API / runtime telemetry refinements as Google updates runtime endpoints.
-- **`v1.1.0` Next Feature Cycle**:
-  - Multi-harness packaging profiles (`--harness` target flag in `scripts/install-plugin.mjs` + optional standalone `127.0.0.1` web UI fallback for MCP hosts without `ext-apps` Sidecar support).
   - Optional Task Pool Phase 2 controls (pause/cancel coordination webhooks and richer step timing analytics).
   - Per-account proxy pool latency Sparkline & automated cooldown diagnostics.

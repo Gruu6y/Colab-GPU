@@ -32,7 +32,7 @@
 
 </div>
 
-> **免责声明与宿主范围**：独立开源项目（`GPL-3.0-only`），**与 Google LLC 无任何隶属或官方背书关系**。当前优先支持 **Google Antigravity** —— 需要适配 Claude Code、Cursor、Codex、Windsurf、Cline 或 Zed？**[提交 Harness 需求 Issue](https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml)** 即刻跟进支持！
+> **免责声明与宿主范围**：独立开源项目（`GPL-3.0-only`），**与 Google LLC 无任何隶属或官方背书关系**。原生支持 **Google Antigravity**（`ui://` Sidecar），提供 **Codex** 与 **DeepSeek Harness** 一键单源 `--harness` 注册，并**零代码改动兼容 Claude Code、Cursor、Windsurf、Gemini CLI、Cline、Zed 等任意标准 MCP 客户端** —— 如需为其他宿主增加一键 `--harness` 预设，欢迎**[提交 Harness 预设需求 Issue](https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml)**！
 
 ---
 
@@ -86,9 +86,9 @@
   <img src="./images/architecture-zh.png" width="100%" alt="Colab GPU v1.3.4 双可见性 MCP 架构图" />
 </p>
 
-**严格的双可见性权限隔离（`18` 个模型可见工具 vs. `32` 个仅面板可见工具）**：
+**严格的双可见性权限隔离（`18` 个模型可见工具 vs. `33` 个仅面板可见工具）**：
 - **模型可见（`colab_*`，18 个）**：`colab_open_panel`、`colab_status`、`colab_discover_ready_cards`、`colab_claim_card`、`colab_refresh_card_token`、`colab_release_card`、`colab_race_start`、`colab_race_status`、`colab_race_stop`、`colab_task_create`、`colab_task_update`、`colab_task_list`、`colab_task_remove`、`colab_exec`、`colab_exec_logs`、`colab_files`、`colab_kernel`、`colab_mount_drive`。
-- **仅前端 UI 可见（`app_*`，32 个，`visibility: ['app']`）**：完全不占用 LLM 上下文，涵盖 OAuth 授权、凭据冻结/删除、代理池测速、算力批次登记、保活开关、Drive 授权弹窗、`🤗 模型凭据` 保险库（`app_hub_*`）以及 SHA-256 校验自更新（`app_check_update` / `app_apply_update`）。
+- **仅前端 UI 可见（`app_*`，33 个，`visibility: ['app']`）**：在 MCP-App 宿主上通过 `visibility: ['app']` 隔离、在标准 MCP 宿主上通过能力协商默认隐藏，完全不占用 LLM 上下文，涵盖 OAuth 授权、凭据冻结/删除、代理池测速、算力批次登记、保活开关、Drive 授权弹窗、`🤗 模型凭据` 保险库（`app_hub_*`）以及 SHA-256 校验自更新（`app_check_update` / `app_apply_update`）。
 
 <details>
 <summary><strong>技术深潜（跨进程锁、常驻守护进程、零 Token ETA、安全边界）</strong></summary>
@@ -105,7 +105,7 @@
 
 ## 快速开始
 
-> **环境要求**：`Node.js >= 22.0.0`，目前配合 **Google Antigravity** 使用（[点此提交其他 Harness 适配需求](https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml)）。
+> **环境要求**：`Node.js >= 22.0.0`，原生支持 **Google Antigravity**（`ui://` Sidecar），一键 `--harness` 支持 **Codex** / **DeepSeek Harness**，并零代码改动兼容 **Claude Code / Cursor / Windsurf / Gemini CLI / Cline / Zed 等任意标准 MCP 客户端**（[点此提交一键 `--harness` 预设需求](https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml)）。
 
 ### 方式 A：下载便携发布包（推荐 · 免 `npm install`）
 
@@ -124,6 +124,53 @@
 git clone https://github.com/Gruu6y/Colab-GPU.git && cd Colab-GPU
 npm ci && npm run build && npm run install:plugin
 ```
+
+---
+
+## 多宿主支持（Codex、DeepSeek Harness 与任意标准 MCP 客户端）
+
+Colab GPU 采用**单源零冗余架构**：`~/.gemini/config/plugins/agy-colab` 始终作为唯一权威插件与 Skill 目录，**Codex**（`~/.codex/config.toml`）和 **DeepSeek Harness**（`~/.dsh/profiles/*/cordis.patch.yml`）仅写入托管 MCP 配置并创建指向该目录的 Skill 符号链接，**任意其他标准 MCP 客户端**也可零代码改动直接接入：
+
+- **Antigravity 零影响默认行为**：不传 `--harness` 时，`node scripts/install-plugin.mjs` 与 `node install-portable.mjs` **仅**安装到 Antigravity，完全不触碰 `~/.codex` 或 `~/.dsh`。
+- **单源一次升级、多宿主同步生效**：通过面板更新或 `update-plugin.mjs` 更新 `~/.gemini/config/plugins/agy-colab` 后，所有已注册宿主自动同步最新版本，无重复拷贝。
+- **协议能力协商与零上下文污染**：MCP `initialize` 握手时，未声明 `io.modelcontextprotocol/ui` 的标准 MCP 宿主只会收到 `18` 个 `colab_*` Agent 工具，全部 `33` 个 `app_*` 前端工具保持禁用不暴露于 `tools/list`，同时完全不影响 Antigravity 原生 `ui://` Sidecar。
+- **独立宿主本地 Web 控制台**：在非 MCP-App 宿主中调用 `colab_open_panel` 会自动打开本机 `127.0.0.1` 鉴权 Web 控制台；无头或 SSH 环境可运行 `node dist/colab-run.mjs ui` 并配合本地端口转发访问。
+
+```bash
+# 从源码仓库安装并注册多宿主（自动确保权威目录已安装）
+node scripts/install-plugin.mjs --harness all           # Antigravity + Codex + DeepSeek Harness
+node scripts/install-plugin.mjs --harness codex         # 仅注册 Codex（含权威目录安装）
+node scripts/install-plugin.mjs --harness dsh           # 仅注册 DeepSeek Harness（含权威目录安装）
+node scripts/install-plugin.mjs --uninstall-harness all # 清理 Codex/DSH 配置与 Skill 链接（保留插件与数据）
+
+# 从便携发布包安装并注册多宿主
+node install-portable.mjs --harness all
+
+# 手动启动本机 127.0.0.1 Web 控制台（支持 SSH 本地端口转发）
+node dist/colab-run.mjs ui
+```
+
+<details>
+<summary><strong>接入任意其他标准 MCP Agent（Claude Code、Cursor、Windsurf、Gemini CLI、Cline、Zed 等，零代码改动）</strong></summary>
+
+无需修改任何代码——先安装权威插件目录（`node install-portable.mjs` 或 `npm run install:plugin`），再在宿主的 MCP 配置文件中注册 `dist/server.mjs` 即可：
+
+```json
+{
+  "mcpServers": {
+    "agy-colab": {
+      "command": "node",
+      "args": ["/path/to/home/.gemini/config/plugins/agy-colab/dist/server.mjs"]
+    }
+  }
+}
+```
+
+- **工具超时建议**：若宿主支持配置 MCP 工具调用超时，建议设为 **`330s`（`330000 ms`）**，避免 `colab_race_start` 长轮询或 `colab_exec` 同步执行提前超时。
+- **可选 Skill 链接**：可将 `~/.gemini/config/plugins/agy-colab/skills/colab-agent-workflow` 符号链接（Windows 下可用目录联接 Junction）到宿主的 skills/rules 目录，启用零浪费协作规范。
+- **打开控制台**：让 Agent 调用 `colab_open_panel`，或在终端运行 `node ~/.gemini/config/plugins/agy-colab/dist/colab-run.mjs ui`，即可打开本机 `127.0.0.1` 鉴权 Web 控制台。
+
+</details>
 
 ---
 
@@ -158,7 +205,7 @@ npm run version:check    # 校验单版本 SSOT 在清单/代码/文档间一致
 npm run typecheck        # TypeScript 前后端类型校验
 npm run build            # 构建单文件 UI、server.mjs、task-ping.mjs 与 colab-run.mjs
 npm run test:gates       # 运行 5 项架构/安全/去演示/资产体积门禁
-npm test                 # 运行全部 13 套单元测试与 MCP Stdio 集成测试
+npm test                 # 运行全部 17 套单元测试与 MCP Stdio 集成测试
 npm run install:plugin   # 安装至本机 ~/.gemini/config/plugins/agy-colab
 npm run update:plugin    # SHA-256 校验自更新（支持 -- --check）
 npm run package:release  # 打出便携 .zip / .tar.gz 发布包及 SHA256SUMS.txt

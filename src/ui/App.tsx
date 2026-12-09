@@ -197,7 +197,10 @@ export const App: React.FC = () => {
   const isEnRef = useRef(isEn);
   isEnRef.current = isEn;
   const isEmbeddedHost = useMemo(() => mcpClient.isEmbedded(), []);
-  const [connectingHost, setConnectingHost] = useState<boolean>(isEmbeddedHost);
+  const isLoopbackConsole = useMemo(() => mcpClient.isLoopbackConsole(), []);
+  const [connectingHost, setConnectingHost] = useState<boolean>(
+    isEmbeddedHost || isLoopbackConsole
+  );
   const [hostConnectError, setHostConnectError] = useState<string | null>(null);
   const [reconnecting, setReconnecting] = useState<boolean>(false);
   const [hostConnected, setHostConnected] = useState(false);
@@ -264,6 +267,20 @@ export const App: React.FC = () => {
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
     toastTimer.current = window.setTimeout(() => setToast(null), 3600);
   }, []);
+
+  const getDisconnectedActionMsg = useCallback(
+    () =>
+      isLoopbackConsole
+        ? pick(
+            '本地控制台会话已断开，请通过 colab_open_panel 或终端运行 colab-run.mjs ui 重新打开',
+            'Local console disconnected — re-open via colab_open_panel or run colab-run.mjs ui'
+          )
+        : pick(
+            '尚未连接到 Antigravity 宿主，请先点击「重连宿主」',
+            'Host disconnected — click "Reconnect Host" first'
+          ),
+    [isLoopbackConsole, pick]
+  );
 
   useEffect(() => {
     const timers = keepAliveRefreshTimersRef.current;
@@ -430,9 +447,13 @@ export const App: React.FC = () => {
               pollBackoffRef.current = Math.min(3, pollBackoffRef.current + 1);
               setLastPollError(msg);
               setHostConnectError(
-                isEnRef.current
-                  ? `Host connected, but initial sync failed: ${msg}`
-                  : `已连接宿主，但首次拉取状态失败：${msg}`
+                mcpClient.isLoopbackConsole()
+                  ? isEnRef.current
+                    ? `Local Colab GPU Console connected, but initial sync failed: ${msg}`
+                    : `已连接本地 Colab GPU 控制台，但首次拉取状态失败：${msg}`
+                  : isEnRef.current
+                    ? `Host connected, but initial sync failed: ${msg}`
+                    : `已连接宿主，但首次拉取状态失败：${msg}`
               );
               setConnectingHost(false);
               showToast(isEnRef.current ? `Initial sync failed: ${msg}` : `初始化拉取失败: ${msg}`);
@@ -444,6 +465,13 @@ export const App: React.FC = () => {
                 (isEnRef.current
                   ? 'Timed out connecting to Antigravity host. Click "Reconnect Host" to retry.'
                   : '连接 Antigravity 宿主超时，请点击「重连宿主」重试')
+            );
+          } else if (mcpClient.isLoopbackConsole()) {
+            setHostConnectError(
+              connectError ||
+                (isEnRef.current
+                  ? 'Local console session expired or unauthorized. Re-open via colab_open_panel or run colab-run.mjs ui.'
+                  : '本地控制台会话未授权或已过期，请通过 colab_open_panel 或终端运行 colab-run.mjs ui 重新打开')
             );
           } else {
             setHostConnectError(null);
@@ -620,9 +648,13 @@ export const App: React.FC = () => {
       if (!mcpClient.isHostConnected()) {
         if (force) {
           showToast(
-            isEnRef.current
-              ? 'Not connected to Antigravity host; reconnect first.'
-              : '尚未连接到 Antigravity 宿主，请先重连宿主'
+            isLoopbackConsole
+              ? isEnRef.current
+                ? 'Local console session disconnected; re-open via colab_open_panel or run colab-run.mjs ui.'
+                : '本地控制台会话已断开，请通过 colab_open_panel 或终端运行 colab-run.mjs ui 重新打开'
+              : isEnRef.current
+                ? 'Not connected to Antigravity host; reconnect first.'
+                : '尚未连接到 Antigravity 宿主，请先重连宿主'
           );
         }
         return;
@@ -641,9 +673,13 @@ export const App: React.FC = () => {
             );
           } else if (res.restartRequired && res.appliedVersion) {
             showToast(
-              isEnRef.current
-                ? `v${res.appliedVersion} already installed — toggle agy-colab off/on to reload.`
-                : `已安装 v${res.appliedVersion}，请在 Plugins Manager 重载插件生效`
+              isLoopbackConsole
+                ? isEnRef.current
+                  ? `v${res.appliedVersion} already installed — restart your MCP host session (Codex / DSH) and refresh this page to activate.`
+                  : `已安装 v${res.appliedVersion}，请重启当前宿主（Codex / DSH）MCP 会话并刷新此页面生效`
+                : isEnRef.current
+                  ? `v${res.appliedVersion} already installed — toggle agy-colab off/on to reload.`
+                  : `已安装 v${res.appliedVersion}，请在 Plugins Manager 重载插件生效`
             );
           } else if (res.updateAvailable && res.latestVersion) {
             showToast(
@@ -668,16 +704,20 @@ export const App: React.FC = () => {
         setUpdateChecking(false);
       }
     },
-    [showToast]
+    [isLoopbackConsole, showToast]
   );
 
   const handleApplyUpdate = useCallback(
     async (opts?: { force?: boolean }) => {
       if (!mcpClient.isHostConnected()) {
         showToast(
-          isEnRef.current
-            ? 'Not connected to Antigravity host; reconnect first.'
-            : '尚未连接到 Antigravity 宿主，请先重连宿主'
+          isLoopbackConsole
+            ? isEnRef.current
+              ? 'Local console session disconnected; re-open via colab_open_panel or run colab-run.mjs ui.'
+              : '本地控制台会话已断开，请通过 colab_open_panel 或终端运行 colab-run.mjs ui 重新打开'
+            : isEnRef.current
+              ? 'Not connected to Antigravity host; reconnect first.'
+              : '尚未连接到 Antigravity 宿主，请先重连宿主'
         );
         return;
       }
@@ -708,9 +748,13 @@ export const App: React.FC = () => {
           error: null,
         }));
         showToast(
-          isEnRef.current
-            ? `Updated to v${res.toVersion} (SHA-256 verified). Toggle agy-colab off/on in Plugins Manager to reload.`
-            : `已更新到 v${res.toVersion}（SHA-256 校验通过），请在 Plugins Manager 重载 agy-colab 生效`
+          isLoopbackConsole
+            ? isEnRef.current
+              ? `Updated to v${res.toVersion} (SHA-256 verified). Restart your MCP host session (Codex / DSH) and refresh this page to activate.`
+              : `已更新到 v${res.toVersion}（SHA-256 校验通过），请重启当前宿主（Codex / DSH）MCP 会话并刷新此页面生效`
+            : isEnRef.current
+              ? `Updated to v${res.toVersion} (SHA-256 verified). Toggle agy-colab off/on in Plugins Manager to reload.`
+              : `已更新到 v${res.toVersion}（SHA-256 校验通过），请在 Plugins Manager 重载 agy-colab 生效`
         );
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -719,7 +763,7 @@ export const App: React.FC = () => {
         setUpdateApplying(false);
       }
     },
-    [showToast]
+    [isLoopbackConsole, showToast]
   );
 
   // Quietly check GitHub Releases once after connecting to host
@@ -744,25 +788,36 @@ export const App: React.FC = () => {
 
       const ok = await mcpClient.reconnect();
       if (ok) {
-        showToast(pick('已重新连接到 Antigravity 宿主', 'Reconnected to Antigravity host'));
+        showToast(
+          isLoopbackConsole
+            ? pick('已重新连接到本地 Colab GPU 控制台', 'Reconnected to Local Colab GPU Console')
+            : pick('已重新连接到 Antigravity 宿主', 'Reconnected to Antigravity host')
+        );
       } else {
         const msg =
           mcpClient.getLastConnectError() ||
-          pick('仍未连接到 Antigravity 宿主', 'Still unable to reach Antigravity host');
+          (isLoopbackConsole
+            ? pick(
+                '本地控制台会话未授权或已过期，请通过 colab_open_panel 或终端运行 colab-run.mjs ui 重新打开',
+                'Local console session expired or unauthorized. Re-open via colab_open_panel or run colab-run.mjs ui.'
+              )
+            : pick('仍未连接到 Antigravity 宿主', 'Still unable to reach Antigravity host'));
         setHostConnectError(msg);
-        showToast(pick(`重连宿主失败: ${msg}`, `Reconnect failed: ${msg}`));
+        showToast(
+          isLoopbackConsole
+            ? pick(`重连控制台失败: ${msg}`, `Reconnect failed: ${msg}`)
+            : pick(`重连宿主失败: ${msg}`, `Reconnect failed: ${msg}`)
+        );
       }
     } finally {
       setReconnecting(false);
     }
-  }, [fetchLive, pick, showToast]);
+  }, [fetchLive, isLoopbackConsole, pick, showToast]);
 
   const handleToggleKeepConfirmed = useCallback(
     async (endpoint: string, keep: boolean, snoozeMinutes = 60) => {
       if (!hostConnectedRef.current) {
-        showToast(
-          pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
-        );
+        showToast(getDisconnectedActionMsg());
         return;
       }
       const target = dashboardRef.current.runtimes.find((r) => r.endpoint === endpoint);
@@ -816,15 +871,13 @@ export const App: React.FC = () => {
         void fetchLive({ silent: true });
       }
     },
-    [fetchLive, pick, showToast]
+    [fetchLive, getDisconnectedActionMsg, showToast]
   );
 
   const handleToggleKeepAlive = useCallback(
     async (endpoint: string, nextValue: boolean) => {
       if (!hostConnectedRef.current) {
-        showToast(
-          pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
-        );
+        showToast(getDisconnectedActionMsg());
         return;
       }
       const target = dashboardRef.current.runtimes.find((r) => r.endpoint === endpoint);
@@ -882,12 +935,12 @@ export const App: React.FC = () => {
         void fetchLive({ silent: true });
       }
     },
-    [fetchLive, pick, showToast]
+    [fetchLive, getDisconnectedActionMsg, showToast]
   );
 
   const handleRefresh = useCallback(async () => {
     if (!hostConnectedRef.current) {
-      if (isEmbeddedHost) {
+      if (isEmbeddedHost || isLoopbackConsole) {
         await handleReconnectHost();
       } else {
         showToast(
@@ -901,14 +954,12 @@ export const App: React.FC = () => {
     }
     const ok = await fetchLive({ silent: false, force: true });
     if (ok) showToast(pick('已拉取最新 Colab 状态', 'Fetched latest Colab state'));
-  }, [fetchLive, handleReconnectHost, isEmbeddedHost, pick, showToast]);
+  }, [fetchLive, handleReconnectHost, isEmbeddedHost, isLoopbackConsole, pick, showToast]);
 
   const handleUpdateAccountNote = useCallback(
     async (accountId: string, note: string) => {
       if (!hostConnectedRef.current) {
-        showToast(
-          pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
-        );
+        showToast(getDisconnectedActionMsg());
         return;
       }
       const cleanNote = note.trim();
@@ -945,10 +996,15 @@ export const App: React.FC = () => {
           writePendingNotes(pendingNotesRef.current);
           setBackendStale(true);
           showToast(
-            pick(
-              '备注已暂存；重载 agy-colab 插件后将自动写入磁盘',
-              'Note staged; will persist automatically once agy-colab plugin is reloaded'
-            )
+            isLoopbackConsole
+              ? pick(
+                  '备注已暂存；重启当前宿主（Codex / DSH）MCP 会话并刷新此页面后将自动写入磁盘',
+                  'Note staged; will persist automatically after restarting your MCP host session (Codex / DSH) and refreshing this page'
+                )
+              : pick(
+                  '备注已暂存；重载 agy-colab 插件后将自动写入磁盘',
+                  'Note staged; will persist automatically once agy-colab plugin is reloaded'
+                )
           );
         }
       } catch (err) {
@@ -960,7 +1016,7 @@ export const App: React.FC = () => {
         );
       }
     },
-    [fetchLive, pick, showToast]
+    [fetchLive, getDisconnectedActionMsg, isLoopbackConsole, pick, showToast]
   );
 
   const handleRenameAccount = useCallback(
@@ -970,9 +1026,7 @@ export const App: React.FC = () => {
         throw new Error(pick('账号别名不能为空', 'Account label cannot be empty'));
       }
       if (!hostConnectedRef.current) {
-        const err = new Error(
-          pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
-        );
+        const err = new Error(getDisconnectedActionMsg());
         showToast(err.message);
         throw err;
       }
@@ -1004,15 +1058,13 @@ export const App: React.FC = () => {
         throw err;
       }
     },
-    [fetchLive, pick, showToast]
+    [fetchLive, getDisconnectedActionMsg, pick, showToast]
   );
 
   const handleToggleAccountAutoMountDrive = useCallback(
     async (accountId: string, enabled: boolean) => {
       if (!hostConnectedRef.current) {
-        const err = new Error(
-          pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
-        );
+        const err = new Error(getDisconnectedActionMsg());
         showToast(err.message);
         throw err;
       }
@@ -1059,15 +1111,13 @@ export const App: React.FC = () => {
         throw err;
       }
     },
-    [fetchLive, pick, showToast]
+    [fetchLive, getDisconnectedActionMsg, pick, showToast]
   );
 
   const handleToggleFreezeAccount = useCallback(
     async (accountId: string, frozen: boolean, force = false) => {
       if (!hostConnectedRef.current) {
-        const err = new Error(
-          pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
-        );
+        const err = new Error(getDisconnectedActionMsg());
         showToast(err.message);
         throw err;
       }
@@ -1099,7 +1149,7 @@ export const App: React.FC = () => {
         setAccountActionBusyId(null);
       }
     },
-    [fetchLive, pick, showToast]
+    [fetchLive, getDisconnectedActionMsg, pick, showToast]
   );
 
   const handleQuickToggleFreezeFromStrip = useCallback(
@@ -1131,9 +1181,7 @@ export const App: React.FC = () => {
   const handleRemoveAccount = useCallback(
     async (accountId: string, force = false) => {
       if (!hostConnectedRef.current) {
-        const err = new Error(
-          pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
-        );
+        const err = new Error(getDisconnectedActionMsg());
         showToast(err.message);
         throw err;
       }
@@ -1162,7 +1210,7 @@ export const App: React.FC = () => {
         setAccountActionBusyId(null);
       }
     },
-    [fetchLive, pick, showToast]
+    [fetchLive, getDisconnectedActionMsg, pick, showToast]
   );
 
   const handleStartRace = useCallback(
@@ -1173,9 +1221,7 @@ export const App: React.FC = () => {
         return;
       }
       if (!hostConnectedRef.current) {
-        showToast(
-          pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
-        );
+        showToast(getDisconnectedActionMsg());
         return;
       }
       const minVramGb = minVramForSpecs(specs);
@@ -1209,15 +1255,13 @@ export const App: React.FC = () => {
         setRaceBusy(false);
       }
     },
-    [pick, showToast]
+    [getDisconnectedActionMsg, pick, showToast]
   );
 
   const handleStopRace = useCallback(
     async (raceId?: string) => {
       if (!hostConnectedRef.current) {
-        showToast(
-          pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
-        );
+        showToast(getDisconnectedActionMsg());
         return;
       }
       try {
@@ -1240,7 +1284,7 @@ export const App: React.FC = () => {
         );
       }
     },
-    [fetchLive, pick, showToast]
+    [fetchLive, getDisconnectedActionMsg, pick, showToast]
   );
 
   const handleDismissRace = useCallback(async (raceId?: string) => {
@@ -1262,9 +1306,7 @@ export const App: React.FC = () => {
   const handleToggleRaceNotify = useCallback(
     async (patch: { raceNotifyDesktop?: boolean; raceNotifySound?: boolean }) => {
       if (!hostConnectedRef.current) {
-        showToast(
-          pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
-        );
+        showToast(getDisconnectedActionMsg());
         return;
       }
 
@@ -1307,7 +1349,7 @@ export const App: React.FC = () => {
         void fetchLive({ silent: true });
       }
     },
-    [fetchLive, pick, showToast]
+    [fetchLive, getDisconnectedActionMsg, pick, showToast]
   );
 
   const handleToggleNotifyDesktop = useCallback(
@@ -1338,9 +1380,7 @@ export const App: React.FC = () => {
       return;
     }
     if (!hostConnectedRef.current) {
-      showToast(
-        pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
-      );
+      showToast(getDisconnectedActionMsg());
       return;
     }
 
@@ -1409,14 +1449,12 @@ export const App: React.FC = () => {
     } finally {
       setNotifyTesting(false);
     }
-  }, [pick, showToast]);
+  }, [getDisconnectedActionMsg, pick, showToast]);
 
   const handleConfirmStop = useCallback(
     async (rt: RuntimeView) => {
       if (!hostConnectedRef.current) {
-        showToast(
-          pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
-        );
+        showToast(getDisconnectedActionMsg());
         return;
       }
       setStopBusy(true);
@@ -1454,7 +1492,7 @@ export const App: React.FC = () => {
         setStopBusy(false);
       }
     },
-    [fetchLive, pick, showToast]
+    [fetchLive, getDisconnectedActionMsg, pick, showToast]
   );
 
   const applyOptimisticRuntimePatch = useCallback(
@@ -1498,9 +1536,7 @@ export const App: React.FC = () => {
   const handleUpdateLease = useCallback(
     async (endpoint: string, owner: string) => {
       if (!hostConnectedRef.current) {
-        showToast(
-          pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
-        );
+        showToast(getDisconnectedActionMsg());
         return;
       }
       const cleanOwner = owner.trim();
@@ -1559,15 +1595,13 @@ export const App: React.FC = () => {
         );
       }
     },
-    [applyOptimisticRuntimePatch, fetchLive, pick, showToast]
+    [applyOptimisticRuntimePatch, fetchLive, getDisconnectedActionMsg, pick, showToast]
   );
 
   const handleSetLeaseReady = useCallback(
     async (rt: RuntimeView) => {
       if (!hostConnectedRef.current) {
-        showToast(
-          pick('尚未连接到 Antigravity 宿主，请先点击「重连宿主」', 'Host disconnected — click "Reconnect Host" first')
-        );
+        showToast(getDisconnectedActionMsg());
         return;
       }
       fetchSeqRef.current += 1;
@@ -1617,7 +1651,7 @@ export const App: React.FC = () => {
         );
       }
     },
-    [applyOptimisticRuntimePatch, fetchLive, pick, showToast]
+    [applyOptimisticRuntimePatch, fetchLive, getDisconnectedActionMsg, pick, showToast]
   );
 
   const handleToggleRacer = useCallback(() => {
@@ -1818,13 +1852,22 @@ export const App: React.FC = () => {
             }}
           >
             <span className="status-dot race" />
-            <span>{pick('正在连接 Antigravity 宿主…', 'Connecting to Antigravity Host…')}</span>
+            <span>
+              {isLoopbackConsole
+                ? pick('正在连接本地 Colab GPU 控制台…', 'Connecting to Local Colab GPU Console…')
+                : pick('正在连接 Antigravity 宿主…', 'Connecting to Antigravity Host…')}
+            </span>
           </div>
           <div style={{ fontSize: 12, color: 'var(--text-3)' }}>
-            {pick(
-              '正在建立 MCP 通道并同步 Colab 账号池、卡池与代理池状态',
-              'Establishing MCP channel and syncing Colab accounts, GPUs, and proxy pool'
-            )}
+            {isLoopbackConsole
+              ? pick(
+                  '正在验证本地控制台会话并同步 Colab 账号池、卡池与代理池状态',
+                  'Verifying local console session and syncing Colab accounts, GPUs, and proxy pool'
+                )
+              : pick(
+                  '正在建立 MCP 通道并同步 Colab 账号池、卡池与代理池状态',
+                  'Establishing MCP channel and syncing Colab accounts, GPUs, and proxy pool'
+                )}
           </div>
         </div>
       </div>
@@ -1906,7 +1949,7 @@ export const App: React.FC = () => {
         onEmergencyStopAlert={handleEmergencyStopAlert}
       />
 
-      {!hostConnected && !isEmbeddedHost && (
+      {!hostConnected && !isEmbeddedHost && !isLoopbackConsole && (
         <div className="alert-banner warning">
           <div className="alert-inner">
             <div className="alert-text">
@@ -1922,11 +1965,15 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {hostConnectError && isEmbeddedHost && (
+      {hostConnectError && (isEmbeddedHost || isLoopbackConsole) && (
         <div className="alert-banner warning">
           <div className="alert-inner">
             <div className="alert-text">
-              <strong>{pick('⚠ 宿主连接异常', '⚠ Host Connection Error')}</strong>
+              <strong>
+                {isLoopbackConsole
+                  ? pick('⚠ 本地 Colab GPU 控制台会话异常', '⚠ Local Colab GPU Console Session Error')
+                  : pick('⚠ 宿主连接异常', '⚠ Host Connection Error')}
+              </strong>
               <span>{hostConnectError}</span>
             </div>
             <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
@@ -1938,7 +1985,9 @@ export const App: React.FC = () => {
               >
                 {reconnecting
                   ? pick('重连中…', 'Reconnecting…')
-                  : pick('↻ 重连宿主', '↻ Reconnect Host')}
+                  : isLoopbackConsole
+                    ? pick('↻ 重连控制台', '↻ Reconnect')
+                    : pick('↻ 重连宿主', '↻ Reconnect Host')}
               </button>
               <button
                 type="button"

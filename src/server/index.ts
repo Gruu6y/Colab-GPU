@@ -1,9 +1,19 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { RESOURCE_MIME_TYPE, registerAppResource } from '@modelcontextprotocol/ext-apps/server';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import {
+  getUiCapability,
+  RESOURCE_MIME_TYPE,
+  registerAppResource,
+} from '@modelcontextprotocol/ext-apps/server';
+import { McpServer, type RegisteredTool } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import {
+  InitializeRequestSchema,
+  type ClientCapabilities,
+  type InitializeRequest,
+  type InitializeResult,
+} from '@modelcontextprotocol/sdk/types.js';
 import { ColabApiClient } from './colab/api.js';
 import { AuthManager } from './colab/auth.js';
 import { KeepAliveManager } from './colab/keepalive.js';
@@ -16,12 +26,59 @@ import { DashboardCache } from './state/dashboard-cache.js';
 import { PluginStore } from './state/store.js';
 import { registerAgentTools } from './tools/agent-tools.js';
 import { registerAppOnlyTools } from './tools/app-tools.js';
+import {
+  closeInProcessLoopbackUiServers,
+  openLoopbackUiPanel,
+  readUiHtml,
+  runLoopbackUiServerLoop,
+  startLoopbackUiServer,
+} from './ui/loopback-server.js';
 import { PluginUpdater } from './updater/updater.js';
+
+export { runLoopbackUiServerLoop, startLoopbackUiServer };
 
 const APP_URI = 'ui://agy-colab/panel.html';
 const SERVER_ENTRY_PATH = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(SERVER_ENTRY_PATH);
 const PLUGIN_ROOT = path.resolve(__dirname, '..');
+
+export type ExtendedClientCapabilities =
+  | (ClientCapabilities & {
+      extensions?: Record<string, unknown>;
+      experimental?: Record<string, unknown>;
+    })
+  | null
+  | undefined;
+
+export function clientSupportsMcpApps(
+  capabilities: ExtendedClientCapabilities,
+  clientInfo?: { name?: string; version?: string } | null
+): boolean {
+  if (capabilities && typeof capabilities === 'object') {
+    const uiCap = getUiCapability(capabilities);
+    if (uiCap) {
+      if (!Array.isArray(uiCap.mimeTypes) || uiCap.mimeTypes.includes(RESOURCE_MIME_TYPE)) {
+        return true;
+      }
+    }
+    const extensions = capabilities.extensions;
+    if (extensions && typeof extensions === 'object' && extensions['com.google.antigravity/ui']) {
+      return true;
+    }
+    const experimental = capabilities.experimental;
+    if (
+      experimental &&
+      typeof experimental === 'object' &&
+      (experimental['io.modelcontextprotocol/ui'] || experimental['com.google.antigravity/ui'])
+    ) {
+      return true;
+    }
+  }
+  if (typeof clientInfo?.name === 'string' && /antigravity/i.test(clientInfo.name)) {
+    return true;
+  }
+  return false;
+}
 
 function resolveBootVersion(fallback: string): string {
   try {
@@ -48,62 +105,19 @@ function computeServerBuildId(filePath = SERVER_ENTRY_PATH): string {
 
 export const SERVER_BOOT_BUILD_ID = computeServerBuildId();
 
-function resolveUiHtmlPath(): string {
-  const override = (process.env.AGY_COLAB_UI_HTML || '').trim();
-  if (override && fs.existsSync(override)) {
-    return override;
-  }
-  const candidates = [
-    path.join(__dirname, 'ui', 'index.html'),
-    path.resolve(__dirname, '..', '..', 'dist', 'ui', 'index.html'),
-  ];
-  for (const p of candidates) {
-    if (fs.existsSync(p)) return p;
-  }
-  return candidates[0];
-}
-
-interface UiHtmlCacheEntry {
-  htmlPath: string;
-  mtimeMs: number;
-  serverBuildId: string;
-  rendered: string;
-}
-
-let uiHtmlCache: UiHtmlCacheEntry | null = null;
-
-function readUiHtml(): string {
-  const htmlPath = resolveUiHtmlPath();
-  let htmlMtimeMs: number;
-  try {
-    htmlMtimeMs = fs.statSync(htmlPath).mtimeMs;
-  } catch {
-    uiHtmlCache = null;
-    return `<!doctype html><html><body style="font-family:sans-serif;padding:24px;"><h3>agy-colab UI bundle not found</h3><p>Expected at: ${htmlPath}</p><p>Run <code>npm run build</code> to generate dist/ui/index.html.</p></body></html>`;
-  }
-  const serverBuildId = computeServerBuildId();
-  if (
-    uiHtmlCache &&
-    uiHtmlCache.htmlPath === htmlPath &&
-    uiHtmlCache.mtimeMs === htmlMtimeMs &&
-    uiHtmlCache.serverBuildId === serverBuildId
-  ) {
-    return uiHtmlCache.rendered;
-  }
-  const html = fs.readFileSync(htmlPath, 'utf8');
-  const buildIdScript = `<script>window.__AGY_DISK_BUILD_ID__=${JSON.stringify(serverBuildId)};</script>`;
-  const headCloseIdx = html.toLowerCase().lastIndexOf('</head>');
-  const rendered =
-    headCloseIdx >= 0
-      ? `${html.slice(0, headCloseIdx)}${buildIdScript}${html.slice(headCloseIdx)}`
-      : `${buildIdScript}${html}`;
-  uiHtmlCache = {
-    htmlPath,
-    mtimeMs: htmlMtimeMs,
-    serverBuildId,
-    rendered,
+function isMainEntrypoint(): boolean {
+  const argv1 = process.argv[1];
+  if (!argv1) return false;
+  const normalize = (filePath: string): string => {
+    const resolved = path.resolve(filePath);
+    try {
+      const real = fs.realpathSync(resolved);
+      return process.platform === 'win32' ? real.toLowerCase() : real;
+    } catch {
+      return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    }
   };
-  return rendered;
+  return normalize(argv1) === normalize(SERVER_ENTRY_PATH);
 }
 
 async function main(): Promise<void> {
@@ -145,6 +159,7 @@ async function main(): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
     try {
+      await closeInProcessLoopbackUiServers();
       executor.dispose();
       keepAlive.stop();
       await racer.stopAndWait(8000);
@@ -198,7 +213,11 @@ async function main(): Promise<void> {
         {
           uri: APP_URI,
           mimeType: RESOURCE_MIME_TYPE,
-          text: readUiHtml(),
+          text: readUiHtml({
+            pluginRoot: PLUGIN_ROOT,
+            serverBuildId: computeServerBuildId(),
+            loopbackConsole: false,
+          }),
           _meta: {
             ui: {
               prefersBorder: false,
@@ -209,13 +228,39 @@ async function main(): Promise<void> {
     })
   );
 
+  let mcpAppClient = false;
+
   registerAgentTools(server, APP_URI, store, auth, api, cache, racer, SERVER_BOOT_BUILD_ID, updater, keepAlive, {
     taskPingScriptPath: path.join(__dirname, 'task-ping.mjs'),
     colabRunScriptPath,
     executor,
+    isMcpAppClient: () => mcpAppClient,
+    openFallbackPanel: () =>
+      openLoopbackUiPanel({
+        store,
+        colabRunScriptPath,
+        pluginVersion: bootVersion,
+        pluginRoot: PLUGIN_ROOT,
+      }),
   });
+
+  const appOnlyTools: RegisteredTool[] = [];
+  const appToolsServerProxy = new Proxy(server, {
+    get(target, prop, receiver) {
+      if (prop === 'registerTool') {
+        return (...args: unknown[]): RegisteredTool => {
+          const registered = Reflect.apply(target.registerTool, target, args) as RegisteredTool;
+          appOnlyTools.push(registered);
+          return registered;
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+
   registerAppOnlyTools(
-    server,
+    appToolsServerProxy,
     APP_URI,
     store,
     auth,
@@ -229,12 +274,47 @@ async function main(): Promise<void> {
     notifier
   );
 
+  for (const appTool of appOnlyTools) {
+    appTool.enabled = false;
+  }
+
+  const syncAppToolsForClient = (
+    capabilities: ExtendedClientCapabilities,
+    clientInfo?: { name?: string; version?: string } | null
+  ): void => {
+    mcpAppClient = clientSupportsMcpApps(capabilities, clientInfo);
+    for (const appTool of appOnlyTools) {
+      appTool.enabled = mcpAppClient;
+    }
+  };
+
+  const baseServer = server.server as unknown as {
+    _oninitialize: (request: InitializeRequest) => Promise<InitializeResult>;
+  };
+  const originalOnInitialize = baseServer._oninitialize.bind(server.server);
+  server.server.setRequestHandler(InitializeRequestSchema, async (request) => {
+    const result = await originalOnInitialize(request);
+    syncAppToolsForClient(
+      request.params.capabilities as ExtendedClientCapabilities,
+      request.params.clientInfo
+    );
+    return result;
+  });
+  server.server.oninitialized = () => {
+    syncAppToolsForClient(
+      server.server.getClientCapabilities() as ExtendedClientCapabilities,
+      server.server.getClientVersion()
+    );
+  };
+
   keepAlive.start();
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }
 
-main().catch((err) => {
-  console.error('[agy-colab] Fatal error:', err);
-  process.exit(1);
-});
+if (isMainEntrypoint()) {
+  main().catch((err) => {
+    console.error('[agy-colab] Fatal error:', err);
+    process.exit(1);
+  });
+}

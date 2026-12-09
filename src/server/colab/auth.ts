@@ -191,7 +191,11 @@ export class AuthManager {
 
   async getAccessToken(accountId: string, forceRefresh = false): Promise<string> {
     const meta = await this.store.getAccountMeta(accountId);
-    if (meta?.frozen) {
+    if (!meta) {
+      this.tokenCache.delete(accountId);
+      throw new Error(`账号 ${accountId} 不存在或已被移除`);
+    }
+    if (meta.frozen) {
       this.tokenCache.delete(accountId);
       throw new Error(`账号 ${meta.label || accountId} 凭据已冻结，已禁止刷新或使用令牌，请先解冻`);
     }
@@ -286,7 +290,11 @@ export class AuthManager {
     }
 
     const latestMeta = await this.store.getAccountMeta(accountId);
-    if (latestMeta?.frozen) {
+    if (!latestMeta) {
+      this.tokenCache.delete(accountId);
+      throw new Error(`账号 ${accountId} 不存在或已被移除`);
+    }
+    if (latestMeta.frozen) {
       this.tokenCache.delete(accountId);
       throw new Error(`账号 ${latestMeta.label || accountId} 凭据已冻结，已禁止刷新或使用令牌，请先解冻`);
     }

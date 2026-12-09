@@ -16,6 +16,7 @@ class StdioMcpClient {
     this.proc = proc;
     this.nextId = 1;
     this.pending = new Map();
+    this.notifications = [];
     this.buffer = '';
     proc.stdout.setEncoding('utf8');
     proc.stdout.on('data', (chunk) => {
@@ -32,8 +33,16 @@ class StdioMcpClient {
           this.pending.delete(msg.id);
           if (msg.error) reject(new Error(JSON.stringify(msg.error)));
           else resolve(msg.result);
+        } else if (msg.id === undefined && typeof msg.method === 'string') {
+          this.notifications.push(msg);
         }
       }
+    });
+    proc.once('exit', (code, signal) => {
+      for (const { reject } of this.pending.values()) {
+        reject(new Error(`MCP server exited unexpectedly (code=${code}, signal=${signal})`));
+      }
+      this.pending.clear();
     });
   }
 
@@ -64,10 +73,48 @@ class StdioMcpClient {
   }
 }
 
-test('MCP stdio server initializes, serves ui:// resource, and enforces visibility metadata', async () => {
+async function stopChildProcess(proc) {
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) {
+    return;
+  }
+  const exited = new Promise((resolve) => {
+    proc.once('exit', () => resolve());
+    proc.once('close', () => resolve());
+  });
+  try {
+    proc.stdin?.end();
+  } catch {
+    // ignore
+  }
+  const killTimer = setTimeout(() => {
+    try {
+      proc.kill();
+    } catch {
+      // ignore
+    }
+  }, 500);
+  killTimer.unref?.();
+  await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 3000))]);
+  clearTimeout(killTimer);
+  if (proc.exitCode === null && proc.signalCode === null) {
+    try {
+      proc.kill('SIGKILL');
+    } catch {
+      // ignore
+    }
+  }
+}
+
+test('MCP stdio server initializes with MCP-App capabilities, serves ui:// resource, and enforces visibility metadata', async () => {
   const tempDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-test-'));
   const proc = spawn(process.execPath, [serverEntry], {
-    env: { ...process.env, AGY_COLAB_DATA_DIR: tempDataDir, AGY_COLAB_DISABLE_OS_NOTIFY: '1' },
+    env: {
+      ...process.env,
+      AGY_COLAB_DATA_DIR: tempDataDir,
+      AGY_COLAB_DISABLE_OS_NOTIFY: '1',
+      AGY_COLAB_DISABLE_DAEMON: '1',
+      AGY_COLAB_NO_BROWSER: '1',
+    },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
 
@@ -75,8 +122,14 @@ test('MCP stdio server initializes, serves ui:// resource, and enforces visibili
   try {
     const initRes = await client.request('initialize', {
       protocolVersion: '2025-03-26',
-      capabilities: {},
-      clientInfo: { name: 'smoke-test', version: '1.0.0' },
+      capabilities: {
+        extensions: {
+          'io.modelcontextprotocol/ui': {
+            mimeTypes: ['text/html;profile=mcp-app'],
+          },
+        },
+      },
+      clientInfo: { name: 'antigravity-smoke-test', version: '1.0.0' },
     });
     assert.equal(initRes.serverInfo.name, 'agy-colab');
     assert.ok(initRes.capabilities.resources);
@@ -220,9 +273,17 @@ test('MCP stdio server initializes, serves ui:// resource, and enforces visibili
     assert.ok(html.includes('<div id="root"></div>'));
     assert.ok(Buffer.byteLength(html, 'utf8') < 10 * 1024 * 1024);
 
-    // Extract injected serverBuildId handshake tag from HTML resource
-    const buildIdMatch = html.match(/window\.__AGY_DISK_BUILD_ID__\s*=\s*"([^"]+)"/);
+    // Extract injected serverBuildId handshake tag from HTML resource and ensure loopback flag is NOT injected
+    const buildIdMatch = html.match(/<script>window\.__AGY_DISK_BUILD_ID__\s*=\s*"([^"]+)";([^<]*)<\/script>/);
     assert.ok(buildIdMatch && buildIdMatch[1], 'UI HTML must inject window.__AGY_DISK_BUILD_ID__');
+    assert.ok(
+      !buildIdMatch[2].includes('__AGY_LOOPBACK_CONSOLE__'),
+      'MCP-App ui:// resource head injection must not include __AGY_LOOPBACK_CONSOLE__'
+    );
+    assert.ok(
+      !/window\.__AGY_LOOPBACK_CONSOLE__\s*=\s*true/.test(html),
+      'MCP-App ui:// resource must not inject window.__AGY_LOOPBACK_CONSOLE__=true'
+    );
     const diskBuildId = buildIdMatch[1];
 
     // Call colab_open_panel, app_get_dashboard, and app_refresh_dashboard with empty {}
@@ -235,6 +296,12 @@ test('MCP stdio server initializes, serves ui:// resource, and enforces visibili
     assert.equal(openRes.structuredContent.serverBuildId, diskBuildId);
     assert.ok(openRes.structuredContent.proxyPoolStatus);
     assert.ok('activeRace' in openRes.structuredContent);
+    assert.equal(openRes.structuredContent.panelMode, undefined, 'MCP-App client must stay in native panel mode');
+    assert.equal(
+      fs.existsSync(path.join(tempDataDir, 'ui-console.json')),
+      false,
+      'colab_open_panel from MCP-App client must NOT spawn loopback server or create ui-console.json'
+    );
 
     const dashRes = await client.request('tools/call', { name: 'app_get_dashboard', arguments: {} });
     assert.equal(dashRes.structuredContent.mode, 'live');
@@ -444,8 +511,89 @@ test('MCP stdio server initializes, serves ui:// resource, and enforces visibili
     for (const [idx, res] of burst.entries()) {
       assert.ok(!res.isError, `Concurrent burst call #${idx} returned isError=true`);
     }
+    assert.equal(
+      fs.existsSync(path.join(tempDataDir, 'ui-console.json')),
+      false,
+      'MCP-App session must never create ui-console.json'
+    );
+    const listChangedNotifications = client.notifications.filter(
+      (n) => n.method === 'notifications/tools/list_changed'
+    );
+    assert.equal(
+      listChangedNotifications.length,
+      0,
+      'MCP-App handshake must not emit unsolicited notifications/tools/list_changed'
+    );
   } finally {
-    proc.kill();
-    fs.rmSync(tempDataDir, { recursive: true, force: true });
+    await stopChildProcess(proc);
+    fs.rmSync(tempDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('Plain MCP stdio client hides all app_* tools with zero list_changed notifications and rejects direct app_* calls', async () => {
+  const tempDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-plain-mcp-'));
+  const proc = spawn(process.execPath, [serverEntry], {
+    env: {
+      ...process.env,
+      AGY_COLAB_DATA_DIR: tempDataDir,
+      AGY_COLAB_DISABLE_OS_NOTIFY: '1',
+      AGY_COLAB_DISABLE_DAEMON: '1',
+      AGY_COLAB_NO_BROWSER: '1',
+    },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  const client = new StdioMcpClient(proc);
+  try {
+    const initRes = await client.request('initialize', {
+      protocolVersion: '2025-03-26',
+      capabilities: {},
+      clientInfo: { name: 'codex-mcp-client', version: '0.166.0' },
+    });
+    assert.equal(initRes.serverInfo.name, 'agy-colab');
+    assert.ok(initRes.capabilities.tools);
+
+    client.notify('notifications/initialized', {});
+
+    const toolsRes = await client.request('tools/list', {});
+    const colabTools = toolsRes.tools.filter((t) => t.name.startsWith('colab_'));
+    const appTools = toolsRes.tools.filter((t) => t.name.startsWith('app_'));
+
+    assert.equal(colabTools.length, 18, `Expected exactly 18 colab_* tools, got ${colabTools.length}`);
+    assert.equal(appTools.length, 0, `Expected 0 app_* tools for plain MCP client, got ${appTools.length}`);
+    assert.equal(toolsRes.tools.length, 18, 'Plain MCP client tools/list must expose only the 18 colab_* tools');
+
+    // Allow a brief tick to verify zero unsolicited notifications/tools/list_changed arrive
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const listChanged = client.notifications.filter(
+      (n) => n.method === 'notifications/tools/list_changed'
+    );
+    assert.equal(
+      listChanged.length,
+      0,
+      `Expected 0 notifications/tools/list_changed notifications, got ${listChanged.length}`
+    );
+
+    // Direct calls to disabled app_* tools must be rejected (JSON-RPC error or isError: true)
+    for (const callSpec of [
+      { name: 'app_get_dashboard', arguments: {} },
+      { name: 'app_account_remove', arguments: { accountId: 'nonexistent' } },
+    ]) {
+      let rejected = false;
+      try {
+        const res = await client.request('tools/call', callSpec);
+        rejected = Boolean(res?.isError);
+      } catch {
+        rejected = true;
+      }
+      assert.equal(
+        rejected,
+        true,
+        `Plain MCP client tools/call on ${callSpec.name} must be rejected`
+      );
+    }
+  } finally {
+    await stopChildProcess(proc);
+    fs.rmSync(tempDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

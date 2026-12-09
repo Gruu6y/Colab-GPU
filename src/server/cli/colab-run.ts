@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { ColabApiClient, sanitizeDriveAuthRedirectUri } from '../colab/api.js';
 import { AuthManager } from '../colab/auth.js';
 import {
@@ -19,6 +19,13 @@ import { RuntimeExecutor, normalizeRemoteLinuxPath } from '../colab/runtime-exec
 import { ProgressSignalTracker, type ProgressSnapshot } from '../colab/progress-signal.js';
 import { scrubSecretsFromText } from '../net/proxy-pool.js';
 import { PluginStore, resolveDataDir } from '../state/store.js';
+import {
+  ensureLoopbackUiConsole,
+  getLoopbackUiStatus,
+  stopLoopbackUiDaemon,
+  tryOpenSystemBrowser,
+} from '../ui/loopback-client.js';
+import type { RunLoopbackUiServerLoopOptions } from '../ui/loopback-server.js';
 
 const CLI_SCRIPT_PATH = fileURLToPath(import.meta.url);
 const CLI_PLUGIN_ROOT = path.resolve(path.dirname(CLI_SCRIPT_PATH), '..');
@@ -66,6 +73,7 @@ function printHelp(): void {
     '              [--allow <glob>] [--ignore <glob>] [--hf-profile <sel>] [--bg] [--job <id>] [--task-id <id>] [--json]',
     '  drive-mount --endpoint <ep> [--path </content/drive>] [--force] [--timeout <sec>] [--no-open] [--no-wait] [--task-id <id>] [--json]',
     '  keepalive   [--status | --start | --stop | --once | --daemon] [--force] [--json]',
+    '  ui          [--port <port>] [--daemon] [--foreground] [--stop] [--status] [--no-open] [--idle-timeout <sec>] [--json]',
     '',
     'Global Options:',
     '  --data-dir <dir>   Override plugin data directory (default ~/.gemini/config/plugin_data/agy-colab)',
@@ -312,6 +320,23 @@ function validateCliCommandArgs(cmd: string, parsed: ParsedArgs): void {
       return;
     case 'keepalive':
       return;
+    case 'ui': {
+      const rawPort = strFlag(parsed, 'port');
+      if (rawPort !== undefined) {
+        const portVal = intFlag(parsed, 'port');
+        if (portVal === undefined || portVal < 0 || portVal > 65535) {
+          throw new Error(`无效端口号 --port=${rawPort}，必须为 0-65535 之间的整数`);
+        }
+      }
+      const rawIdle = strFlag(parsed, 'idle-timeout');
+      if (rawIdle !== undefined) {
+        const idleVal = intFlag(parsed, 'idle-timeout');
+        if (idleVal === undefined || idleVal < 0) {
+          throw new Error(`无效空闲超时 --idle-timeout=${rawIdle}，必须为非负整数（秒）`);
+        }
+      }
+      return;
+    }
     default:
       throw new Error(`未知子命令: ${cmd}，使用 --help 查看帮助`);
   }
@@ -895,6 +920,145 @@ async function run(): Promise<number> {
           `KeepAlive daemon ${status.running ? `RUNNING (pid=${status.pid})` : 'STOPPED'} | tracked=${status.endpointCount} enabled=${status.enabledCount}`,
           status
         );
+        return 0;
+      }
+
+      case 'ui': {
+        const port = intFlag(parsed, 'port');
+        const modeDaemon = boolFlag(parsed, 'daemon');
+        const modeForeground = boolFlag(parsed, 'foreground');
+        const modeStop = boolFlag(parsed, 'stop');
+        const modeStatus = boolFlag(parsed, 'status');
+        const noOpen = boolFlag(parsed, 'no-open');
+        const idleTimeoutSec = intFlag(parsed, 'idle-timeout');
+        const pluginVersion = resolvePluginVersionOnDisk(CLI_PLUGIN_ROOT) || '1.3.4';
+
+        if (modeDaemon || modeForeground) {
+          executor?.dispose();
+          executor = null;
+          const siblingServerPath = path.join(path.dirname(CLI_SCRIPT_PATH), 'server.mjs');
+          if (!fs.existsSync(siblingServerPath)) {
+            throw new Error(`未找到服务端入口 ${siblingServerPath}，请先执行 npm run build`);
+          }
+          const serverModuleUrl = pathToFileURL(siblingServerPath).href;
+          const serverMod = (await import(serverModuleUrl)) as {
+            runLoopbackUiServerLoop?: (
+              opts: RunLoopbackUiServerLoopOptions
+            ) => Promise<{ exitReason: string; port: number; pid: number }>;
+          };
+          if (typeof serverMod.runLoopbackUiServerLoop !== 'function') {
+            throw new Error(`服务端入口 ${siblingServerPath} 未导出 runLoopbackUiServerLoop`);
+          }
+          const res = await serverMod.runLoopbackUiServerLoop({
+            store,
+            port: port ?? 0,
+            daemon: modeDaemon,
+            ...(idleTimeoutSec !== undefined ? { idleTimeoutSec } : {}),
+            pluginRoot: CLI_PLUGIN_ROOT,
+            pluginVersion,
+            colabRunScriptPath: CLI_SCRIPT_PATH,
+            onReady: modeForeground
+              ? (handle) => {
+                  const nonce = handle.mintNonce();
+                  const bootstrapUrl = handle.buildBootstrapUrl(nonce);
+                  const openedBrowser =
+                    noOpen || process.env.AGY_COLAB_NO_BROWSER === '1'
+                      ? false
+                      : tryOpenSystemBrowser(bootstrapUrl);
+                  if (jsonMode) {
+                    process.stdout.write(
+                      `${JSON.stringify({
+                        ok: true,
+                        mode: 'foreground',
+                        port: handle.port,
+                        pid: handle.pid,
+                        baseUrl: handle.baseUrl,
+                        url: bootstrapUrl,
+                        openedBrowser,
+                        pluginVersion: handle.pluginVersion,
+                      })}\n`
+                    );
+                  } else {
+                    process.stdout.write(
+                      `Colab GPU Web Console running on ${handle.baseUrl} (pid=${handle.pid})\n` +
+                        `${bootstrapUrl}\n` +
+                        (openedBrowser
+                          ? '已尝试自动在系统浏览器中打开控制台；若未弹出请复制上方完整链接（Ctrl+C 停止）。\n'
+                          : '请复制上方完整链接到浏览器打开（Ctrl+C 停止）。\n')
+                    );
+                  }
+                }
+              : undefined,
+          });
+          if (modeDaemon) {
+            await outputResult(
+              jsonMode,
+              secrets,
+              `Colab GPU Web Console daemon exited (${res.exitReason}, port=${res.port})`,
+              res
+            );
+          }
+          return 0;
+        }
+
+        if (modeStop) {
+          const res = await stopLoopbackUiDaemon({ store });
+          await outputResult(
+            jsonMode,
+            secrets,
+            res.alreadyStopped
+              ? 'Colab GPU Web Console daemon is not running.'
+              : `Stopped Colab GPU Web Console daemon (pid=${res.previousPid ?? 'unknown'}, port=${res.previousPort ?? 'unknown'}).`,
+            res
+          );
+          return res.stopped ? 0 : 1;
+        }
+
+        if (modeStatus) {
+          const status = await getLoopbackUiStatus(store);
+          await outputResult(
+            jsonMode,
+            secrets,
+            status.running
+              ? `Colab GPU Web Console RUNNING (pid=${status.pid}, url=${status.baseUrl}, version=${status.pluginVersion || 'unknown'})`
+              : 'Colab GPU Web Console STOPPED',
+            status
+          );
+          return 0;
+        }
+
+        const ensured = await ensureLoopbackUiConsole({
+          store,
+          colabRunScriptPath: CLI_SCRIPT_PATH,
+          pluginRoot: CLI_PLUGIN_ROOT,
+          pluginVersion,
+          ...(port !== undefined ? { port } : {}),
+          ...(idleTimeoutSec !== undefined ? { idleTimeoutSec } : {}),
+        });
+        const bootstrapUrl = `http://127.0.0.1:${ensured.port}/#bootstrap=${ensured.nonce}`;
+        const openedBrowser =
+          noOpen || process.env.AGY_COLAB_NO_BROWSER === '1'
+            ? false
+            : tryOpenSystemBrowser(bootstrapUrl);
+        const payload = {
+          ok: true,
+          port: ensured.port,
+          pid: ensured.pid,
+          baseUrl: ensured.baseUrl,
+          url: bootstrapUrl,
+          reused: ensured.reused,
+          started: ensured.started,
+          openedBrowser,
+          pluginVersion: ensured.pluginVersion,
+        };
+        const lines = [
+          `Colab GPU Web Console ${ensured.reused ? 'READY (reused daemon)' : 'STARTED'} on ${ensured.baseUrl} (pid=${ensured.pid})`,
+          bootstrapUrl,
+          ...(openedBrowser
+            ? ['已尝试自动在系统浏览器中打开控制台；若未弹出请手动复制上方完整链接（单次有效，60 秒过期）。']
+            : ['请复制上方完整链接到浏览器打开（单次有效，60 秒过期；远程环境请配合 SSH 本地端口转发）。']),
+        ];
+        await outputResult(jsonMode, secrets, lines.join('\n'), payload);
         return 0;
       }
 
