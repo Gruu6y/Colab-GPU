@@ -14,7 +14,7 @@ Sub-Second API GPU Racing · Direct Colab API + OAuth2 PKCE · Native GPU Data-P
 
 <p>
   <a href="https://github.com/Gruu6y/Colab-GPU/releases"><img src="https://img.shields.io/github/v/release/Gruu6y/Colab-GPU?style=flat-square&color=3186ff&label=Release" alt="Latest Release" /></a>
-  <img src="https://img.shields.io/badge/Version-1.3.3-0f172a?style=flat-square" alt="Version 1.3.3" />
+  <img src="https://img.shields.io/badge/Version-1.3.4-0f172a?style=flat-square" alt="Version 1.3.4" />
   <img src="https://img.shields.io/badge/Grab%20Speed-Fastest%20on%20GitHub%20(Sub--Second%20API%20Race)-ef4444?style=flat-square" alt="Fastest GPU Grabbing Speed on GitHub" />
   <img src="https://img.shields.io/badge/Protocol-Colab%20API%20%2B%20OAuth2%20PKCE-f59e0b?style=flat-square" alt="Colab API + OAuth2 PKCE" />
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-1e293b?style=flat-square" alt="Platform" />
@@ -23,12 +23,12 @@ Sub-Second API GPU Racing · Direct Colab API + OAuth2 PKCE · Native GPU Data-P
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-2563eb?style=flat-square" alt="License: GPL-3.0" /></a>
   <a href="./NOTICE"><img src="https://img.shields.io/badge/Attribution-Required%20(NOTICE)-8b5cf6?style=flat-square" alt="Attribution Required" /></a>
 </p>
-<p><sub>🟢 <strong>v1.3.3 Stable Release</strong> — Currently supports <strong>Google Antigravity</strong> first. Need another host/harness (Claude Code, Cursor, Codex, Windsurf, Cline, Zed, etc.)? <a href="https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml"><strong>Open an Issue</strong></a> and support for your requested harness will be added right away!</sub></p>
+<p><sub>🟢 <strong>v1.3.4 Stable Release</strong> — Currently supports <strong>Google Antigravity</strong> first. Need another host/harness (Claude Code, Cursor, Codex, Windsurf, Cline, Zed, etc.)? <a href="https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml"><strong>Open an Issue</strong></a> and support for your requested harness will be added right away!</sub></p>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-dark.png" />
   <source media="(prefers-color-scheme: light)" srcset="docs/images/hero-light.png" />
-  <img src="docs/images/hero-dark.png" width="100%" alt="Colab GPU v1.3.3 Bilingual Sidecar Console (Real UI Screenshot)" />
+  <img src="docs/images/hero-dark.png" width="100%" alt="Colab GPU v1.3.4 Bilingual Sidecar Console (Real UI Screenshot)" />
 </picture>
 
 <sub>Real dark &amp; light screenshots captured directly from the compiled <code>dist/ui/index.html</code> bundle using fictional <code>@example.com</code> accounts and sample tasks — zero real credentials, tokens, or user workspaces exposed. Switch <code>EN / 中文</code> anytime from the top-right header toggle.</sub>
@@ -40,7 +40,7 @@ Sub-Second API GPU Racing · Direct Colab API + OAuth2 PKCE · Native GPU Data-P
 > **Colab GPU (`agy-colab`) is an independent open-source project and is not affiliated with or endorsed by Google LLC.**
 > References to “Google”, “Google Colab”, and “Antigravity” are strictly for compatibility and descriptive purposes.
 >
-> **Host Harness Scope**: `v1.3.3` currently targets **Google Antigravity** first. **As soon as any user opens an Issue requesting another harness or MCP host**, support for that harness will be implemented promptly — [Request a Harness](https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml).
+> **Host Harness Scope**: `v1.3.4` currently targets **Google Antigravity** first. **As soon as any user opens an Issue requesting another harness or MCP host**, support for that harness will be implemented promptly — [Request a Harness](https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml).
 
 > **Why I Built This — Because `colab-cli` Is Awful, and Every Open-Source Tool I Tried Still Couldn't Land a GPU**
 >
@@ -56,6 +56,7 @@ Sub-Second API GPU Racing · Direct Colab API + OAuth2 PKCE · Native GPU Data-P
 
 ## Highlights
 
+- **Persistent Background Keep-Alive Daemon & Zero-Token Auto ETA (`v1.3.4`)**: A singleton detached `colab-run keepalive --daemon` worker keeps TFE heartbeats and `proxyToken` renewals alive after the chat/IDE or MCP server closes (auto-exits once no active runtimes remain), with an idle-guarded companion `shell`-kernel heartbeat for detached background jobs that still lets genuinely idle VMs be reclaimed. Task Pool ETAs are now recomputed locally at **0 LLM tokens** from tqdm / Keras / `AGY_PROGRESS` log signals, measured step durations, progress rate, and per-agent history calibration.
 - **Native Google Drive Mounting (`v1.3.3`)**: Mount the owning Google account's native Google Drive onto any claimed Colab runtime (`/content/drive`) via `colab_mount_drive`, zero-token `dist/colab-run.mjs drive-mount`, or the Sidecar GPU card **`📁 Mount Drive`** modal — with `login_hint` multi-account safety, silent zero-popup reuse after first-time account consent, retryable confirmation, and `MyDrive` directory preview.
 - **Native GPU Data-Plane Execution & Zero-Leak HuggingFace Model Hub (`v1.3.2`)**: Run Python & shell code, detached background jobs, log streaming, and file transfers directly over Colab Jupyter WebSocket/HTTP proxies via `colab_exec`, `colab_exec_logs`, `colab_files`, `colab_kernel`, or zero-token `dist/colab-run.mjs` (even for pure-OAuth accounts without `colab-cli`). Manage multiple named HuggingFace tokens in the dedicated **`🤗 Model Hub` (`🤗 模型凭据`)** tab (`hub-secrets.json` mode `0600`) with online verification and silent runtime injection (`HF_TOKEN`, `HF_HUB_ENABLE_HF_TRANSFER`) that never leaks raw tokens into the LLM context.
 - **Zero-Waste Agent Collaboration, Server-Side Long-Polling & Atomic Auto-Claim Racing**: Replaces high-frequency timer polling and 5–8 minute LLM heartbeat loops with an event-driven workflow that preserves Prompt Cache locality and eliminates >70% idle orchestration token waste. `colab_race_start` / `colab_race_status` accept optional `waitSec` (`0..45`, blocking inside the MCP server via `RaceManager.waitForUpdate`) and `autoClaim` (atomically claiming won `READY` cards before returning), while `colab_status` exposes `COLAB_CLI_CONFIG_DIR` directly on `READY` lines.
@@ -146,7 +147,7 @@ Sub-Second API GPU Racing · Direct Colab API + OAuth2 PKCE · Native GPU Data-P
 
 ### Option A: Portable Release Bundle (Recommended · Zero `npm install`)
 
-1. Download **`agy-colab-v1.3.3.zip`** (Windows) or **`agy-colab-v1.3.3.tar.gz`** (macOS / Linux) from [**GitHub Releases**](https://github.com/Gruu6y/Colab-GPU/releases/latest) (verify checksums against `SHA256SUMS.txt`).
+1. Download **`agy-colab-v1.3.4.zip`** (Windows) or **`agy-colab-v1.3.4.tar.gz`** (macOS / Linux) from [**GitHub Releases**](https://github.com/Gruu6y/Colab-GPU/releases/latest) (verify checksums against `SHA256SUMS.txt`).
 2. Extract the archive and run the bundled installer from the extracted `agy-colab/` folder:
 
 ```bash
@@ -172,7 +173,7 @@ npm run install:plugin
 
 ### Need Another Harness? (Claude Code / Cursor / Codex / Windsurf / Cline / etc.)
 
-`v1.3.3` temporarily supports **Google Antigravity** first (MCP Stdio + `ui://` MCP App global sidecar panel).
+`v1.3.4` temporarily supports **Google Antigravity** first (MCP Stdio + `ui://` MCP App global sidecar panel).
 If you want **Colab GPU** running on another coding harness or MCP client, please **[open a Harness Support Issue](https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml)** naming your harness — we will add native adapter/UI/skill support right away!
 
 ---
@@ -195,7 +196,7 @@ The bundled skill [`skills/colab-agent-workflow/SKILL.md`](./skills/colab-agent-
 ## FAQ
 
 - **Which host harnesses are currently supported?**
-  **Google Antigravity** is fully supported out of the box in `v1.3.3`. Because this plugin speaks standard MCP (`@modelcontextprotocol/sdk` + `@modelcontextprotocol/ext-apps`), adapting to other harnesses (Claude Code, Cursor, Codex, Windsurf, Cline, Zed, etc.) is straightforward — **open an Issue and we will add support immediately**.
+  **Google Antigravity** is fully supported out of the box in `v1.3.4`. Because this plugin speaks standard MCP (`@modelcontextprotocol/sdk` + `@modelcontextprotocol/ext-apps`), adapting to other harnesses (Claude Code, Cursor, Codex, Windsurf, Cline, Zed, etc.) is straightforward — **open an Issue and we will add support immediately**.
 - **Where are HuggingFace tokens stored, and can the LLM ever read them?**
   Tokens saved in the **`🤗 Model Hub` (`🤗 模型凭据`)** tab are stored solely in `${PLUGIN_DATA}/hub-secrets.json` (`0o600` permissions) behind app-only UI tools (`app_hub_*`). The LLM only sees token IDs, labels, and masked previews (`hf_ab...xyz`), and `scrubSecretsFromText` redacts all stored secrets from MCP responses and `colab-run.mjs` CLI outputs before anything returns to the model.
 - **Do I need to configure my own Google Cloud OAuth app?**
@@ -274,7 +275,7 @@ Any fork, modification, port, or redistribution must comply with all three requi
   author       = {Gruu6y},
   title        = {{Colab GPU (agy-colab): Direct Google Colab GPU Orchestrator, Multi-Exit Proxy Pool & Agent Task Cockpit}},
   year         = {2026},
-  version      = {1.3.3},
+  version      = {1.3.4},
   license      = {GPL-3.0-only},
   url          = {https://github.com/Gruu6y/Colab-GPU}
 }

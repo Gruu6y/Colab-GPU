@@ -5,21 +5,30 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 本项目遵循语义化版本（SemVer）规范，记录各正式版本的新增功能、架构变更、安全加固与缺陷修复。
 
-## [Unreleased]
+## [1.3.4] - 2026-12-09
 
 ### English Summary
 
 #### Added & Changed
+- **Persistent Cross-Platform Keep-Alive Daemon (`colab/keepalive-daemon.ts`, `#22`)**:
+  - Previously `KeepAliveManager` only lived inside the MCP stdio process, so closing the chat/IDE or restarting the MCP server stopped all TFE `/keep-alive/` heartbeats and proxy token renewals. A singleton detached worker (`node dist/colab-run.mjs keepalive --daemon`, coordinated through domain-locked `keepalive-state.json` / spawn lock) now auto-starts when an eligible keep-alive runtime is active and `persistentKeepAlive` is enabled, survives MCP/IDE restarts, deduplicates pings with the in-process manager, falls back in-process if the daemon exits, stops before plugin self-updates, and auto-exits when zero eligible runtimes remain.
+  - New CLI: `colab-run keepalive [--status | --start | --stop | --once | --daemon] [--force] [--json]`.
+  - `hydrateFromStore()` now reads `runtimeSessions[endpoint].tokenExpiresAt` for pure-OAuth accounts.
+- **Idle-Guarded Companion `shell`-Kernel Heartbeat (`#22`)**: refreshes `last_activity` on the isolated companion kernel every 3 minutes only for enabled `in_use` cards with idle kernels (no-op when VRAM/GPU/Task Pool activity is present, lightweight `/tmp/agy_jobs` + `/proc` probe otherwise, never spawning kernels on untouched VMs), and auto-pauses after 3 genuinely idle probes so the idle-burn watchdog and Colab reclamation still work.
+- **Settings**: new app-only `persistentKeepAlive` and `kernelKeepAlive` toggles (default on, zero new model-visible tools); daemon/kernel pulse status in `RuntimeCard` tooltips.
 - **Zero-Token Automatic Task Pool ETA (`state/task-eta.ts`, `colab/progress-signal.ts`)**:
   - `PoolTask.autoEta` (`finishAt`, `remainingMinutes`, `lowMinutes`/`highMinutes`, `source`, `confidence`) is recomputed locally on every Task Pool write inside the `tasks` domain lock — no LLM turns. Priority: fresh `tqdm`/`log` signal → `steps` calibration (measured actual/estimated ratio of finished steps; parallel running shards overlap) → smoothed `progress`-rate extrapolation blended with the Agent prior → per-agent `history` calibration.
   - `colab-run logs --follow --task-id` now parses tqdm bars (nested bars → outermost, per-epoch resets combined with `Epoch e/E` hints), Keras progbars, and explicit `AGY_PROGRESS <pct> [ETA <sec|Nm|Nh>]` lines, pushing throttled progress + remaining-time signals.
   - Step `startedAt` / `finishedAt` are auto-stamped on status transitions; completed tasks record actual/initial-estimate ratios in `eta-calibration.json` (median, clamped `0.33–3`, ≥ 3 samples, failed tasks excluded).
   - Explicit Agent revisions (`--eta`, `estimatedMinutes`, `estimatedFinishAt`) still win until fresh evidence arrives after them; `estimatedMinutes` / `estimatedFinishAt` semantics are unchanged.
-  - The idle-burn watchdog, `colab_task_*` summaries, `task-ping` output, and the panel ETA pill (with source label, confidence tooltip, and low-confidence range) use the effective ETA. Internal tracking (`etaTrack`) is stripped from every public read.
+  - The idle-burn watchdog, keep-alive active-task detection, `colab_task_*` summaries, `task-ping` output, and the panel ETA pill (with source label, confidence tooltip, and low-confidence range) use the effective ETA. Internal tracking (`etaTrack`) is stripped from every public read.
 
 ### 中文摘要
 
 #### 新增与变更
+- **跨平台后台常驻保活守护进程（`#22`）**：此前保活仅运行在 MCP stdio 进程内，关闭聊天/IDE 或重启 MCP 服务即中断 TFE 心跳与 `proxyToken` 续期。现新增单例 detached 后台进程 `colab-run keepalive --daemon`（基于分域文件锁协调），在存在可保活实例且开启 `persistentKeepAlive` 时自动拉起，跨 MCP/IDE 重启存活、与进程内保活去重、守护进程退出时自动回退进程内、插件自更新前自动停止，无活跃实例时自动退出。新增 CLI `colab-run keepalive [--status | --start | --stop | --once | --daemon]`。
+- **空闲守卫的伴生 `shell` 内核心跳（`#22`）**：仅对已启用保活且内核空闲的 `in_use` 卡每 3 分钟刷新伴生内核 `last_activity`；连续 3 次真实空闲探测后自动暂停，确保防空烧看门狗与 Colab 回收机制正常生效。
+- **设置项**：新增面板专属开关 `persistentKeepAlive` / `kernelKeepAlive`（默认开启，不新增模型可见工具），显卡卡片提示显示守护进程/内核心跳状态。
 - **零 Token 任务池自动 ETA**：每次任务池写入时在本地（`tasks` 分域锁内）重算 `autoEta`，不消耗 LLM 回合；优先级为 tqdm/日志信号 → 步骤耗时校准 → 进度速率外推（与 Agent 初始预估加权融合）→ 按 Agent 的历史校准。`colab-run logs --follow --task-id` 自动解析 tqdm / Keras 进度条与 `AGY_PROGRESS` 标记行；面板 ETA 标签显示来源、可信度与低可信度区间，防空烧看门狗同步改用有效 ETA。Agent 显式修正的 ETA 在新证据出现前仍然优先。
 
 ## [1.3.3] - 2026-12-06
