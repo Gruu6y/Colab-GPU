@@ -4,11 +4,11 @@
 
 # Colab GPU
 
-**Sub-Second Direct-API Colab GPU Racer, Native Runtime Executor & Bilingual Agent Cockpit**
+**Sub-Second Direct-API Colab GPU Racer, Native Runtime Executor & Zero-Token Agent Task Pool**
 
 **English (Current)** | [简体中文](./docs/README.zh-CN.md)
 
-[**Roadmap**](./docs/ROADMAP.md) · [**Architecture**](./.github/ARCHITECTURE.md) · [**Changelog**](./CHANGELOG.md) · [**Releases**](https://github.com/Gruu6y/Colab-GPU/releases) · [**Discussions**](https://github.com/Gruu6y/Colab-GPU/discussions) · [**Issues**](https://github.com/Gruu6y/Colab-GPU/issues)
+[**Task Pool**](#task-pool) · [**Roadmap**](./docs/ROADMAP.md) · [**Architecture**](./.github/ARCHITECTURE.md) · [**Changelog**](./CHANGELOG.md) · [**Releases**](https://github.com/Gruu6y/Colab-GPU/releases) · [**Discussions**](https://github.com/Gruu6y/Colab-GPU/discussions) · [**Issues**](https://github.com/Gruu6y/Colab-GPU/issues)
 
 <p>
   <a href="https://github.com/Gruu6y/Colab-GPU/releases"><img src="https://img.shields.io/github/v/release/Gruu6y/Colab-GPU?style=flat-square&color=3186ff&label=Release" alt="Latest Release" /></a>
@@ -64,19 +64,41 @@
 | **🤗 Zero-Leak Model Hub** | Dedicated **`🤗 Model Hub`** tab storing multiple named HuggingFace tokens in `hub-secrets.json` (`0600`) with online `whoami-v2` verification, `hf_transfer`, silent runtime injection, and full secret scrubbing. |
 | **🛡️ Persistent Daemon & Watchdog** | Detached `colab-run keepalive --daemon` keeps TFE heartbeats & `proxyToken` renewals alive after IDE/MCP close, paired with idle-guarded companion kernel pulses, Ghost GPU radar, compact RAM/Disk bars, and persistent Snooze. |
 | **🌐 Multi-Exit Proxy & Auth** | `direct` / `single` / multi-node `pool` (`per_account`, `fastest`, `round_robin`) with exponential circuit breaker & credential redaction, isolated PKCE OAuth, in-place credential **Freeze / Unfreeze**, safe delete, and 90-day FIFO CU ledger. |
-| **📋 Multi-Card Leases & Auto-ETA** | Cross-process OS `file-lock`, atomic `1..4` GPU sharding, zero-token `task-ping.mjs` updates, and local **0-LLM-token Auto-ETA** calibrated from `tqdm` / Keras / `AGY_PROGRESS` logs, step durations, progress rate, and per-agent history. |
+| **[📋 Multi-Card Leases & Auto-ETA](#task-pool)** | Cross-process OS `file-lock`, atomic `1..4` GPU sharding, zero-token `task-ping.mjs` updates, and local **0-LLM-token Auto-ETA** calibrated from `tqdm` / Keras / `AGY_PROGRESS` logs, step durations, progress rate, and per-agent history. |
 
 <details>
-<summary><strong>📸 More Real UI Screenshots: Task Pool (Zero-Token Auto-ETA) &amp; 🤗 Model Hub</strong></summary>
+<summary><strong>📸 Real UI Preview: 🤗 Zero-Leak HuggingFace Model Hub</strong></summary>
 
-<p align="center">
-  <img src="docs/images/tasks-dark.png" width="100%" alt="Colab GPU Task Pool with Multi-Card Sharding and Zero-Token Auto-ETA" />
-</p>
 <p align="center">
   <img src="docs/images/hub-dark.png" width="100%" alt="Colab GPU Zero-Leak HuggingFace Model Hub" />
 </p>
 
 </details>
+
+---
+
+<a id="task-pool"></a>
+
+## Signature Feature: Multi-Agent Task Pool & Zero-Token Auto-ETA
+
+Instead of leaving multi-hour Colab jobs running blind in a terminal—or burning thousands of LLM tokens on 5-minute polling timers—Colab GPU ships a cross-process, OS-file-locked **Task Pool (`📋 Task Pool`)** where concurrent agents orchestrate `1–4` sharded GPUs with live telemetry and **0-LLM-token Auto-ETA**:
+
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/tasks-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/images/tasks-light.png" />
+  <img src="docs/images/tasks-dark.png" width="100%" alt="Colab GPU Task Pool: Multi-Agent 2-GPU Sharding and Zero-Token Auto-ETA" />
+</picture>
+
+<sub>Live Task Pool view (auto-adapts to dark/light mode): <code>agent-trainer</code> shards Qwen2.5-14B LoRA + vLLM eval across <code>G4 96G</code> &amp; <code>H100 80G</code> (<code>tqdm</code>-calibrated at 0 LLM tokens), <code>agent-vision</code> runs detached SDXL distillation on <code>L4</code> (step-calibrated ETA), and completed runs record calibration baselines.</sub>
+
+</div>
+
+- **🧩 Multi-Agent & `1–4` GPU Sharding**: Multiple sibling agents (`sourceAgent`) register negotiated jobs (`colab_task_create`) onto one file-locked board (`tasks.json`), binding `1..4` GPUs (`assignedEndpoints`) per task and routing individual pipeline steps (`steps[].assignedEndpoint` / `minVramGb`) to dedicated shards with live per-card `GPU %` pills and instant `⚠️ Bound GPU Offline` alerts.
+- **⏱️ 4-Tier Zero-Token Auto-ETA**: Agents report a rough `estimatedMinutes` **once** at creation; `task-eta.ts` continuously recalibrates finish clock, remaining window, and confidence `%` locally at **0 LLM tokens** in priority order: **① `tqdm` / Keras / `AGY_PROGRESS` logs** (with `Epoch e/E` multi-epoch projection) → **② finished-step `actual/est` ratio** (parallel-shard aware) → **③ smoothed progress velocity** → **④ per-agent history median** (`eta-calibration.json`).
+- **📡 0-Token Background Sync (`colab-run.mjs` & `task-ping.mjs`)**: Detached jobs and local scripts keep the board live without waking the model—`colab-run.mjs logs --follow --task-id <id>` parses training bars automatically, while `task-ping.mjs` updates `--progress`, `--text`, and `--step-status` / `--step-note` with full proxy and secret scrubbing.
+- **🛡️ Watchdog-Coupled Burn Protection**: The Idle-Burn Watchdog tracks each task's effective finish time (`autoEta.finishAt ?? estimatedFinishAt`), suppressing false idle alarms while kernels compute within their calibrated ETA window and alerting immediately when a task goes **Overdue** or finishes without releasing its GPUs.
 
 ---
 

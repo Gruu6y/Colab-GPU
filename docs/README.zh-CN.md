@@ -4,11 +4,11 @@
 
 # Colab GPU · Antigravity Colab 算力驾驶舱
 
-**亚秒级直连 API 抢卡引擎 · 原生数据面执行与 Drive 挂载 · 中英双语 Agent 控制台**
+**亚秒级直连 API 抢卡引擎 · 原生数据面执行与 Drive 挂载 · 零 Token 多 Agent 任务池驾驶舱**
 
 [English](../README.md) | **简体中文 (当前)**
 
-[**路线图与多宿主**](./ROADMAP.md) · [**架构宪章**](../.github/ARCHITECTURE.md) · [**更新日志**](../CHANGELOG.md) · [**下载发布包**](https://github.com/Gruu6y/Colab-GPU/releases) · [**社区讨论**](https://github.com/Gruu6y/Colab-GPU/discussions) · [**问题反馈**](https://github.com/Gruu6y/Colab-GPU/issues)
+[**特色任务池**](#task-pool) · [**路线图与多宿主**](./ROADMAP.md) · [**架构宪章**](../.github/ARCHITECTURE.md) · [**更新日志**](../CHANGELOG.md) · [**下载发布包**](https://github.com/Gruu6y/Colab-GPU/releases) · [**社区讨论**](https://github.com/Gruu6y/Colab-GPU/discussions) · [**问题反馈**](https://github.com/Gruu6y/Colab-GPU/issues)
 
 <p>
   <a href="https://github.com/Gruu6y/Colab-GPU/releases"><img src="https://img.shields.io/github/v/release/Gruu6y/Colab-GPU?style=flat-square&color=3186ff&label=Release" alt="Latest Release" /></a>
@@ -64,19 +64,41 @@
 | **🤗 零泄漏模型凭据库** | 独立 **`🤗 模型凭据`** 页面将多份命名 HF Token 隔离存于 `hub-secrets.json`（`0600`），支持 `whoami-v2` 校验、`hf_transfer`、远端静默注入与全链路脱敏。 |
 | **🛡️ 常驻保活守护 & 防空烧** | 脱离主进程的 `colab-run keepalive --daemon` 在关闭 IDE/重启 MCP 后继续维持 TFE 心跳与 `proxyToken` 续期；配合空闲守卫伴生内核心跳、幽灵卡监测、紧凑 RAM/磁盘条与持久化静音（Snooze）。 |
 | **🌐 多出口代理池 & 账号管控** | `direct` / `single` / 多节点 `pool`（`per_account`、`fastest`、`round_robin`）含指数熔断与账密脱敏；隔离 PKCE OAuth、原地 **冻结 / 解冻**、安全删号与 90 天 FIFO 算力账本。 |
-| **📋 多卡分片租约 & 零 Token ETA** | 跨进程 OS `file-lock`、单会话 `1..4` 卡原子分片认领、零 Token `task-ping.mjs` 进度上报，以及基于 `tqdm`/Keras/`AGY_PROGRESS` 日志、步骤实测与历史校准的本地 **0 Token 自动 ETA**。 |
+| **[📋 多卡分片租约 & 零 Token ETA](#task-pool)** | 跨进程 OS `file-lock`、单会话 `1..4` 卡原子分片认领、零 Token `task-ping.mjs` 进度上报，以及基于 `tqdm`/Keras/`AGY_PROGRESS` 日志、步骤实测与历史校准的本地 **0 Token 自动 ETA**。 |
 
 <details>
-<summary><strong>📸 更多实机界面截图：任务池（零 Token 自动 ETA）与 🤗 模型凭据库</strong></summary>
+<summary><strong>📸 实机界面预览：🤗 零泄漏 HuggingFace 模型凭据库</strong></summary>
 
-<p align="center">
-  <img src="./images/tasks-dark-zh.png" width="100%" alt="Colab GPU 任务池：多卡分片与零 Token 自动 ETA" />
-</p>
 <p align="center">
   <img src="./images/hub-dark-zh.png" width="100%" alt="Colab GPU 零泄漏 HuggingFace 模型凭据库" />
 </p>
 
 </details>
+
+---
+
+<a id="task-pool"></a>
+
+## 特色功能：多 Agent 任务池与零 Token 自动 ETA
+
+告别无状态 CLI 脚本“长训黑盒盲跑”或 Agent 每隔 5 分钟定时轮询白烧数千上下文 Token 的痛点——Colab GPU 内置跨进程文件锁保护的 **任务池（`📋 任务池`）**，支持多会话 Agent 并发登记、`1–4` 卡并行分片追踪与 **0 LLM Token 本地自动校准 ETA**：
+
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./images/tasks-dark-zh.png" />
+  <source media="(prefers-color-scheme: light)" srcset="./images/tasks-light-zh.png" />
+  <img src="./images/tasks-dark-zh.png" width="100%" alt="Colab GPU 任务池：多 Agent 双卡分片与零 Token 自动校准 ETA" />
+</picture>
+
+<sub>任务池实机截图（自动适配深/浅色主题）：<code>agent-trainer</code> 将 Qwen2.5-14B 微调与 vLLM 评测分片调度至 <code>G4 96G</code> 与 <code>H100 80G</code>（经 <code>tqdm</code> 信号 0 Token 实时校准 ETA），<code>agent-vision</code> 在 <code>L4</code> 上独立运行后台 SDXL 蒸馏（步骤实测校准 ETA），已完成任务自动沉淀历史校准基线。</sub>
+
+</div>
+
+- **🧩 多 Agent 并发与 `1–4` 卡分片看板**：多个并行 Agent（`sourceAgent`）通过 `colab_task_create` 共享同一套 OS 文件锁看板（`tasks.json`）；单任务可原子绑定 `1..4` 张 GPU（`assignedEndpoints`）并将子步骤（`steps[].assignedEndpoint` / `minVramGb`）精确路由到对应分片卡位，实时显示单卡 `GPU %` 负载并在掉卡时秒级告警 `⚠️ 关联 GPU 已离线`。
+- **⏱️ 四级零 Token 自动校准 ETA**：Agent 仅需在创建任务时上报一次粗略 `estimatedMinutes`；`task-eta.ts` 会在本地锁内按四级优先级 **0 LLM Token** 持续修正预计完成时刻、剩余时间窗与可信度：**① `tqdm` / Keras / `AGY_PROGRESS` 日志进度条**（支持 `Epoch e/E` 多轮折算）→ **② 已完成步骤实测比值校准**（自动对齐多卡并行慢分片）→ **③ 进度速率平滑外推** → **④ 按 Agent 维度的历史偏差中位数校准**（`eta-calibration.json`）。
+- **📡 零 Token 后台直报（`colab-run.mjs` & `task-ping.mjs`）**：脱离后台作业无需唤醒大模型即可保持面板鲜活——`colab-run.mjs logs --follow --task-id <id>` 自动流式提取训练进度条并回写 ETA，`task-ping.mjs` 支持脚本直接上报 `--progress`、`--text` 与 `--step-status` / `--step-note`（全链路自动脱敏代理账密与 Token）。
+- **🛡️ 联动防空烧雷达（抑误报 · 抓超期）**：防空烧看门狗实时对齐任务池的有效完成时间（`autoEta.finishAt ?? estimatedFinishAt`）——内核在经校准的 ETA 窗口内满载计算时自动抑制空闲误报并延长显存驻留宽限期；一旦任务 **已超预估（Overdue）** 或已完工却未释放算力卡，立即触发告警防止静默烧干 CU。
 
 ---
 
