@@ -16,6 +16,7 @@ import {
   stopKeepAliveDaemon,
 } from '../colab/keepalive-daemon.js';
 import { RuntimeExecutor, normalizeRemoteLinuxPath } from '../colab/runtime-exec.js';
+import { ProgressSignalTracker, type ProgressSnapshot } from '../colab/progress-signal.js';
 import { scrubSecretsFromText } from '../net/proxy-pool.js';
 import { PluginStore, resolveDataDir } from '../state/store.js';
 
@@ -54,6 +55,8 @@ function printHelp(): void {
     '  exec        --endpoint <ep> (--py <code> | --shell <cmd> | --file <path>)',
     '              [--bg] [--job <id>] [--cwd <dir>] [--timeout <sec>] [--hf-profile <sel>] [--no-hf] [--task-id <id>] [--json]',
     '  logs        --endpoint <ep> --job <id> [--tail <n>] [--offset <bytes>] [--wait <sec>] [--follow] [--task-id <id>] [--json]',
+    '              (--follow --task-id auto-feeds Task Pool progress & ETA from tqdm / Keras bars or',
+    '               "AGY_PROGRESS <pct> [ETA <sec|Nm|Nh>]" log lines at zero LLM token cost)',
     '  kill        --endpoint <ep> --job <id> [--json]',
     '  upload      --endpoint <ep> --local <path> --remote <path> [--tar] [--json]',
     '  download    --endpoint <ep> --remote <path> --local <path> [--json]',
@@ -199,6 +202,53 @@ async function updateTaskBestEffort(
   }
 }
 
+async function pushProgressBestEffort(
+  store: PluginStore,
+  taskId: string | undefined,
+  snap: ProgressSnapshot
+): Promise<void> {
+  if (!taskId?.trim()) return;
+  try {
+    await store.updateTask(taskId.trim(), {
+      progress: snap.progress,
+      ...(snap.remainingSec !== undefined
+        ? { etaSignal: { source: snap.source, remainingSec: snap.remainingSec } }
+        : {}),
+    });
+  } catch {
+    // Non-fatal: task may have been removed or omitted
+  }
+}
+
+/** Throttled zero-token Task Pool progress/ETA pusher fed from job log chunks. */
+class TaskProgressPusher {
+  private readonly tracker = new ProgressSignalTracker();
+  private lastPushMs = 0;
+  private lastPct = -1;
+
+  constructor(
+    private readonly store: PluginStore,
+    private readonly taskId: string | undefined
+  ) {}
+
+  get enabled(): boolean {
+    return Boolean(this.taskId?.trim());
+  }
+
+  async feed(text: string, force = false): Promise<void> {
+    if (!this.enabled || !text) return;
+    const nowMs = Date.now();
+    this.tracker.feed(text, nowMs);
+    const snap = this.tracker.snapshot(nowMs);
+    if (!snap) return;
+    const due = force || nowMs - this.lastPushMs >= 15_000 || Math.abs(snap.progress - this.lastPct) >= 5;
+    if (!due) return;
+    this.lastPushMs = nowMs;
+    this.lastPct = snap.progress;
+    await pushProgressBestEffort(this.store, this.taskId, snap);
+  }
+}
+
 async function outputResult(
   jsonMode: boolean,
   secrets: string[],
@@ -313,6 +363,9 @@ async function run(): Promise<number> {
             offsetBytes,
             waitSec,
           });
+          if (logs.status === 'running') {
+            await new TaskProgressPusher(store, taskId).feed(logs.text, true);
+          }
           await updateTaskBestEffort(
             store,
             taskId,
@@ -327,7 +380,8 @@ async function run(): Promise<number> {
           return logs.status === 'exited' && logs.exitCode && logs.exitCode !== 0 ? 1 : 0;
         }
 
-        // Follow loop until job finishes
+        // Follow loop until job finishes; tqdm / Keras / AGY_PROGRESS lines feed zero-token Task Pool ETA.
+        const pusher = new TaskProgressPusher(store, taskId);
         let lastExitCode: number | null = null;
         while (true) {
           const logs = await executor.getJobLogs(endpoint, jobId, {
@@ -338,6 +392,9 @@ async function run(): Promise<number> {
           if (logs.text) {
             process.stdout.write(scrubSecretsFromText(logs.text, secrets));
             if (!logs.text.endsWith('\n')) process.stdout.write('\n');
+            if (logs.status === 'running') {
+              await pusher.feed(logs.text);
+            }
           }
           offsetBytes = logs.nextOffsetBytes;
           if (logs.status !== 'running') {

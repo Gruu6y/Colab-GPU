@@ -13,9 +13,34 @@ import type {
   ProxyPoolSnapshot,
   ProxyPoolStrategy,
   RuntimeView,
+  TaskAutoEta,
   TaskStatus,
   TaskStepStatus,
 } from '../types';
+
+const AUTO_ETA_SOURCES = new Set<TaskAutoEta['source']>(['tqdm', 'log', 'steps', 'progress', 'history']);
+
+function normalizeAutoEta(raw: unknown): TaskAutoEta | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const r = raw as Partial<TaskAutoEta>;
+  if (typeof r.finishAt !== 'string' || !Number.isFinite(Date.parse(r.finishAt))) return undefined;
+  if (typeof r.source !== 'string' || !AUTO_ETA_SOURCES.has(r.source)) return undefined;
+  const num = (v: unknown, fallback: number): number =>
+    typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : fallback;
+  const remainingMinutes = num(r.remainingMinutes, 0);
+  return {
+    finishAt: r.finishAt,
+    remainingMinutes,
+    lowMinutes: num(r.lowMinutes, remainingMinutes),
+    highMinutes: num(r.highMinutes, remainingMinutes),
+    source: r.source,
+    confidence: Math.min(1, num(r.confidence, 0.5)),
+    computedAt:
+      typeof r.computedAt === 'string' && Number.isFinite(Date.parse(r.computedAt))
+        ? r.computedAt
+        : new Date().toISOString(),
+  };
+}
 
 export interface GpuSpec {
   id: GpuCandidateId;
@@ -469,6 +494,7 @@ export function normalizeDashboardSnapshot(
                 ? 100
                 : 0;
           const progress = Math.max(0, Math.min(100, Math.round(rawProg)));
+          const autoEta = normalizeAutoEta(t.autoEta);
           return {
             id: typeof t.id === 'string' && t.id.trim() ? t.id : `task-${idx + 1}`,
             title: t.title || '未命名任务',
@@ -490,6 +516,7 @@ export function normalizeDashboardSnapshot(
             ...(typeof t.estimatedFinishAt === 'string' && t.estimatedFinishAt
               ? { estimatedFinishAt: t.estimatedFinishAt }
               : {}),
+            ...(autoEta ? { autoEta } : {}),
             steps,
             createdAt: typeof t.createdAt === 'string' && t.createdAt ? t.createdAt : new Date().toISOString(),
             ...(typeof t.startedAt === 'string' && t.startedAt ? { startedAt: t.startedAt } : {}),

@@ -56,10 +56,15 @@ If you need new GPUs:
    - Set realistic `estimatedMinutes` (> 0) and bind all shards via `assignedEndpoints` (or `assignedEndpoint` + `steps[].assignedEndpoint`).
    - Save the returned `taskPingCommand` (`node "<dist/task-ping.mjs>" <taskId> ...`).
 2. **Zero-token updates from scripts/workers**:
-   - Have your local runner or background command invoke `taskPingCommand` periodically (e.g. per step or milestone) with `--progress`, `--text`, `--eta`, `--step`, `--step-status`, `--step-note`.
+   - Have your local runner or background command invoke `taskPingCommand` periodically (e.g. per step or milestone) with `--progress`, `--text`, `--step`, `--step-status`, `--step-note`.
    - When finishing outside an LLM turn is NOT applicable, report genuine phase changes via `colab_task_update`.
-3. **Idle-burn watchdog awareness**:
-   - While `kernelBusy` and `Date.now() <= estimatedFinishAt`, the watchdog suppresses false `keepalive_idle` alarms and extends `vram_resident` grace automatically. Update `--eta` if a task runs significantly longer than planned.
+3. **Automatic ETA (zero token, no re-estimation turns)**:
+   - The plugin corrects the ETA locally (`task.autoEta`, with `source`), in this priority: `tqdm`/`log` signal → `steps` calibration → `progress` rate → per-agent `history`.
+   - For background jobs, run `colab-run.mjs logs --endpoint <ep> --job <id> --follow --task-id <taskId>` in a local background process: tqdm / Keras bars (with `Epoch e/E` hints) are parsed automatically. Scripts without bars can print `AGY_PROGRESS <pct> [ETA <sec|Nm|Nh>]`.
+   - Give `steps[].estMinutes` when a job has distinct phases; finished-step timings calibrate the rest.
+   - Do NOT spend LLM turns re-estimating. Pass `--eta` / `estimatedMinutes` only when you have genuinely new information (it overrides auto ETA until fresh evidence arrives).
+4. **Idle-burn watchdog awareness**:
+   - While `kernelBusy` and `Date.now() <=` the effective finish time (`autoEta.finishAt`, else `estimatedFinishAt`), the watchdog suppresses false `keepalive_idle` alarms and extends `vram_resident` grace automatically.
 
 ## 4. Direct Data-Plane Execution & Zero-Leak Model Hub (`v1.3.2+`)
 

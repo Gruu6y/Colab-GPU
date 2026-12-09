@@ -287,6 +287,18 @@ export interface PoolTaskStep {
   estMinutes?: number;
 }
 
+export type AutoEtaSource = 'tqdm' | 'log' | 'steps' | 'progress' | 'history';
+
+export interface TaskAutoEta {
+  finishAt: string;
+  remainingMinutes: number;
+  lowMinutes: number;
+  highMinutes: number;
+  source: AutoEtaSource;
+  confidence: number;
+  computedAt: string;
+}
+
 export interface PoolTask {
   id: string;
   title: string;
@@ -301,6 +313,7 @@ export interface PoolTask {
   accountLabel?: string;
   estimatedMinutes?: number;
   estimatedFinishAt?: string;
+  autoEta?: TaskAutoEta;
   steps: PoolTaskStep[];
   createdAt: string;
   startedAt?: string;
