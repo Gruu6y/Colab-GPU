@@ -29,9 +29,9 @@
   ],
   "scripts": {
     "build:ui": "vite build",
-    "build:server": "esbuild src/server/index.ts --bundle --platform=node --format=esm --packages=external --outfile=dist/server.mjs && esbuild src/server/cli/task-ping.ts --bundle --platform=node --format=esm --packages=external --outfile=dist/task-ping.mjs && esbuild src/server/cli/colab-run.ts --bundle --platform=node --format=esm --packages=external --outfile=dist/colab-run.mjs",
-    "typecheck": "tsc --noEmit && tsc -p tsconfig.server.json --noEmit",
-    "build": "npm run build:ui && npm run build:server",
+    "build:server": "node scripts/build-server.mjs",
+    "typecheck": "node scripts/run-parallel.mjs \"tsc --noEmit\" \"tsc -p tsconfig.server.json --noEmit\"",
+    "build": "node scripts/run-parallel.mjs \"vite build\" \"node scripts/build-server.mjs\"",
     "install:plugin": "node scripts/install-plugin.mjs",
     "update:plugin": "node scripts/update-plugin.mjs",
     "package:release": "node scripts/package-release.mjs",

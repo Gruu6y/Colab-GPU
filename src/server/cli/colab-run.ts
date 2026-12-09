@@ -134,6 +134,10 @@ function parseCliArgs(argv: string[]): ParsedArgs {
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
+    if (arg === '-h') {
+      flags.set('help', true);
+      continue;
+    }
     if (!arg.startsWith('--')) {
       positionals.push(arg);
       continue;
@@ -263,6 +267,56 @@ async function outputResult(
   }
 }
 
+function validateCliCommandArgs(cmd: string, parsed: ParsedArgs): void {
+  switch (cmd) {
+    case 'exec': {
+      requireFlag(parsed, 'endpoint');
+      const py = strFlag(parsed, 'py');
+      const shell = strFlag(parsed, 'shell');
+      const filePath = strFlag(parsed, 'file');
+      if (!filePath?.trim() && !(py ?? shell ?? '').trim()) {
+        throw new Error('请通过 --py、--shell 或 --file 指定要执行的代码');
+      }
+      return;
+    }
+    case 'logs':
+    case 'kill':
+      requireFlag(parsed, 'endpoint');
+      requireFlag(parsed, 'job');
+      return;
+    case 'upload':
+      requireFlag(parsed, 'endpoint');
+      requireFlag(parsed, 'local');
+      normalizeRemoteLinuxPath(requireFlag(parsed, 'remote'));
+      return;
+    case 'download':
+      requireFlag(parsed, 'endpoint');
+      requireFlag(parsed, 'remote');
+      requireFlag(parsed, 'local');
+      return;
+    case 'ls':
+    case 'drive-mount':
+      requireFlag(parsed, 'endpoint');
+      return;
+    case 'kernel': {
+      requireFlag(parsed, 'endpoint');
+      const action = parsed.positionals[1];
+      if (action !== 'list' && action !== 'interrupt' && action !== 'restart' && action !== 'sync-hf') {
+        throw new Error(`未知 kernel 子操作: ${action || '(missing)'}，支持 list|interrupt|restart|sync-hf`);
+      }
+      return;
+    }
+    case 'hf-pull':
+      requireFlag(parsed, 'endpoint');
+      requireFlag(parsed, 'repo');
+      return;
+    case 'keepalive':
+      return;
+    default:
+      throw new Error(`未知子命令: ${cmd}，使用 --help 查看帮助`);
+  }
+}
+
 async function run(): Promise<number> {
   const parsed = parseCliArgs(process.argv.slice(2));
   const cmd = parsed.positionals[0];
@@ -273,15 +327,19 @@ async function run(): Promise<number> {
     return 0;
   }
 
-  const dataDir = strFlag(parsed, 'data-dir')?.trim() || resolveDataDir();
-  const store = new PluginStore(dataDir);
-  await store.ensureInitialized();
-  const auth = new AuthManager(store);
-  const api = new ColabApiClient(store, auth);
-  const executor = new RuntimeExecutor(store, api);
-  const secrets = await store.listHubSecretValues().catch(() => []);
+  let secrets: string[] = [];
+  let executor: RuntimeExecutor | null = null;
 
   try {
+    validateCliCommandArgs(cmd, parsed);
+
+    const dataDir = strFlag(parsed, 'data-dir')?.trim() || resolveDataDir();
+    const store = new PluginStore(dataDir);
+    await store.ensureInitialized();
+    const auth = new AuthManager(store);
+    const api = new ColabApiClient(store, auth);
+    executor = new RuntimeExecutor(store, api);
+    secrets = await store.listHubSecretValues().catch(() => []);
     switch (cmd) {
       case 'exec': {
         const endpoint = requireFlag(parsed, 'endpoint');
@@ -678,7 +736,7 @@ async function run(): Promise<number> {
           const onSigInt = () => {
             const sid = activeSessionId;
             activeSessionId = null;
-            if (sid) {
+            if (sid && executor) {
               void executor.cancelDriveMount(sid).finally(() => process.exit(130));
             } else {
               process.exit(130);
@@ -853,7 +911,7 @@ async function run(): Promise<number> {
     }
     return 1;
   } finally {
-    executor.dispose();
+    executor?.dispose();
   }
 }
 

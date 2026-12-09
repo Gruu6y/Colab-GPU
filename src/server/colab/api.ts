@@ -6,6 +6,9 @@ import type { AuthManager } from './auth.js';
 
 const COLAB_DOMAIN = 'https://colab.research.google.com';
 const TUN_ENDPOINT = '/tun/m';
+const UUID_HYPHEN_RE = /-/g;
+const HTTP_URL_RE = /https?:\/\/[^\s"'<>]+/gi;
+const TRAILING_SLASHES_RE = /\/+$/;
 
 export const ASSIGN_GET_TIMEOUT_MS = 15_000;
 export const ASSIGN_POST_TIMEOUT_MS = 45_000;
@@ -49,7 +52,7 @@ export type AssignResult =
     };
 
 export function uuidToWebSafeBase64(uuid: string): string {
-  const transformed = uuid.replace(/-/g, '_');
+  const transformed = uuid.replace(UUID_HYPHEN_RE, '_');
   return transformed + '.'.repeat(Math.max(0, 44 - transformed.length));
 }
 
@@ -153,7 +156,7 @@ function classifyAssignOutcome(
 }
 
 function containsHostname(text: string, expectedHost: string): boolean {
-  const matches = text.match(/https?:\/\/[^\s"'<>]+/gi);
+  const matches = text.match(HTTP_URL_RE);
   if (!matches) return false;
   for (const rawUrl of matches) {
     try {
@@ -388,7 +391,7 @@ export class ColabApiClient {
   constructor(store: PluginStore, auth: AuthManager, options?: { colabDomain?: string }) {
     this.store = store;
     this.auth = auth;
-    this.colabDomain = (options?.colabDomain || COLAB_DOMAIN).replace(/\/+$/, '');
+    this.colabDomain = (options?.colabDomain || COLAB_DOMAIN).replace(TRAILING_SLASHES_RE, '');
   }
 
   async getCcuInfo(accountId: string): Promise<CcuInfo> {

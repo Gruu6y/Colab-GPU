@@ -10,7 +10,7 @@ import {
   maskProxyUrl,
   normalizeProxyPoolNodes,
   probeEndpointsWithEphemeralProxy,
-  scrubProxyCredentialsFromText,
+  scrubSecretsFromText,
   type EndpointProbeDetail,
   type ProxyNodeConfig,
   type ProxyPoolManager,
@@ -61,13 +61,11 @@ function collectErrorText(err: unknown): string {
   return parts.filter(Boolean).join(' ');
 }
 
-function isProxyAuthError(err: unknown): boolean {
-  const upper = collectErrorText(err).toUpperCase();
+function isProxyAuthUpper(upper: string): boolean {
   return upper.includes('PROXY AUTHENTICATION') || upper.includes('(407)');
 }
 
-export function isRetryableNetworkError(err: unknown): boolean {
-  const text = collectErrorText(err).toUpperCase();
+function isRetryableUpper(text: string): boolean {
   return (
     text.includes('TIMEOUTERROR') ||
     text.includes('ABORTERROR') ||
@@ -91,13 +89,15 @@ export function isRetryableNetworkError(err: unknown): boolean {
   );
 }
 
-export function formatReadableNetworkError(err: unknown): string {
-  const raw = collectErrorText(err);
-  const upper = raw.toUpperCase();
-  const rawDetail = err instanceof Error ? err.message : String(err);
-  const detail = scrubProxyCredentialsFromText(rawDetail);
+export function isRetryableNetworkError(err: unknown): boolean {
+  return isRetryableUpper(collectErrorText(err).toUpperCase());
+}
 
-  if (upper.includes('PROXY AUTHENTICATION') || upper.includes('(407)')) {
+function formatReadableNetworkErrorWithUpper(err: unknown, upper: string): string {
+  const rawDetail = err instanceof Error ? err.message : String(err);
+  const detail = scrubSecretsFromText(rawDetail);
+
+  if (isProxyAuthUpper(upper)) {
     return `代理认证失败 (407) (${detail})`;
   }
   if (upper.includes('TIMEOUT') || upper.includes('ABORTERROR')) {
@@ -115,6 +115,10 @@ export function formatReadableNetworkError(err: unknown): string {
     return `代理或目标连接被拒绝 (${detail})`;
   }
   return `网络连接失败 (${detail})`;
+}
+
+export function formatReadableNetworkError(err: unknown): string {
+  return formatReadableNetworkErrorWithUpper(err, collectErrorText(err).toUpperCase());
 }
 
 export interface HttpOptions {
@@ -171,6 +175,8 @@ function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+const EMPTY_EXCLUDE_IDS: ReadonlySet<string> = new Set();
+
 export async function httpRequest(url: string, opts: HttpOptions): Promise<HttpResponse> {
   const pool = opts.proxyPool ?? globalProxyPool;
   const fetchImpl = opts.fetchFn ?? undiciFetch;
@@ -179,7 +185,16 @@ export async function httpRequest(url: string, opts: HttpOptions): Promise<HttpR
   const timeoutMs = opts.timeoutMs ?? 15000;
   const allowFailover = opts.allowFailover ?? true;
 
-  const excludedNodeIds = new Set<string>();
+  let excludedNodeIds: Set<string> | undefined;
+  let cachedPoolSize: number | undefined;
+  const getPoolSize = (): number => {
+    if (cachedPoolSize === undefined) {
+      cachedPoolSize = opts.proxyConfig.proxyEnabled
+        ? pool.getEnabledNodeCount(opts.proxyConfig)
+        : 0;
+    }
+    return cachedPoolSize;
+  };
   let failoverUsed = false;
   let attempt = 0;
 
@@ -192,20 +207,16 @@ export async function httpRequest(url: string, opts: HttpOptions): Promise<HttpR
     if (opts.proxyConfig.proxyEnabled) {
       selected = pool.selectNode(opts.proxyConfig, {
         accountId: opts.accountId,
-        excludeNodeIds: excludedNodeIds.size > 0 ? excludedNodeIds : undefined,
+        excludeNodeIds: excludedNodeIds && excludedNodeIds.size > 0 ? excludedNodeIds : undefined,
       });
 
       // On normal retries (e.g. single-proxy setup with retries > 0), relax exclusion if all nodes were tried
-      if (!selected && excludedNodeIds.size > 0 && !failoverUsed && attempt <= maxRetries) {
+      if (!selected && excludedNodeIds && excludedNodeIds.size > 0 && !failoverUsed && attempt <= maxRetries) {
         selected = pool.selectNode(opts.proxyConfig, {
           accountId: opts.accountId,
         });
       }
     }
-
-    const poolSize = opts.proxyConfig.proxyEnabled
-      ? pool.getEnabledNodeCount(opts.proxyConfig)
-      : 0;
 
     const localController = new AbortController();
     let localTimedOut = false;
@@ -221,8 +232,10 @@ export async function httpRequest(url: string, opts: HttpOptions): Promise<HttpR
       headers: opts.headers,
       body: opts.body,
       signal: localController.signal,
-      ...(selected ? { dispatcher: selected.dispatcher } : {}),
     };
+    if (selected) {
+      init.dispatcher = selected.dispatcher;
+    }
 
     const startedAt = performance.now();
     try {
@@ -234,13 +247,15 @@ export async function httpRequest(url: string, opts: HttpOptions): Promise<HttpR
 
       if (selected) {
         if (resp.status === 429) {
-          pool.recordFailure(selected.node.id, 'HTTP 429 触发限流', true, { poolSize });
+          pool.recordFailure(selected.node.id, 'HTTP 429 触发限流', true, { poolSize: getPoolSize() });
+          excludedNodeIds ??= new Set<string>();
           excludedNodeIds.add(selected.node.id);
         } else if (resp.status === 407) {
           pool.recordFailure(selected.node.id, '代理认证失败 (HTTP 407)', false, {
-            poolSize,
+            poolSize: getPoolSize(),
             immediateCooldown: true,
           });
+          excludedNodeIds ??= new Set<string>();
           excludedNodeIds.add(selected.node.id);
           if (
             allowFailover &&
@@ -255,6 +270,7 @@ export async function httpRequest(url: string, opts: HttpOptions): Promise<HttpR
           pool.recordSuccess(selected.node.id, latencyMs);
         } else if (resp.status >= 500) {
           // Avoid pinning retries to a potentially bad gateway proxy
+          excludedNodeIds ??= new Set<string>();
           excludedNodeIds.add(selected.node.id);
         }
       }
@@ -280,17 +296,20 @@ export async function httpRequest(url: string, opts: HttpOptions): Promise<HttpR
         throw err;
       }
 
-      const retryable = isRetryableNetworkError(err);
-      const proxyAuth = isProxyAuthError(err);
+      const upperErr = collectErrorText(err).toUpperCase();
+      const retryable = isRetryableUpper(upperErr);
+      const proxyAuth = isProxyAuthUpper(upperErr);
       const skipTimeoutNodeFailure = localTimedOut && opts.recordTimeoutAsNodeFailure === false;
 
       if (selected && (retryable || proxyAuth) && !skipTimeoutNodeFailure) {
+        const poolSize = getPoolSize();
         // Solo-proxy request timeout must NOT recycle the ProxyAgent and break unrelated concurrent requests
-        pool.recordFailure(selected.node.id, formatReadableNetworkError(err), false, {
+        pool.recordFailure(selected.node.id, formatReadableNetworkErrorWithUpper(err, upperErr), false, {
           poolSize,
           immediateCooldown: proxyAuth,
           skipRecycle: localTimedOut && poolSize === 1,
         });
+        excludedNodeIds ??= new Set<string>();
         excludedNodeIds.add(selected.node.id);
       }
 
@@ -308,14 +327,14 @@ export async function httpRequest(url: string, opts: HttpOptions): Promise<HttpR
         !failoverUsed &&
         selected &&
         opts.proxyConfig.proxyEnabled &&
-        pool.hasHealthyAlternate(opts.proxyConfig, excludedNodeIds)
+        pool.hasHealthyAlternate(opts.proxyConfig, excludedNodeIds ?? EMPTY_EXCLUDE_IDS)
       ) {
         failoverUsed = true;
         continue;
       }
 
       if (retryable || proxyAuth) {
-        throw new Error(formatReadableNetworkError(err));
+        throw new Error(formatReadableNetworkErrorWithUpper(err, upperErr));
       }
       throw err;
     } finally {
@@ -375,7 +394,16 @@ export async function httpFetchRaw(
   const fetchImpl = opts.fetchFn ?? undiciFetch;
   const timeoutMs = opts.timeoutMs ?? 60_000;
   const allowFailover = opts.allowFailover ?? true;
-  const excludedNodeIds = new Set<string>();
+  let excludedNodeIds: Set<string> | undefined;
+  let cachedPoolSize: number | undefined;
+  const getPoolSize = (): number => {
+    if (cachedPoolSize === undefined) {
+      cachedPoolSize = opts.proxyConfig.proxyEnabled
+        ? pool.getEnabledNodeCount(opts.proxyConfig)
+        : 0;
+    }
+    return cachedPoolSize;
+  };
   let failoverUsed = false;
 
   while (true) {
@@ -386,13 +414,9 @@ export async function httpFetchRaw(
     const selected: SelectedProxyNode | null = opts.proxyConfig.proxyEnabled
       ? pool.selectNode(opts.proxyConfig, {
           accountId: opts.accountId,
-          excludeNodeIds: excludedNodeIds.size > 0 ? excludedNodeIds : undefined,
+          excludeNodeIds: excludedNodeIds && excludedNodeIds.size > 0 ? excludedNodeIds : undefined,
         })
       : null;
-
-    const poolSize = opts.proxyConfig.proxyEnabled
-      ? pool.getEnabledNodeCount(opts.proxyConfig)
-      : 0;
 
     const localController = new AbortController();
     let localTimedOut = false;
@@ -413,8 +437,10 @@ export async function httpFetchRaw(
       headers: opts.headers,
       body: opts.body,
       signal: localController.signal,
-      ...(selected ? { dispatcher: selected.dispatcher } : {}),
     };
+    if (selected) {
+      init.dispatcher = selected.dispatcher;
+    }
 
     const startedAt = performance.now();
     try {
@@ -424,9 +450,10 @@ export async function httpFetchRaw(
       if (selected) {
         if (resp.status === 407) {
           pool.recordFailure(selected.node.id, '代理认证失败 (HTTP 407)', false, {
-            poolSize,
+            poolSize: getPoolSize(),
             immediateCooldown: true,
           });
+          excludedNodeIds ??= new Set<string>();
           excludedNodeIds.add(selected.node.id);
           if (
             allowFailover &&
@@ -440,7 +467,7 @@ export async function httpFetchRaw(
             continue;
           }
         } else if (resp.status === 429) {
-          pool.recordFailure(selected.node.id, 'HTTP 429 触发限流', true, { poolSize });
+          pool.recordFailure(selected.node.id, 'HTTP 429 触发限流', true, { poolSize: getPoolSize() });
         } else if (resp.status > 0 && resp.status < 500) {
           pool.recordSuccess(selected.node.id, latencyMs);
         }
@@ -456,15 +483,18 @@ export async function httpFetchRaw(
       };
     } catch (err) {
       cleanup();
-      const proxyAuth = isProxyAuthError(err);
-      const retryable = localTimedOut || (isRetryableNetworkError(err) && !opts.signal?.aborted);
+      const upperErr = collectErrorText(err).toUpperCase();
+      const proxyAuth = isProxyAuthUpper(upperErr);
+      const retryable = localTimedOut || (isRetryableUpper(upperErr) && !opts.signal?.aborted);
       if (selected && (retryable || proxyAuth)) {
+        const poolSize = getPoolSize();
         pool.recordFailure(
           selected.node.id,
-          formatReadableNetworkError(err),
+          formatReadableNetworkErrorWithUpper(err, upperErr),
           false,
           proxyAuth ? { poolSize, immediateCooldown: true } : { poolSize }
         );
+        excludedNodeIds ??= new Set<string>();
         excludedNodeIds.add(selected.node.id);
         if (
           allowFailover &&
@@ -477,7 +507,7 @@ export async function httpFetchRaw(
         }
       }
       if (retryable || proxyAuth) {
-        throw new Error(formatReadableNetworkError(err));
+        throw new Error(formatReadableNetworkErrorWithUpper(err, upperErr));
       }
       throw err;
     }

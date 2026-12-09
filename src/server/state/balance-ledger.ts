@@ -59,10 +59,19 @@ function deductFifo(batches: CreditBatch[], amount: number): CreditBatch[] {
 }
 
 function getActiveSortedBatches(batches: CreditBatch[] | undefined, nowMs: number): CreditBatch[] {
-  return (Array.isArray(batches) ? batches : [])
-    .filter((b) => Number.isFinite(Date.parse(b.expiresAt)) && Date.parse(b.expiresAt) > nowMs && b.remainingCu > EPSILON)
-    .map((b) => ({ ...b, remainingCu: round2(b.remainingCu) }))
-    .sort((a, b) => Date.parse(a.grantedAt) - Date.parse(b.grantedAt));
+  if (!Array.isArray(batches) || batches.length === 0) return [];
+  const active: Array<{ batch: CreditBatch; grantedMs: number }> = [];
+  for (const b of batches) {
+    if (b.remainingCu <= EPSILON) continue;
+    const expiresMs = Date.parse(b.expiresAt);
+    if (!Number.isFinite(expiresMs) || expiresMs <= nowMs) continue;
+    active.push({
+      batch: { ...b, remainingCu: round2(b.remainingCu) },
+      grantedMs: Date.parse(b.grantedAt),
+    });
+  }
+  active.sort((a, b) => a.grantedMs - b.grantedMs);
+  return active.map((item) => item.batch);
 }
 
 function batchesEqual(a: CreditBatch[], b: CreditBatch[]): boolean {
@@ -228,20 +237,30 @@ export function summarizeExpiringBatch(
   record: AccountLedgerRecord | undefined,
   nowMs = Date.now()
 ): ExpiringBatchSummary | null {
-  if (!record || !Array.isArray(record.batches)) return null;
-  const active = record.batches
-    .filter((b) => Number.isFinite(Date.parse(b.expiresAt)) && Date.parse(b.expiresAt) > nowMs && b.remainingCu > EPSILON)
-    .sort((a, b) => Date.parse(a.expiresAt) - Date.parse(b.expiresAt));
+  if (!record || !Array.isArray(record.batches) || record.batches.length === 0) return null;
+  let trackedBatchCount = 0;
+  let oldest: CreditBatch | null = null;
+  let oldestExpiresMs = Infinity;
 
-  if (active.length === 0) return null;
-  const oldest = active[0];
-  const daysLeft = Math.max(0, Math.ceil((Date.parse(oldest.expiresAt) - nowMs) / DAY_MS));
+  for (const b of record.batches) {
+    if (b.remainingCu <= EPSILON) continue;
+    const expiresMs = Date.parse(b.expiresAt);
+    if (!Number.isFinite(expiresMs) || expiresMs <= nowMs) continue;
+    trackedBatchCount += 1;
+    if (expiresMs < oldestExpiresMs) {
+      oldestExpiresMs = expiresMs;
+      oldest = b;
+    }
+  }
+
+  if (!oldest) return null;
+  const daysLeft = Math.max(0, Math.ceil((oldestExpiresMs - nowMs) / DAY_MS));
 
   return {
     remainingCu: round2(oldest.remainingCu),
     grantedAt: oldest.grantedAt,
     expiresAt: oldest.expiresAt,
     daysLeft,
-    trackedBatchCount: active.length,
+    trackedBatchCount,
   };
 }

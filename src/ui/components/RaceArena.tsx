@@ -136,7 +136,7 @@ function evaluateAccountForSpecs(
   return { hasInfo, specEligible, funded, qualifies, reason };
 }
 
-export const RaceArena: React.FC<RaceArenaProps> = ({
+export const RaceArena = React.memo(function RaceArena({
   accounts,
   races,
   expanded,
@@ -151,7 +151,7 @@ export const RaceArena: React.FC<RaceArenaProps> = ({
   onStartRace,
   onStopRace,
   onDismissRace,
-}) => {
+}: RaceArenaProps) {
   const { isEn, pick } = useI18n();
   const [selectedSpecs, setSelectedSpecs] = useState<GpuCandidateId[]>(['A100_80', 'H100', 'G4']);
   const [count, setCount] = useState<number>(1);
@@ -207,7 +207,10 @@ export const RaceArena: React.FC<RaceArenaProps> = ({
     () => races.filter((r) => r.status === 'running' || r.status === 'cleaning'),
     [races]
   );
-  const runningRaceKey = runningRaces.map((r) => `${r.id}:${r.status}`).join('|');
+  const runningRaceKey = useMemo(
+    () => runningRaces.map((r) => `${r.id}:${r.status}`).join('|'),
+    [runningRaces]
+  );
 
   const busyAccountIds = useMemo(() => {
     const ids = new Set<string>();
@@ -236,7 +239,7 @@ export const RaceArena: React.FC<RaceArenaProps> = ({
   useEffect(() => {
     if (runningRaces.length === 0) return;
     setNowMs(Date.now());
-    const t = window.setInterval(() => setNowMs(Date.now()), 500);
+    const t = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(t);
   }, [runningRaceKey, runningRaces.length]);
 
@@ -718,4 +721,4 @@ export const RaceArena: React.FC<RaceArenaProps> = ({
       )}
     </div>
   );
-};
+});

@@ -26,6 +26,8 @@ export interface RuntimeKernelSummary {
 }
 
 const BYTES_PER_GB = 1024 * 1024 * 1024;
+const TRAILING_SLASHES_RE = /\/+$/;
+const COLAB_REGION_HOST_RE = /\.([a-z]+-[a-z0-9-]+)\.prod\.r\.colab\.dev$/i;
 
 function toNum(v: unknown): number | null {
   if (typeof v === 'number' && Number.isFinite(v)) return v;
@@ -85,7 +87,7 @@ export async function fetchRuntimeResources(
   options?: RuntimeProbeOptions
 ): Promise<RuntimeResourcesSnapshot | null> {
   if (!proxyUrl || !proxyToken || options?.signal?.aborted) return null;
-  const base = proxyUrl.replace(/\/+$/, '');
+  const base = proxyUrl.replace(TRAILING_SLASHES_RE, '');
 
   try {
     const res = await httpRequest(`${base}/api/colab/resources`, {
@@ -196,7 +198,7 @@ export async function fetchRuntimeKernels(
   options?: RuntimeProbeOptions
 ): Promise<RuntimeKernelSummary | null> {
   if (!proxyUrl || !proxyToken || options?.signal?.aborted) return null;
-  const base = proxyUrl.replace(/\/+$/, '');
+  const base = proxyUrl.replace(TRAILING_SLASHES_RE, '');
 
   try {
     const res = await httpRequest(`${base}/api/kernels`, {
@@ -252,7 +254,7 @@ export async function fetchRuntimeKernels(
 export function extractRegionFromProxyUrl(url: string): string {
   try {
     const host = new URL(url).hostname;
-    const m = host.match(/\.([a-z]+-[a-z0-9-]+)\.prod\.r\.colab\.dev$/i);
+    const m = host.match(COLAB_REGION_HOST_RE);
     return m ? m[1] : 'colab';
   } catch {
     return 'colab';

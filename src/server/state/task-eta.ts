@@ -144,48 +144,61 @@ function estimateFromSignal(input: AutoEtaInput): TaskAutoEta | undefined {
 function estimateFromSteps(input: AutoEtaInput): TaskAutoEta | undefined {
   const { steps, nowMs } = input;
   if (steps.length === 0) return undefined;
-  const open = steps.filter((s) => s.status === 'pending' || s.status === 'running');
-  if (open.length === 0) return undefined;
-  if (open.some((s) => !(typeof s.estMinutes === 'number' && s.estMinutes > 0))) return undefined;
 
+  let openCount = 0;
+  let totalEst = 0;
   let actualMin = 0;
   let calibratedEst = 0;
   let latestFinish = 0;
   let prevFinish: number | undefined;
+  const runningOpen: Array<{ estMinutes: number; startedMs: number | undefined }> = [];
+  let pendingEstSum = 0;
+
   for (const s of steps) {
-    const fin = parseMs(s.finishedAt);
-    if (s.status === 'done' && typeof s.estMinutes === 'number' && s.estMinutes > 0 && fin !== undefined) {
-      const start = parseMs(s.startedAt) ?? prevFinish ?? input.startedAtMs;
-      if (start !== undefined && fin - start >= MIN_STEP_DURATION_MS) {
-        actualMin += (fin - start) / MINUTE_MS;
-        calibratedEst += s.estMinutes;
-        latestFinish = Math.max(latestFinish, fin);
+    const hasEst = typeof s.estMinutes === 'number' && s.estMinutes > 0;
+    const est = hasEst ? (s.estMinutes as number) : 0;
+    if (hasEst) totalEst += est;
+
+    if (s.status === 'pending' || s.status === 'running') {
+      if (!hasEst) return undefined;
+      openCount += 1;
+      if (s.status === 'running') {
+        runningOpen.push({ estMinutes: est, startedMs: parseMs(s.startedAt) });
+      } else {
+        pendingEstSum += est;
+      }
+      continue;
+    }
+
+    if (s.status === 'done') {
+      const fin = parseMs(s.finishedAt);
+      if (fin !== undefined) {
+        if (hasEst) {
+          const start = parseMs(s.startedAt) ?? prevFinish ?? input.startedAtMs;
+          if (start !== undefined && fin - start >= MIN_STEP_DURATION_MS) {
+            actualMin += (fin - start) / MINUTE_MS;
+            calibratedEst += est;
+            latestFinish = Math.max(latestFinish, fin);
+          }
+        }
+        prevFinish = fin;
       }
     }
-    if (s.status === 'done' && fin !== undefined) prevFinish = fin;
   }
-  if (calibratedEst <= 0) return undefined;
+
+  if (openCount === 0 || calibratedEst <= 0) return undefined;
   const revisedAt = input.track.agentRevisedAtMs;
   if (revisedAt !== undefined && latestFinish < revisedAt) return undefined;
 
   const k = clamp(actualMin / calibratedEst, 0.2, 5);
   let runningRemaining = 0;
-  let pendingRemaining = 0;
-  for (const s of open) {
-    const expected = k * (s.estMinutes as number);
-    if (s.status === 'running') {
-      const st = parseMs(s.startedAt);
-      const elapsed = st !== undefined ? Math.max(0, (nowMs - st) / MINUTE_MS) : 0;
-      // Concurrently running steps (multi-GPU shards) overlap: take the slowest.
-      runningRemaining = Math.max(runningRemaining, Math.max(expected - elapsed, expected * 0.1));
-    } else {
-      pendingRemaining += expected;
-    }
+  for (const s of runningOpen) {
+    const expected = k * s.estMinutes;
+    const elapsed = s.startedMs !== undefined ? Math.max(0, (nowMs - s.startedMs) / MINUTE_MS) : 0;
+    // Concurrently running steps (multi-GPU shards) overlap: take the slowest.
+    runningRemaining = Math.max(runningRemaining, Math.max(expected - elapsed, expected * 0.1));
   }
-  const totalEst = steps.reduce(
-    (acc, s) => acc + (typeof s.estMinutes === 'number' && s.estMinutes > 0 ? s.estMinutes : 0),
-    0
-  );
+  const pendingRemaining = k * pendingEstSum;
   const doneFrac = totalEst > 0 ? clamp(calibratedEst / totalEst, 0, 1) : 0;
   const confidence = Math.min(0.85, 0.4 + 0.45 * doneFrac);
   return buildEta(nowMs, nowMs + (runningRemaining + pendingRemaining) * MINUTE_MS, confidence, 'steps');

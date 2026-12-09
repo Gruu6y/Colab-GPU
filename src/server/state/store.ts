@@ -8,7 +8,7 @@ import {
   type ProxyNodeConfig,
   type ProxyPoolStrategy,
 } from '../net/proxy-pool.js';
-import { withFileLock } from './file-lock.js';
+import { ensureParentDirSync, sleepSyncMs, withFileLock } from './file-lock.js';
 import {
   addManualCreditBatch,
   applyBalanceObservation,
@@ -508,25 +508,52 @@ function parseTimestampMs(iso?: string): number {
   return Number.isFinite(ms) ? ms : 0;
 }
 
-function compareTasks(a: PoolTask, b: PoolTask): number {
-  const rankDiff = (TASK_STATUS_ORDER[a.status] ?? 9) - (TASK_STATUS_ORDER[b.status] ?? 9);
-  if (rankDiff !== 0) return rankDiff;
-  return parseTimestampMs(b.updatedAt) - parseTimestampMs(a.updatedAt);
+interface RankedTask {
+  task: PoolTask;
+  rank: number;
+  updatedMs: number;
+}
+
+function compareRankedTasks(a: RankedTask, b: RankedTask): number {
+  if (a.rank !== b.rank) return a.rank - b.rank;
+  return b.updatedMs - a.updatedMs;
 }
 
 function sortAndPruneTasks(tasks: PoolTask[]): PoolTask[] {
   if (tasks.length <= MAX_STORED_TASKS) {
-    return [...tasks].sort(compareTasks);
+    const ranked: RankedTask[] = tasks.map((task) => ({
+      task,
+      rank: TASK_STATUS_ORDER[task.status] ?? 9,
+      updatedMs: parseTimestampMs(task.updatedAt),
+    }));
+    ranked.sort(compareRankedTasks);
+    return ranked.map((r) => r.task);
   }
-  const active = tasks.filter((t) => t.status === 'running' || t.status === 'queued');
+
+  const active: RankedTask[] = [];
+  const finished: RankedTask[] = [];
+  for (const task of tasks) {
+    const ranked: RankedTask = {
+      task,
+      rank: TASK_STATUS_ORDER[task.status] ?? 9,
+      updatedMs: parseTimestampMs(task.updatedAt),
+    };
+    if (task.status === 'running' || task.status === 'queued') {
+      active.push(ranked);
+    } else if (task.status === 'done' || task.status === 'failed') {
+      finished.push(ranked);
+    }
+  }
+
   if (active.length >= MAX_STORED_TASKS) {
-    return [...active].sort(compareTasks);
+    active.sort(compareRankedTasks);
+    return active.map((r) => r.task);
   }
-  const finished = tasks
-    .filter((t) => t.status === 'done' || t.status === 'failed')
-    .sort((a, b) => parseTimestampMs(b.updatedAt) - parseTimestampMs(a.updatedAt))
-    .slice(0, MAX_STORED_TASKS - active.length);
-  return [...active, ...finished].sort(compareTasks);
+
+  finished.sort((a, b) => b.updatedMs - a.updatedMs);
+  const combined = [...active, ...finished.slice(0, MAX_STORED_TASKS - active.length)];
+  combined.sort(compareRankedTasks);
+  return combined.map((r) => r.task);
 }
 
 export function resolveDataDir(): string {
@@ -556,27 +583,71 @@ export function probeTcpPort(host: string, port: number, timeoutMs = 300): Promi
 
 const RETRYABLE_WIN_READ_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
 
-function readJsonSafe<T>(filePath: string): T | null {
+interface JsonReadCacheEntry {
+  mtimeMs: number;
+  size: number;
+  value: unknown;
+}
+
+interface AccountListCacheEntry {
+  dirNamesKey: string;
+  metaStats: Array<{ exists: boolean; mtimeMs: number; size: number }>;
+  accounts: AccountMeta[];
+}
+
+const jsonReadCache = new Map<string, JsonReadCacheEntry>();
+const accountListCache = new Map<string, AccountListCacheEntry>();
+
+function normalizeCacheKey(filePath: string): string {
+  const resolved = path.resolve(filePath);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function cloneJsonValue<T>(value: T): T {
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+  return structuredClone(value);
+}
+
+function readJsonSafe<T>(filePath: string, options?: { bypassCache?: boolean }): T | null {
+  const bypassCache = Boolean(options?.bypassCache);
+  const key = normalizeCacheKey(filePath);
+
   for (let attempt = 0; attempt < 5; attempt += 1) {
     try {
-      if (!fs.existsSync(filePath)) return null;
+      const stat = fs.statSync(filePath);
+      if (!bypassCache) {
+        const cached = jsonReadCache.get(key);
+        if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+          return cloneJsonValue(cached.value) as T;
+        }
+      }
       const text = fs.readFileSync(filePath, 'utf8');
       if (!text.trim()) {
         if (attempt < 4) {
           sleepSyncMs(10 * (attempt + 1));
           continue;
         }
+        jsonReadCache.delete(key);
         return null;
       }
-      return JSON.parse(text) as T;
+      const parsed = JSON.parse(text) as T;
+      jsonReadCache.set(key, { mtimeMs: stat.mtimeMs, size: stat.size, value: parsed });
+      return cloneJsonValue(parsed);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'ENOENT') {
+        jsonReadCache.delete(key);
+        return null;
+      }
       const isRetryable =
         (code && RETRYABLE_WIN_READ_CODES.has(code)) || err instanceof SyntaxError;
       if (isRetryable && attempt < 4) {
         sleepSyncMs(10 * (attempt + 1));
         continue;
       }
+      jsonReadCache.delete(key);
       return null;
     }
   }
@@ -616,26 +687,44 @@ function readJsonStrictForMutation<T>(filePath: string): T | null {
 let atomicTmpSeq = 0;
 const RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
 
-function sleepSyncMs(ms: number): void {
-  if (ms <= 0) return;
+function updateJsonCacheAfterWrite(filePath: string, data: unknown, payload: string): void {
+  const key = normalizeCacheKey(filePath);
+  if (data === undefined) {
+    jsonReadCache.delete(key);
+    return;
+  }
   try {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+    const stat = fs.statSync(filePath);
+    jsonReadCache.set(key, {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      value: JSON.parse(payload) as unknown,
+    });
   } catch {
-    const until = Date.now() + ms;
-    while (Date.now() < until) {
-      // fallback busy wait when SharedArrayBuffer is unavailable
-    }
+    jsonReadCache.delete(key);
   }
 }
 
 export function writeJsonAtomic(filePath: string, data: unknown, options?: { mode?: number }): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  ensureParentDirSync(filePath);
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${++atomicTmpSeq}.tmp`;
   const payload = JSON.stringify(data, null, 2) + '\n';
-  fs.writeFileSync(tmpPath, payload, {
-    encoding: 'utf8',
-    ...(options?.mode !== undefined ? { mode: options.mode } : {}),
-  });
+  try {
+    fs.writeFileSync(tmpPath, payload, {
+      encoding: 'utf8',
+      ...(options?.mode !== undefined ? { mode: options.mode } : {}),
+    });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
+      ensureParentDirSync(filePath, true);
+      fs.writeFileSync(tmpPath, payload, {
+        encoding: 'utf8',
+        ...(options?.mode !== undefined ? { mode: options.mode } : {}),
+      });
+    } else {
+      throw err;
+    }
+  }
 
   const maxRetries = 8;
   let lastErr: unknown;
@@ -649,6 +738,7 @@ export function writeJsonAtomic(filePath: string, data: unknown, options?: { mod
           // Windows may ignore POSIX permission bits
         }
       }
+      updateJsonCacheAfterWrite(filePath, data, payload);
       return;
     } catch (err) {
       lastErr = err;
@@ -681,6 +771,7 @@ export function writeJsonAtomic(filePath: string, data: unknown, options?: { mod
       } catch {
         // best-effort tmp cleanup
       }
+      updateJsonCacheAfterWrite(filePath, data, payload);
       return;
     } catch {
       // fall through to cleanup and rethrow
@@ -696,14 +787,22 @@ export function writeJsonAtomic(filePath: string, data: unknown, options?: { mod
 }
 
 function writeJsonIfAbsent(filePath: string, data: unknown): void {
-  try {
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    const payload = JSON.stringify(data, null, 2) + '\n';
-    fs.writeFileSync(filePath, payload, { encoding: 'utf8', flag: 'wx' });
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException | undefined)?.code;
-    if (code === 'EEXIST') return;
-    throw err;
+  ensureParentDirSync(filePath);
+  const payload = JSON.stringify(data, null, 2) + '\n';
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      fs.writeFileSync(filePath, payload, { encoding: 'utf8', flag: 'wx' });
+      updateJsonCacheAfterWrite(filePath, data, payload);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'ENOENT' && attempt === 0) {
+        ensureParentDirSync(filePath, true);
+        continue;
+      }
+      if (code === 'EEXIST') return;
+      throw err;
+    }
   }
 }
 
@@ -958,8 +1057,8 @@ export class PluginStore {
   async ensureInitialized(): Promise<void> {
     if (this.initPromise) return this.initPromise;
     const pending = (async () => {
-      fs.mkdirSync(this.accountsDir, { recursive: true });
-      fs.mkdirSync(this.locksDir, { recursive: true });
+      ensureParentDirSync(path.join(this.accountsDir, '.keep'));
+      ensureParentDirSync(path.join(this.locksDir, '.keep'));
       if (!fs.existsSync(this.configPath)) {
         const envProxy =
           (process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy || '').trim();
@@ -1136,15 +1235,69 @@ export class PluginStore {
   async listAccounts(): Promise<AccountMeta[]> {
     await this.ensureInitialized();
     const entries = fs.readdirSync(this.accountsDir, { withFileTypes: true });
-    const out: AccountMeta[] = [];
+    const dirNames: string[] = [];
     for (const ent of entries) {
-      if (!ent.isDirectory()) continue;
-      const meta = readJsonSafe<AccountMeta>(path.join(this.accountsDir, ent.name, 'meta.json'));
+      if (ent.isDirectory()) {
+        dirNames.push(ent.name);
+      }
+    }
+    dirNames.sort();
+    const dirNamesKey = dirNames.join('\0');
+    const listCacheKey = normalizeCacheKey(this.accountsDir);
+    const cachedList = accountListCache.get(listCacheKey);
+
+    if (cachedList && cachedList.dirNamesKey === dirNamesKey && cachedList.metaStats.length === dirNames.length) {
+      let allValid = true;
+      for (let i = 0; i < dirNames.length; i += 1) {
+        const metaPath = path.join(this.accountsDir, dirNames[i], 'meta.json');
+        const expected = cachedList.metaStats[i];
+        try {
+          const st = fs.statSync(metaPath);
+          if (!expected.exists || st.mtimeMs !== expected.mtimeMs || st.size !== expected.size) {
+            allValid = false;
+            break;
+          }
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException | undefined)?.code;
+          if (code === 'ENOENT' && !expected.exists) {
+            continue;
+          }
+          allValid = false;
+          break;
+        }
+      }
+      if (allValid) {
+        return cloneJsonValue(cachedList.accounts);
+      }
+    }
+
+    const out: AccountMeta[] = [];
+    const metaStats: Array<{ exists: boolean; mtimeMs: number; size: number }> = [];
+    for (const name of dirNames) {
+      const metaPath = path.join(this.accountsDir, name, 'meta.json');
+      const meta = readJsonSafe<AccountMeta>(metaPath);
       if (meta && meta.id) {
         out.push(meta);
       }
+      const cachedEntry = jsonReadCache.get(normalizeCacheKey(metaPath));
+      if (cachedEntry) {
+        metaStats.push({ exists: true, mtimeMs: cachedEntry.mtimeMs, size: cachedEntry.size });
+      } else {
+        try {
+          const st = fs.statSync(metaPath);
+          metaStats.push({ exists: true, mtimeMs: st.mtimeMs, size: st.size });
+        } catch {
+          metaStats.push({ exists: false, mtimeMs: 0, size: 0 });
+        }
+      }
     }
-    return out.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    out.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    accountListCache.set(listCacheKey, {
+      dirNamesKey,
+      metaStats,
+      accounts: cloneJsonValue(out),
+    });
+    return out;
   }
 
   async getAccountMeta(accountId: string): Promise<AccountMeta | null> {
@@ -1163,9 +1316,9 @@ export class PluginStore {
     return this.withDomainLock(`account:${safeId}`, async () => {
       const cleanMeta: AccountMeta = { ...meta, id: safeId };
       const dir = path.join(this.accountsDir, safeId);
-      fs.mkdirSync(dir, { recursive: true });
       writeJsonAtomic(path.join(dir, 'meta.json'), cleanMeta);
       writeJsonAtomic(path.join(dir, 'credentials.json'), creds, { mode: 0o600 });
+      accountListCache.delete(normalizeCacheKey(this.accountsDir));
       return cleanMeta;
     });
   }
@@ -1174,9 +1327,11 @@ export class PluginStore {
     accountId: string,
     patch: Partial<Pick<AccountMeta, 'label' | 'note' | 'email' | 'tierTag' | 'autoMountDrive'>>
   ): Promise<AccountMeta | null> {
+    await this.ensureInitialized();
     const safeId = sanitizeId(accountId);
     return this.withDomainLock(`account:${safeId}`, async () => {
-      const existing = await this.getAccountMeta(safeId);
+      const metaPath = path.join(this.accountsDir, safeId, 'meta.json');
+      const existing = readJsonStrictForMutation<AccountMeta>(metaPath);
       if (!existing) return null;
       const nextTierTag =
         patch.tierTag !== undefined ? normalizeOptionalString(patch.tierTag) : existing.tierTag;
@@ -1193,7 +1348,8 @@ export class PluginStore {
       if (patch.tierTag !== undefined && nextTierTag === undefined) {
         delete next.tierTag;
       }
-      writeJsonAtomic(path.join(this.accountsDir, safeId, 'meta.json'), next);
+      writeJsonAtomic(metaPath, next);
+      accountListCache.delete(normalizeCacheKey(this.accountsDir));
       return next;
     });
   }
@@ -1202,7 +1358,8 @@ export class PluginStore {
     await this.ensureInitialized();
     const safeId = sanitizeId(accountId);
     return this.withDomainLock(`account:${safeId}`, async () => {
-      const existing = await this.getAccountMeta(safeId);
+      const metaPath = path.join(this.accountsDir, safeId, 'meta.json');
+      const existing = readJsonStrictForMutation<AccountMeta>(metaPath);
       if (!existing) return null;
       const next: AccountMeta = { ...existing };
       if (frozen) {
@@ -1212,7 +1369,8 @@ export class PluginStore {
         delete next.frozen;
         delete next.frozenAt;
       }
-      writeJsonAtomic(path.join(this.accountsDir, safeId, 'meta.json'), next);
+      writeJsonAtomic(metaPath, next);
+      accountListCache.delete(normalizeCacheKey(this.accountsDir));
       return next;
     });
   }
@@ -1224,6 +1382,9 @@ export class PluginStore {
       const dir = path.join(this.accountsDir, safeId);
       if (!fs.existsSync(dir)) return false;
       fs.rmSync(dir, { recursive: true, force: true });
+      jsonReadCache.delete(normalizeCacheKey(path.join(dir, 'meta.json')));
+      jsonReadCache.delete(normalizeCacheKey(path.join(dir, 'credentials.json')));
+      accountListCache.delete(normalizeCacheKey(this.accountsDir));
       return true;
     });
     if (!removedDir) return false;
@@ -1662,9 +1823,9 @@ export class PluginStore {
       const safeId = sanitizeId(accountId);
       let removed = 0;
       for (const [endpoint, entry] of Object.entries(leases)) {
-        if (!entry || !entry.accountId) continue;
+        if (!entry || !entry.accountId || activeEndpoints.has(endpoint)) continue;
         const matchesAccount = entry.accountId === accountId || sanitizeId(entry.accountId) === safeId;
-        if (!matchesAccount || activeEndpoints.has(endpoint)) {
+        if (!matchesAccount) {
           continue;
         }
         if (eligibleMap) {
@@ -1746,7 +1907,7 @@ export class PluginStore {
     let calibration: unknown;
     const loadCalibration = (): unknown => {
       if (calibration === undefined) {
-        calibration = readJsonSafe<unknown>(this.etaCalibrationPath) ?? {};
+        calibration = readJsonSafe<unknown>(this.etaCalibrationPath, { bypassCache: true }) ?? {};
       }
       return calibration;
     };
@@ -2336,7 +2497,7 @@ export class PluginStore {
   ): Promise<T> {
     await this.ensureInitialized();
     return this.withDomainLock('keepalive', async () => {
-      const raw = readJsonSafe<Partial<PersistedKeepAliveState>>(this.keepAliveStatePath);
+      const raw = readJsonSafe<Partial<PersistedKeepAliveState>>(this.keepAliveStatePath, { bypassCache: true });
       const current = this.normalizeKeepAliveStateRaw(raw);
       const { next, result } = await mutator(current);
       const sanitized = this.normalizeKeepAliveStateRaw(next);

@@ -33,16 +33,21 @@ const TQDM_RE =
 const KERAS_RE = /(?:^|\s)(\d+)\/(\d+)\s*\[[=>.]+\]\s*-\s*(?:ETA:\s*([\d:]+s?|\d+s)|\d+m?s)/;
 const EPOCH_RE = /\bepoch\s*[:#]?\s*(\d+)\s*(?:\/|of)\s*(\d+)/i;
 const MARKER_RE = /AGY_PROGRESS[\s:=]+(\d+(?:\.\d+)?)%?(?:[\s,;]+ETA[\s:=]+(\d+(?:\.\d+)?)\s*([smh])?)?/i;
+const SCALED_NUM_RE = /^([\d.]+)([kMGTP]?)$/;
+const SEC_ONLY_RE = /^(\d+(?:\.\d+)?)s$/;
+const CLOCK_RE = /^(?:(\d+)\s*d(?:ays?)?,?\s*)?(?:(\d+):)?(\d+):(\d+)$/;
+const LINE_SPLIT_RE = /[\r\n]+/;
+const TRAILING_COLON_WS_RE = /[:\s]+$/;
+const SCALED_MULT: Record<string, number> = { '': 1, k: 1e3, M: 1e6, G: 1e9, T: 1e12, P: 1e15 };
 
 const BAR_STALE_MS = 3 * 60_000;
 const MARKER_STALE_MS = 10 * 60_000;
 
 function parseScaled(raw: string): number {
-  const m = /^([\d.]+)([kMGTP]?)$/.exec(raw.trim());
+  const m = SCALED_NUM_RE.exec(raw.trim());
   if (!m) return NaN;
   const base = Number(m[1]);
-  const mult: Record<string, number> = { '': 1, k: 1e3, M: 1e6, G: 1e9, T: 1e12, P: 1e15 };
-  return base * (mult[m[2]] ?? 1);
+  return base * (SCALED_MULT[m[2]] ?? 1);
 }
 
 /** Parse tqdm / Keras clock strings: `05:12`, `1:02:03`, `1d, 02:03:04`, `45s`. `?` -> undefined. */
@@ -50,9 +55,9 @@ export function parseClockSeconds(raw: string | undefined): number | undefined {
   if (raw === undefined) return undefined;
   const s = raw.trim();
   if (!s || s.includes('?')) return undefined;
-  const secOnly = /^(\d+(?:\.\d+)?)s$/.exec(s);
+  const secOnly = SEC_ONLY_RE.exec(s);
   if (secOnly) return Number(secOnly[1]);
-  const m = /^(?:(\d+)\s*d(?:ays?)?,?\s*)?(?:(\d+):)?(\d+):(\d+)$/.exec(s);
+  const m = CLOCK_RE.exec(s);
   if (!m) return undefined;
   const days = m[1] ? Number(m[1]) : 0;
   const hours = m[2] ? Number(m[2]) : 0;
@@ -67,7 +72,7 @@ export class ProgressSignalTracker {
 
   feed(text: string, nowMs: number): void {
     if (!text) return;
-    for (const rawLine of text.split(/[\r\n]+/)) {
+    for (const rawLine of text.split(LINE_SPLIT_RE)) {
       const line = rawLine.replace(ANSI_RE, '');
       if (!line.trim()) continue;
 
@@ -98,7 +103,7 @@ export class ProgressSignalTracker {
 
       const tq = TQDM_RE.exec(line);
       if (tq) {
-        const desc = line.slice(0, tq.index).replace(/[:\s]+$/, '').trim();
+        const desc = line.slice(0, tq.index).replace(TRAILING_COLON_WS_RE, '').trim();
         const n = parseScaled(tq[2]);
         const total = parseScaled(tq[3]);
         if (Number.isFinite(n) && Number.isFinite(total) && total > 0) {

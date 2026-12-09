@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import type { ColabApiClient, GpuAccelerator } from './api.js';
 import type { KeepAliveManager } from './keepalive.js';
@@ -441,6 +442,11 @@ export class RaceManager {
   private readonly rateLimited412Until = new Map<string, number>();
   private readonly changeListeners = new Set<(raceId: string) => void>();
   private pruneInFlight = false;
+  private persistedStateCache: {
+    mtimeMs: number;
+    size: number;
+    state: PersistedRaceState;
+  } | null = null;
 
   constructor(
     store: PluginStore,
@@ -479,8 +485,51 @@ export class RaceManager {
     this.notifyDebounceMs = Math.max(0, options.notifyDebounceMs ?? 3000);
   }
 
-  private readPersistedStateSync(): PersistedRaceState {
+  private readPersistedStateSync(bypassCache = false): PersistedRaceState {
+    const filePath = this.store.raceStatePath;
+    if (!bypassCache && filePath) {
+      try {
+        const st = fs.statSync(filePath);
+        if (
+          this.persistedStateCache &&
+          this.persistedStateCache.mtimeMs === st.mtimeMs &&
+          this.persistedStateCache.size === st.size
+        ) {
+          return this.persistedStateCache.state;
+        }
+        const normalized = normalizePersistedRaceState(
+          this.store.readRaceStateSync<PersistedRaceState>()
+        );
+        this.persistedStateCache = {
+          mtimeMs: st.mtimeMs,
+          size: st.size,
+          state: normalized,
+        };
+        return normalized;
+      } catch {
+        this.persistedStateCache = null;
+      }
+    }
     return normalizePersistedRaceState(this.store.readRaceStateSync<PersistedRaceState>());
+  }
+
+  private persistStateSync(state: PersistedRaceState): void {
+    this.store.writeRaceState(state);
+    const filePath = this.store.raceStatePath;
+    if (!filePath) {
+      this.persistedStateCache = null;
+      return;
+    }
+    try {
+      const st = fs.statSync(filePath);
+      this.persistedStateCache = {
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+        state: normalizePersistedRaceState(state),
+      };
+    } catch {
+      this.persistedStateCache = null;
+    }
   }
 
   private isRecordLive(rec: PersistedActiveRaceRecord, nowMs = this.nowFn()): boolean {
@@ -562,18 +611,16 @@ export class RaceManager {
     await this.store.ensureInitialized();
     return this.store.withDomainLock('race', async () => {
       const nowMs = this.nowFn();
-      const state = this.readPersistedStateSync();
+      const state = this.readPersistedStateSync(true);
       this.pruneStalePersistedJobs(state, nowMs);
       const result = await fn(state, nowMs);
       this.syncRateLimitedIntoState(state, nowMs);
-      this.store.writeRaceState(state);
+      this.persistStateSync(state);
       return result;
     });
   }
 
-  getActiveSnapshots(): RaceJobSnapshot[] {
-    const nowMs = this.nowFn();
-    const state = this.readPersistedStateSync();
+  private buildActiveSnapshots(state: PersistedRaceState, nowMs: number): RaceJobSnapshot[] {
     const byId = new Map<string, RaceJobSnapshot>();
 
     for (const job of this.localJobs.values()) {
@@ -593,11 +640,17 @@ export class RaceManager {
     );
   }
 
-  getVisibleSnapshots(): RaceJobSnapshot[] {
-    const active = this.getActiveSnapshots();
-    const activeIds = new Set(active.map((j) => j.id));
+  getActiveSnapshots(): RaceJobSnapshot[] {
     const nowMs = this.nowFn();
     const state = this.readPersistedStateSync();
+    return this.buildActiveSnapshots(state, nowMs);
+  }
+
+  getVisibleSnapshots(): RaceJobSnapshot[] {
+    const nowMs = this.nowFn();
+    const state = this.readPersistedStateSync();
+    const active = this.buildActiveSnapshots(state, nowMs);
+    const activeIds = new Set(active.map((j) => j.id));
     const visibleFinished: RaceJobSnapshot[] = [];
     const recentIds = new Set<string>();
 

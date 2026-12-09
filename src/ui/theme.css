@@ -354,6 +354,7 @@ button {
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   padding: 9px 11px;
+  contain: style;
 }
 
 .kpi-label {
@@ -386,6 +387,7 @@ button {
   text-align: left;
   width: 100%;
   transition: border-color 0.12s;
+  contain: style;
 }
 
 .acct-card-top {
@@ -535,6 +537,7 @@ button {
   display: flex;
   flex-direction: column;
   gap: 9px;
+  contain: style;
 }
 
 .rt-card.ghost {
@@ -1328,6 +1331,7 @@ button {
 
 .quick-race-card {
   padding: 11px 13px;
+  contain: style;
 }
 
 .quick-race-card.active {
@@ -1661,6 +1665,7 @@ button {
   display: flex;
   flex-direction: column;
   gap: 9px;
+  contain: style;
 }
 
 .task-card.running {

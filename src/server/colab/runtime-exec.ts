@@ -1,6 +1,9 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { Readable, Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import type { ReadableStream as WebReadableStream } from 'node:stream/web';
 import { WebSocket as UndiciWebSocket } from 'undici';
 import {
   httpFetchRaw,
@@ -31,6 +34,17 @@ export const UPLOAD_CHUNK_BYTES = 1536 * 1024; // 1.5 MiB chunks for Jupyter /ap
 const COLAB_CLIENT_AGENT = 'colab-cli';
 const JOBS_ROOT_DIR = '/tmp/agy_jobs';
 const TOKEN_REFRESH_MARGIN_MS = 120_000;
+const KERNEL_VERIFY_TTL_MS = 20_000;
+const REMOTE_DIR_CACHE_TTL_MS = 60_000;
+const ANSI_ESCAPE_RE = /\x1B\[[0-?]*[ -/]*[@-~]/g;
+const TRAILING_SLASHES_RE = /\/+$/;
+const LEADING_SLASHES_RE = /^\/+/;
+const MULTI_SLASHES_RE = /\/+/g;
+const BACKSLASH_RE = /\\/g;
+const BG_MARKER_RE = /__AGY_BG_JSON__:([A-Za-z0-9+/=]+)/;
+const SH_MARKER_RE = /__AGY_SH_JSON__:([A-Za-z0-9+/=]+)/;
+const LOGS_MARKER_RE = /__AGY_LOGS_JSON__:([A-Za-z0-9+/=]+)/;
+const KILL_MARKER_RE = /__AGY_KILL_JSON__:([A-Za-z0-9+/=]+)/;
 
 export interface ResolvedRuntimeTarget {
   endpoint: string;
@@ -302,27 +316,31 @@ class HttpStatusError extends Error {
 
 class WsAuthError extends Error {
   readonly status?: number;
-  constructor(message: string, status?: number) {
+  failedBeforeOpen?: boolean;
+  constructor(message: string, status?: number, failedBeforeOpen = false) {
     super(message);
     this.status = status;
+    if (failedBeforeOpen) {
+      this.failedBeforeOpen = true;
+    }
   }
 }
 
 function stripAnsi(text: string): string {
-  return text.replace(/\x1B\[[0-?]*[ -/]*[@-~]/g, '');
+  return text.replace(ANSI_ESCAPE_RE, '');
 }
 
 export function normalizeRemoteLinuxPath(rawPath: string, fallback = '/content'): string {
-  const input = (rawPath || '').replace(/\\/g, '/').trim();
+  const input = (rawPath || '').replace(BACKSLASH_RE, '/').trim();
   if (!input) return fallback;
-  const cleaned = input.replace(/\/+/g, '/');
+  const cleaned = input.replace(MULTI_SLASHES_RE, '/');
   if (cleaned === '/') return '/';
-  return cleaned.startsWith('/') ? cleaned.replace(/\/+$/, '') : `/${cleaned.replace(/\/+$/, '')}`;
+  return cleaned.startsWith('/') ? cleaned.replace(TRAILING_SLASHES_RE, '') : `/${cleaned.replace(TRAILING_SLASHES_RE, '')}`;
 }
 
 export function toContentsApiPath(remotePath: string): string {
   const normalized = normalizeRemoteLinuxPath(remotePath, '');
-  const trimmed = normalized.replace(/^\/+/, '');
+  const trimmed = normalized.replace(LEADING_SLASHES_RE, '');
   if (!trimmed) return '';
   return trimmed
     .split('/')
@@ -383,6 +401,11 @@ export class RuntimeExecutor {
     string,
     { silentOnly: boolean; mountPath: string; promise: Promise<DriveMountResult> }
   >();
+  private readonly verifiedKernelAt = new Map<
+    string,
+    { kernelId: string; proxyToken: string; verifiedAtMs: number }
+  >();
+  private readonly knownRemoteDirs = new Map<string, Map<string, number>>();
 
   constructor(
     store: PluginStore,
@@ -490,6 +513,7 @@ export class RuntimeExecutor {
     ]);
     const lease = leases[cleanEndpoint];
 
+    this.invalidateKernelCache(cleanEndpoint);
     const updated = await this.store.upsertRuntimeSession(cleanEndpoint, {
       accountId,
       proxyUrl: refreshed.proxyUrl,
@@ -607,19 +631,87 @@ export class RuntimeExecutor {
     });
   }
 
-  async ensureKernel(endpoint: string, kind: 'python' | 'shell'): Promise<string> {
-    return this.withAuthRetry(endpoint, async (target) => {
-      const session = await this.store.getRuntimeSession(endpoint);
+  private invalidateKernelCache(endpoint: string, kind?: 'python' | 'shell' | 'all'): void {
+    const cleanEndpoint = endpoint.trim();
+    if (!cleanEndpoint) return;
+    if (kind === 'python' || kind === 'shell') {
+      this.verifiedKernelAt.delete(`${cleanEndpoint}:${kind}`);
+      return;
+    }
+    this.verifiedKernelAt.delete(`${cleanEndpoint}:python`);
+    this.verifiedKernelAt.delete(`${cleanEndpoint}:shell`);
+  }
+
+  private invalidateRemoteDirCache(endpoint: string, deletedPath?: string): void {
+    const cleanEndpoint = endpoint.trim();
+    const dirMap = this.knownRemoteDirs.get(cleanEndpoint);
+    if (!dirMap) return;
+    if (!deletedPath) {
+      this.knownRemoteDirs.delete(cleanEndpoint);
+      return;
+    }
+    const norm = normalizeRemoteLinuxPath(deletedPath);
+    const prefix = norm === '/' ? '/' : `${norm}/`;
+    for (const dir of dirMap.keys()) {
+      if (dir === norm || dir.startsWith(prefix)) {
+        dirMap.delete(dir);
+      }
+    }
+  }
+
+  private markRemoteDirKnown(endpoint: string, dirPath: string, nowMs = Date.now()): void {
+    const cleanEndpoint = endpoint.trim();
+    if (!cleanEndpoint) return;
+    let dirMap = this.knownRemoteDirs.get(cleanEndpoint);
+    if (!dirMap) {
+      dirMap = new Map<string, number>();
+      this.knownRemoteDirs.set(cleanEndpoint, dirMap);
+    }
+    if (dirMap.size > 200) {
+      for (const [k, ts] of dirMap.entries()) {
+        if (nowMs - ts >= REMOTE_DIR_CACHE_TTL_MS) {
+          dirMap.delete(k);
+        }
+      }
+    }
+    dirMap.set(dirPath, nowMs);
+  }
+
+  async ensureKernel(
+    endpoint: string,
+    kind: 'python' | 'shell',
+    options?: { bypassCache?: boolean }
+  ): Promise<string> {
+    const cleanEndpoint = endpoint.trim();
+    const cacheKey = `${cleanEndpoint}:${kind}`;
+    return this.withAuthRetry(cleanEndpoint, async (target) => {
+      const session = await this.store.getRuntimeSession(cleanEndpoint);
       const cachedId = kind === 'python' ? session?.kernelId : session?.shellKernelId;
       if (cachedId) {
+        const cachedVerify = this.verifiedKernelAt.get(cacheKey);
+        if (
+          !options?.bypassCache &&
+          cachedVerify &&
+          Date.now() - cachedVerify.verifiedAtMs < KERNEL_VERIFY_TTL_MS &&
+          cachedVerify.proxyToken === target.proxyToken &&
+          cachedVerify.kernelId === cachedId
+        ) {
+          return cachedId;
+        }
         const probe = await this.runtimeHttpRequest(
           target,
           `/api/kernels/${encodeURIComponent(cachedId)}`,
           { timeoutMs: 8_000 }
         );
         if (probe.ok) {
+          this.verifiedKernelAt.set(cacheKey, {
+            kernelId: cachedId,
+            proxyToken: target.proxyToken,
+            verifiedAtMs: Date.now(),
+          });
           return cachedId;
         }
+        this.verifiedKernelAt.delete(cacheKey);
       }
 
       if (kind === 'python') {
@@ -632,9 +724,14 @@ export class RuntimeExecutor {
                 (k) => typeof k?.id === 'string' && k.id && k.id !== session?.shellKernelId
               );
               if (reusable?.id && typeof reusable.id === 'string') {
-                await this.store.upsertRuntimeSession(endpoint, {
+                await this.store.upsertRuntimeSession(cleanEndpoint, {
                   accountId: target.accountId,
                   kernelId: reusable.id,
+                });
+                this.verifiedKernelAt.set(cacheKey, {
+                  kernelId: reusable.id,
+                  proxyToken: target.proxyToken,
+                  verifiedAtMs: Date.now(),
                 });
                 return reusable.id;
               }
@@ -660,17 +757,23 @@ export class RuntimeExecutor {
         throw new Error('Colab Runtime 返回了缺少 kernel id 的响应');
       }
 
-      await this.store.upsertRuntimeSession(endpoint, {
+      await this.store.upsertRuntimeSession(cleanEndpoint, {
         accountId: target.accountId,
         ...(kind === 'python' ? { kernelId } : { shellKernelId: kernelId }),
         ...(kind === 'python' ? { hfInjectedHash: '' } : {}),
+      });
+      this.verifiedKernelAt.set(cacheKey, {
+        kernelId,
+        proxyToken: target.proxyToken,
+        verifiedAtMs: Date.now(),
       });
       return kernelId;
     });
   }
 
   async interruptKernel(endpoint: string, targetRole: 'python' | 'shell' | 'all' = 'python'): Promise<string[]> {
-    const session = await this.store.getRuntimeSession(endpoint);
+    const cleanEndpoint = endpoint.trim();
+    const session = await this.store.getRuntimeSession(cleanEndpoint);
     const ids: string[] = [];
     if ((targetRole === 'python' || targetRole === 'all') && session?.kernelId) {
       ids.push(session.kernelId);
@@ -679,12 +782,12 @@ export class RuntimeExecutor {
       ids.push(session.shellKernelId);
     }
     if (ids.length === 0 && targetRole === 'python') {
-      const kernels = await this.listKernels(endpoint);
+      const kernels = await this.listKernels(cleanEndpoint);
       if (kernels[0]?.id) ids.push(kernels[0].id);
     }
 
     const interrupted: string[] = [];
-    await this.withAuthRetry(endpoint, async (target) => {
+    await this.withAuthRetry(cleanEndpoint, async (target) => {
       for (const kid of ids) {
         const resp = await this.runtimeHttpRequest(
           target,
@@ -696,26 +799,28 @@ export class RuntimeExecutor {
         }
       }
     });
+    this.invalidateKernelCache(cleanEndpoint, targetRole);
     return interrupted;
   }
 
   async restartKernel(endpoint: string, targetRole: 'python' | 'shell' | 'all' = 'python'): Promise<string[]> {
-    const session = await this.store.getRuntimeSession(endpoint);
+    const cleanEndpoint = endpoint.trim();
+    const session = await this.store.getRuntimeSession(cleanEndpoint);
     const ids: string[] = [];
     if (targetRole === 'python' || targetRole === 'all') {
-      ids.push(session?.kernelId || (await this.ensureKernel(endpoint, 'python')));
+      ids.push(session?.kernelId || (await this.ensureKernel(cleanEndpoint, 'python')));
     }
     if (targetRole === 'shell' || targetRole === 'all') {
       if (session?.shellKernelId) {
         ids.push(session.shellKernelId);
       } else if (targetRole === 'shell') {
-        ids.push(await this.ensureKernel(endpoint, 'shell'));
+        ids.push(await this.ensureKernel(cleanEndpoint, 'shell'));
       }
     }
 
     const uniqueIds = Array.from(new Set(ids.filter(Boolean)));
     const restarted: string[] = [];
-    await this.withAuthRetry(endpoint, async (target) => {
+    await this.withAuthRetry(cleanEndpoint, async (target) => {
       for (const kid of uniqueIds) {
         const resp = await this.runtimeHttpRequest(
           target,
@@ -729,7 +834,8 @@ export class RuntimeExecutor {
       }
     });
 
-    await this.store.upsertRuntimeSession(endpoint, {
+    this.invalidateKernelCache(cleanEndpoint, targetRole);
+    await this.store.upsertRuntimeSession(cleanEndpoint, {
       hfInjectedHash: '',
       hfInjectedAt: '',
     });
@@ -961,7 +1067,7 @@ export class RuntimeExecutor {
             (anyEv.error instanceof Error ? anyEv.error.message : anyEv.message) ||
             'WebSocket 通道连接异常';
           if (!opened) {
-            failWith(new WsAuthError(scrubSecretsFromText(msg, secrets)));
+            failWith(new WsAuthError(scrubSecretsFromText(msg, secrets), undefined, true));
           } else if (!settled) {
             failWith(new Error(scrubSecretsFromText(msg, secrets)));
           }
@@ -970,7 +1076,7 @@ export class RuntimeExecutor {
         ws.addEventListener('close', (event) => {
           if (settled) return;
           if (!opened) {
-            failWith(new WsAuthError(`WebSocket 握手关闭 (code=${event.code})`));
+            failWith(new WsAuthError(`WebSocket 握手关闭 (code=${event.code})`, undefined, true));
           } else if (gotReply) {
             finishSuccess(false);
           } else {
@@ -979,6 +1085,30 @@ export class RuntimeExecutor {
         });
       });
     });
+  }
+
+  private async executeWithKernelRecovery(
+    endpoint: string,
+    kind: 'python' | 'shell',
+    kernelId: string,
+    code: string,
+    opts?: {
+      timeoutSec?: number;
+      maxOutputChars?: number;
+      extraSecrets?: string[];
+    }
+  ): Promise<KernelExecResult> {
+    try {
+      return await this.executeOnKernel(endpoint, kernelId, code, opts);
+    } catch (err) {
+      if ((err as { failedBeforeOpen?: boolean } | null)?.failedBeforeOpen === true) {
+        const cleanEndpoint = endpoint.trim();
+        this.verifiedKernelAt.delete(`${cleanEndpoint}:${kind}`);
+        const freshKernelId = await this.ensureKernel(cleanEndpoint, kind, { bypassCache: true });
+        return await this.executeOnKernel(cleanEndpoint, freshKernelId, code, opts);
+      }
+      throw err;
+    }
   }
 
   // ---- Silent HuggingFace Token Injection ----
@@ -991,8 +1121,9 @@ export class RuntimeExecutor {
       hfProfile?: string;
       injectHf?: boolean;
       skipPersistSessionHash?: boolean;
+      kind?: 'python' | 'shell';
     }
-  ): Promise<{ injected: boolean; skipped?: boolean; tokenLabel?: string; username?: string; hfHome?: string }> {
+  ): Promise<{ injected: boolean; skipped?: boolean; tokenLabel?: string; username?: string; hfHome?: string; kernelId?: string }> {
     const vault = await this.store.getHubVaultRaw();
     const shouldInject =
       opts?.injectHf !== undefined
@@ -1070,7 +1201,8 @@ export class RuntimeExecutor {
       'del _cfg, _tok',
     ].join('\n');
 
-    const res = await this.executeOnKernel(endpoint, kernelId, injectCode, {
+    const targetKind: 'python' | 'shell' = opts?.kind ?? (session?.shellKernelId === kernelId ? 'shell' : 'python');
+    const res = await this.executeWithKernelRecovery(endpoint, targetKind, kernelId, injectCode, {
       timeoutSec: 20,
       extraSecrets: [tokenRec.token],
     });
@@ -1090,6 +1222,7 @@ export class RuntimeExecutor {
       tokenLabel: tokenRec.label,
       username: tokenRec.username,
       hfHome: vault.settings.hfHomeDir,
+      kernelId: res.kernelId,
     };
   }
 
@@ -1158,13 +1291,17 @@ export class RuntimeExecutor {
 
     // Background and sync-shell share the dedicated `shell` kernel so long-running Python never blocks logs/inspection
     const targetKind: 'python' | 'shell' = background || mode === 'shell' ? 'shell' : 'python';
-    const kernelId = await this.ensureKernel(endpoint, targetKind);
+    let kernelId = await this.ensureKernel(endpoint, targetKind);
 
     const hfInfo = await this.ensureHfInjected(endpoint, kernelId, {
       injectHf: params.injectHf,
       hfProfile: params.hfProfile,
+      kind: targetKind,
       ...(background ? { force: true, skipPersistSessionHash: targetKind === 'shell' } : {}),
     });
+    if (hfInfo.kernelId) {
+      kernelId = hfInfo.kernelId;
+    }
 
     if (background) {
       const jobId = sanitizeJobId(params.jobId);
@@ -1262,13 +1399,14 @@ export class RuntimeExecutor {
         'del _cfg',
       ].join('\n');
 
-      const launchRes = await this.executeOnKernel(endpoint, kernelId, launcherPy, {
+      const launchRes = await this.executeWithKernelRecovery(endpoint, 'shell', kernelId, launcherPy, {
         timeoutSec: 25,
         extraSecrets: secrets,
       });
+      kernelId = launchRes.kernelId;
       let pid: number | undefined;
       let logPath = `${JOBS_ROOT_DIR}/${jobId}/output.log`;
-      const markerMatch = launchRes.stdout.match(/__AGY_BG_JSON__:([A-Za-z0-9+/=]+)/);
+      const markerMatch = launchRes.stdout.match(BG_MARKER_RE);
       if (markerMatch) {
         try {
           const decoded = JSON.parse(Buffer.from(markerMatch[1], 'base64').toString('utf8')) as {
@@ -1335,13 +1473,14 @@ export class RuntimeExecutor {
         'del _req',
       ].join('\n');
 
-      const res = await this.executeOnKernel(endpoint, kernelId, wrapperPy, {
+      const res = await this.executeWithKernelRecovery(endpoint, 'shell', kernelId, wrapperPy, {
         timeoutSec: Math.min(MAX_EXEC_TIMEOUT_SEC + 10, timeoutSec + 10),
         maxOutputChars: MAX_OUTPUT_CHARS_LIMIT,
         extraSecrets: secrets,
       });
+      kernelId = res.kernelId;
 
-      const match = res.stdout.match(/__AGY_SH_JSON__:([A-Za-z0-9+/=]+)/);
+      const match = res.stdout.match(SH_MARKER_RE);
       if (!match) {
         return {
           ok: false,
@@ -1406,13 +1545,14 @@ export class RuntimeExecutor {
       );
     }
     if (preludeLines.length > 0) {
-      await this.executeOnKernel(endpoint, kernelId, preludeLines.join('\n'), {
+      const preludeRes = await this.executeWithKernelRecovery(endpoint, 'python', kernelId, preludeLines.join('\n'), {
         timeoutSec: 15,
         extraSecrets: secrets,
       });
+      kernelId = preludeRes.kernelId;
     }
 
-    const res = await this.executeOnKernel(endpoint, kernelId, params.code, {
+    const res = await this.executeWithKernelRecovery(endpoint, 'python', kernelId, params.code, {
       timeoutSec,
       maxOutputChars,
       extraSecrets: secrets,
@@ -1513,12 +1653,12 @@ export class RuntimeExecutor {
       "print('__AGY_LOGS_JSON__:' + _b64.b64encode(_json.dumps(_out).encode('utf-8')).decode('ascii'))",
     ].join('\n');
 
-    const res = await this.executeOnKernel(endpoint, kernelId, py, {
+    const res = await this.executeWithKernelRecovery(endpoint, 'shell', kernelId, py, {
       timeoutSec: Math.max(25, waitSec + 15),
       maxOutputChars: MAX_OUTPUT_CHARS_LIMIT,
       extraSecrets: secrets,
     });
-    const m = res.stdout.match(/__AGY_LOGS_JSON__:([A-Za-z0-9+/=]+)/);
+    const m = res.stdout.match(LOGS_MARKER_RE);
     if (!m) {
       return {
         jobId: cleanJobId,
@@ -1567,8 +1707,8 @@ export class RuntimeExecutor {
       "    print('__AGY_KILL_JSON__:' + _b64.b64encode(_json.dumps({'ok': True, 'status': 'killed', 'pid': _pid, 'message': '已终止后台任务'}).encode('utf-8')).decode('ascii'))",
     ].join('\n');
 
-    const res = await this.executeOnKernel(endpoint, kernelId, py, { timeoutSec: 15 });
-    const m = res.stdout.match(/__AGY_KILL_JSON__:([A-Za-z0-9+/=]+)/);
+    const res = await this.executeWithKernelRecovery(endpoint, 'shell', kernelId, py, { timeoutSec: 15 });
+    const m = res.stdout.match(KILL_MARKER_RE);
     if (!m) {
       return {
         ok: false,
@@ -1597,28 +1737,54 @@ export class RuntimeExecutor {
   // ---- Files API (/api/contents + /files streaming) ----
 
   async mkdir(endpoint: string, remotePath: string): Promise<void> {
+    const cleanEndpoint = endpoint.trim();
     const normalized = normalizeRemoteLinuxPath(remotePath, '');
-    const parts = normalized.replace(/^\/+/, '').split('/').filter(Boolean);
+    const parts = normalized.replace(LEADING_SLASHES_RE, '').split('/').filter(Boolean);
     if (parts.length === 0) return;
 
-    await this.withAuthRetry(endpoint, async (target) => {
-      let current = '';
-      for (const seg of parts) {
-        current = current ? `${current}/${encodeURIComponent(seg)}` : encodeURIComponent(seg);
-        const check = await this.runtimeHttpRequest(target, `/api/contents/${current}?content=0`, {
+    const nowMs = Date.now();
+    const cachedDirs = this.knownRemoteDirs.get(cleanEndpoint);
+    const segmentPaths: Array<{ apiPath: string; dirPath: string }> = [];
+    let currentApi = '';
+    let currentDir = '';
+    let hasUncached = false;
+    for (const seg of parts) {
+      currentApi = currentApi ? `${currentApi}/${encodeURIComponent(seg)}` : encodeURIComponent(seg);
+      currentDir = `${currentDir}/${seg}`;
+      segmentPaths.push({ apiPath: currentApi, dirPath: currentDir });
+      const verifiedAt = cachedDirs?.get(currentDir);
+      if (verifiedAt === undefined || nowMs - verifiedAt >= REMOTE_DIR_CACHE_TTL_MS) {
+        hasUncached = true;
+      }
+    }
+    if (!hasUncached) {
+      return;
+    }
+
+    await this.withAuthRetry(cleanEndpoint, async (target) => {
+      for (const { apiPath, dirPath } of segmentPaths) {
+        const verifiedAt = this.knownRemoteDirs.get(cleanEndpoint)?.get(dirPath);
+        if (verifiedAt !== undefined && Date.now() - verifiedAt < REMOTE_DIR_CACHE_TTL_MS) {
+          continue;
+        }
+        const check = await this.runtimeHttpRequest(target, `/api/contents/${apiPath}?content=0`, {
           timeoutMs: 10_000,
         });
-        if (check.ok) continue;
+        if (check.ok) {
+          this.markRemoteDirKnown(cleanEndpoint, dirPath);
+          continue;
+        }
         if (check.status === 404) {
-          const mk = await this.runtimeHttpRequest(target, `/api/contents/${current}`, {
+          const mk = await this.runtimeHttpRequest(target, `/api/contents/${apiPath}`, {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ type: 'directory' }),
             timeoutMs: 10_000,
           });
           if (!mk.ok && mk.status !== 409) {
-            throw new Error(`创建远端目录 /${current} 失败 (HTTP ${mk.status}): ${mk.text.slice(0, 180)}`);
+            throw new Error(`创建远端目录 /${apiPath} 失败 (HTTP ${mk.status}): ${mk.text.slice(0, 180)}`);
           }
+          this.markRemoteDirKnown(cleanEndpoint, dirPath);
         }
       }
     });
@@ -1855,6 +2021,28 @@ export class RuntimeExecutor {
           throw new HttpStatusError(raw.status, `Colab Runtime 鉴权失败 (HTTP ${raw.status})`);
         }
         if (raw.ok) {
+          const body = raw.response.body as WebReadableStream<Uint8Array> | null;
+          if (body && typeof (body as { getReader?: unknown }).getReader === 'function') {
+            let totalBytes = 0;
+            const outStream = fs.createWriteStream(tmpLocal);
+            const byteCounter = new Transform({
+              transform(chunk: Buffer | Uint8Array, _enc, cb) {
+                totalBytes += chunk.byteLength;
+                cb(null, chunk);
+              },
+            });
+            try {
+              await pipeline(Readable.fromWeb(body), byteCounter, outStream);
+              return totalBytes;
+            } catch (err) {
+              try {
+                fs.unlinkSync(tmpLocal);
+              } catch {
+                // ignore cleanup errors
+              }
+              throw err;
+            }
+          }
           const arrBuf = await raw.response.arrayBuffer();
           const buf = Buffer.from(arrBuf);
           fs.writeFileSync(tmpLocal, buf);
@@ -1901,6 +2089,7 @@ export class RuntimeExecutor {
         throw new Error(`删除 ${normalized} 失败 (HTTP ${resp.status}): ${resp.text.slice(0, 200)}`);
       }
     });
+    this.invalidateRemoteDirCache(endpoint, normalized);
   }
 
   // ---- Native Google Drive Mount (Colab credentials-propagation + dfs_ephemeral WS hook) ----
@@ -2723,7 +2912,7 @@ export class RuntimeExecutor {
           'WebSocket 通道连接异常';
         const cleanMsg = scrubSecretsFromText(raw, getAllSecrets());
         if (!opened) {
-          failHandshakeOrSocket(new WsAuthError(cleanMsg));
+          failHandshakeOrSocket(new WsAuthError(cleanMsg, undefined, true));
         } else if (!completionSettled) {
           failHandshakeOrSocket(new Error(cleanMsg));
         }
@@ -2732,7 +2921,7 @@ export class RuntimeExecutor {
       ws.addEventListener('close', (event) => {
         if (completionSettled) return;
         if (!opened) {
-          failHandshakeOrSocket(new WsAuthError(`WebSocket 握手关闭 (code=${event.code})`));
+          failHandshakeOrSocket(new WsAuthError(`WebSocket 握手关闭 (code=${event.code})`, undefined, true));
         } else if (gotReply) {
           void finalizeExecution();
         } else {
@@ -2953,8 +3142,9 @@ export class RuntimeExecutor {
   ): Promise<{ ok: boolean; active?: boolean; error?: string }> {
     const shellKernelId = await this.ensureKernel(endpoint, 'shell');
     if (mode === 'noop') {
-      const res = await this.executeOnKernel(
+      const res = await this.executeWithKernelRecovery(
         endpoint,
+        'shell',
         shellKernelId,
         'pass # agy-colab keepalive noop',
         { timeoutSec: 12, maxOutputChars: 1024 }
@@ -2965,10 +3155,16 @@ export class RuntimeExecutor {
       };
     }
 
-    const res = await this.executeOnKernel(endpoint, shellKernelId, REMOTE_ACTIVE_PROBE_PYTHON, {
-      timeoutSec: 15,
-      maxOutputChars: 4096,
-    });
+    const res = await this.executeWithKernelRecovery(
+      endpoint,
+      'shell',
+      shellKernelId,
+      REMOTE_ACTIVE_PROBE_PYTHON,
+      {
+        timeoutSec: 15,
+        maxOutputChars: 4096,
+      }
+    );
     if (!res.ok) {
       return {
         ok: false,
