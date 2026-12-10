@@ -1650,3 +1650,575 @@ test('Detached `colab-run keepalive --daemon` process keeps its event loop alive
   assert.equal(stopJson.previousPid, child.pid);
   await exited;
 });
+
+test('KeepAliveManager short-circuits kernel telemetry GETs during 180s cooldown and backs off paused_idle to 5m (with configurable recheck & clean external resume)', async (t) => {
+  const { keepAliveMod, storeMod } = await loadModules();
+  const { KeepAliveManager, KERNEL_IDLE_RECHECK_INTERVAL_MS } = keepAliveMod;
+
+  assert.equal(KERNEL_IDLE_RECHECK_INTERVAL_MS, 5 * 60_000);
+
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-ka-cooldown-'));
+  t.after(() => fs.rmSync(tmpData, { recursive: true, force: true }));
+  const store = new storeMod.PluginStore(tmpData);
+  await store.ensureInitialized();
+  await store.saveAccount(
+    {
+      id: 'acct-cd',
+      label: 'Cooldown Acct',
+      email: 'cd@example.com',
+      source: 'oauth',
+      createdAt: new Date().toISOString(),
+    },
+    {
+      type: 'authorized_user',
+      client_id: 'cid',
+      client_secret: 'csec',
+      refresh_token: 'rt-cd',
+    }
+  );
+  await store.registerReadyCard({
+    endpoint: 'ep-cd-1',
+    sessionName: 's-cd',
+    accountId: 'acct-cd',
+    accelerator: 'A100',
+    machineShape: 'High-RAM',
+    vramGb: 80,
+  });
+  await store.claimReadyCard('ep-cd-1', 'agent-cd', 'cooldown test');
+
+  let fakeNow = Date.parse('2026-12-10T01:00:00.000Z');
+  const staleActivityIso = new Date(fakeNow - 200_000).toISOString();
+  const pingCalls = [];
+  const inspectCalls = [];
+  const execCalls = [];
+  let mockVramGb = 24.0;
+
+  const mockApi = {
+    async sendKeepAlive(accountId, endpoint) {
+      pingCalls.push({ accountId, endpoint, at: fakeNow });
+      return { ok: true, status: 200 };
+    },
+  };
+  const mockBridge = {
+    async inspectRuntimeForKeepAlive(endpoint) {
+      inspectCalls.push({ endpoint, at: fakeNow });
+      return {
+        proxyReady: true,
+        hasShellKernel: true,
+        resources: {
+          gpuName: 'A100',
+          vramUsedGb: mockVramGb,
+          vramTotalGb: 80,
+          gpuUtilPct: mockVramGb >= 0.5 ? 60 : 0,
+          ramUsedGb: 8,
+          ramTotalGb: 83,
+          diskUsedGb: 30,
+          diskTotalGb: 200,
+          fetchedAt: new Date(fakeNow).toISOString(),
+        },
+        kernels: {
+          kernelCount: 1,
+          busyKernelCount: 0,
+          lastActivityAt: staleActivityIso,
+        },
+      };
+    },
+    async runShellKeepAlive(endpoint, mode) {
+      execCalls.push({ endpoint, mode, at: fakeNow });
+      return { ok: true, active: mode === 'noop' };
+    },
+  };
+
+  const mgr = new KeepAliveManager(store, mockApi, {
+    tickIntervalMs: 60_000,
+    intervalMs: 60_000,
+    kernelIntervalMs: 180_000,
+    kernelInspectIntervalMs: 60_000,
+    kernelActivityFreshMs: 150_000,
+    kernelIdlePauseProbes: 3,
+    kernelBridge: mockBridge,
+    now: () => fakeNow,
+  });
+  t.after(() => mgr.stop());
+
+  await mgr.hydrateFromStore();
+
+  // t=0: first inspect + noop
+  await mgr.tick();
+  assert.equal(inspectCalls.length, 1);
+  assert.equal(execCalls.length, 1);
+  assert.equal(mgr.getStatus('ep-cd-1')?.kernelActionReason, 'noop:vram_active');
+
+  // t=60s and t=120s: inside 180s cooldown -> ZERO inspectRuntimeForKeepAlive calls (66.7% GET reduction)
+  fakeNow += 60_000;
+  await mgr.tick();
+  assert.equal(inspectCalls.length, 1, 'must NOT inspect at t=60s inside 180s cooldown');
+  assert.equal(mgr.getStatus('ep-cd-1')?.kernelActionReason, 'cooldown');
+  assert.equal(pingCalls.length, 2, 'TFE keep-alive ping still runs at t=60s');
+
+  fakeNow += 60_000;
+  await mgr.tick();
+  assert.equal(inspectCalls.length, 1, 'must NOT inspect at t=120s inside 180s cooldown');
+  assert.equal(mgr.getStatus('ep-cd-1')?.kernelActionReason, 'cooldown');
+  assert.equal(pingCalls.length, 3, 'TFE keep-alive ping still runs at t=120s');
+
+  // t=180s: cooldown expires -> exactly 1 inspect runs
+  fakeNow += 60_000;
+  await mgr.tick();
+  assert.equal(inspectCalls.length, 2, 'must inspect once cooldown expires at t=180s');
+  assert.equal(execCalls.length, 2);
+  assert.equal(mgr.getStatus('ep-cd-1')?.kernelActionReason, 'noop:vram_active');
+
+  // Drop VRAM to 0 -> 3 idle probes (each 180s apart) enter paused_idle
+  mockVramGb = 0;
+  for (let i = 0; i < 3; i += 1) {
+    fakeNow += 180_000;
+    await mgr.tick();
+  }
+  assert.equal(mgr.getStatus('ep-cd-1')?.kernelPausedIdle, true);
+  assert.equal(mgr.getStatus('ep-cd-1')?.kernelActionReason, 'paused_idle');
+  const inspectsAtPause = inspectCalls.length;
+
+  // Backoff during paused_idle: ticking every 60s at +60s, +120s, +180s, +240s triggers ZERO inspections
+  for (const offsetSec of [60, 120, 180, 240]) {
+    fakeNow += 60_000;
+    await mgr.tick();
+    assert.equal(
+      inspectCalls.length,
+      inspectsAtPause,
+      `paused_idle must NOT inspect at +${offsetSec}s (< 5m default backoff)`
+    );
+    assert.equal(
+      mgr.getStatus('ep-cd-1')?.kernelActionReason,
+      'paused_idle',
+      `kernelActionReason must remain paused_idle at +${offsetSec}s`
+    );
+  }
+
+  // At +300s (5m default): exactly 1 recheck fires; still idle -> stays paused_idle for another 5m
+  fakeNow += 60_000;
+  await mgr.tick();
+  assert.equal(inspectCalls.length, inspectsAtPause + 1, 'paused_idle must recheck at 5m boundary');
+  assert.equal(mgr.getStatus('ep-cd-1')?.kernelPausedIdle, true);
+  assert.equal(mgr.getStatus('ep-cd-1')?.kernelActionReason, 'paused_idle');
+
+  fakeNow += 240_000; // +4m after recheck (< 5m)
+  await mgr.tick();
+  assert.equal(inspectCalls.length, inspectsAtPause + 1, 'must stay quiet for another 5m after idle recheck');
+
+  // External resume via setEndpointEnabled clears paused_idle and inspects immediately on next tick
+  mgr.setEndpointEnabled('ep-cd-1', 'acct-cd', true, { isGhost: false, leaseState: 'in_use' });
+  assert.equal(mgr.getStatus('ep-cd-1')?.kernelPausedIdle, false);
+  await mgr.tick();
+  assert.equal(inspectCalls.length, inspectsAtPause + 2, 'setEndpointEnabled must resume kernel inspection');
+
+  // Configurable small kernelIdleRecheckIntervalMs + external resume via onLeaseUpdated (ready -> in_use)
+  let smallNow = Date.parse('2026-12-10T02:00:00.000Z');
+  const smallStaleActivityIso = new Date(smallNow - 200_000).toISOString();
+  const smallInspects = [];
+  const smallBridge = {
+    async inspectRuntimeForKeepAlive(endpoint) {
+      smallInspects.push({ endpoint, at: smallNow });
+      return {
+        proxyReady: true,
+        hasShellKernel: true,
+        resources: {
+          gpuName: 'L4',
+          vramUsedGb: 0,
+          vramTotalGb: 24,
+          gpuUtilPct: 0,
+          ramUsedGb: 4,
+          ramTotalGb: 53,
+          diskUsedGb: 20,
+          diskTotalGb: 200,
+          fetchedAt: new Date(smallNow).toISOString(),
+        },
+        kernels: {
+          kernelCount: 1,
+          busyKernelCount: 0,
+          lastActivityAt: smallStaleActivityIso,
+        },
+      };
+    },
+    async runShellKeepAlive() {
+      return { ok: true, active: false };
+    },
+  };
+  const smallMgr = new KeepAliveManager(store, mockApi, {
+    tickIntervalMs: 60_000,
+    intervalMs: 60_000,
+    kernelIntervalMs: 10_000,
+    kernelInspectIntervalMs: 3_000,
+    kernelIdleRecheckIntervalMs: 25_000,
+    kernelIdlePauseProbes: 1,
+    kernelBridge: smallBridge,
+    now: () => smallNow,
+  });
+  t.after(() => smallMgr.stop());
+
+  smallMgr.syncAccountRuntimes(
+    'acct-cd',
+    [{ endpoint: 'ep-small', accountId: 'acct-cd', isGhost: false, leaseState: 'in_use' }],
+    true
+  );
+  await smallMgr.tick(); // 1 idle probe -> immediately enters paused_idle
+  assert.equal(smallInspects.length, 1);
+  assert.equal(smallMgr.getStatus('ep-small')?.kernelPausedIdle, true);
+
+  smallNow += 20_000; // past 10s cooldown, but < 25s custom idle recheck
+  await smallMgr.tick();
+  assert.equal(smallInspects.length, 1, 'custom kernelIdleRecheckIntervalMs (25s) must block recheck at +20s');
+
+  smallNow += 5_000; // +25s -> recheck fires
+  await smallMgr.tick();
+  assert.equal(smallInspects.length, 2, 'custom kernelIdleRecheckIntervalMs (25s) must fire at +25s');
+  assert.equal(smallMgr.getStatus('ep-small')?.kernelPausedIdle, true);
+
+  // Transition ready -> in_use via onLeaseUpdated resets paused_idle cleanly
+  await smallMgr.onLeaseUpdated({
+    endpoint: 'ep-small',
+    accountId: 'acct-cd',
+    isGhost: false,
+    leaseState: 'ready',
+  });
+  await smallMgr.onLeaseUpdated({
+    endpoint: 'ep-small',
+    accountId: 'acct-cd',
+    isGhost: false,
+    leaseState: 'in_use',
+  });
+  assert.equal(smallMgr.getStatus('ep-small')?.kernelPausedIdle, false);
+  smallNow += 1_000; // cooldown (10s since ping at t=0) already expired -> resumes immediately
+  await smallMgr.tick();
+  assert.equal(smallInspects.length, 3, 'onLeaseUpdated ready->in_use transition must clear paused_idle backoff');
+});
+
+test('syncAccountRuntimes advances tokenExpiresAtMs only when tokenRefreshed is true and strictly newer', async (t) => {
+  const { keepAliveMod, storeMod } = await loadModules();
+  const { KeepAliveManager } = keepAliveMod;
+
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-ka-toksync-'));
+  t.after(() => fs.rmSync(tmpData, { recursive: true, force: true }));
+  const store = new storeMod.PluginStore(tmpData);
+  await store.ensureInitialized();
+
+  let fakeNow = Date.UTC(2026, 11, 10, 4, 0, 0);
+  const refreshCalls = [];
+  const mockApi = {
+    async sendKeepAlive() {
+      return { ok: true, status: 200 };
+    },
+    async refreshRuntimeProxyToken(accountId, endpoint) {
+      refreshCalls.push({ accountId, endpoint, at: fakeNow });
+      return {
+        endpoint,
+        accountId,
+        accelerator: 'L4',
+        machineShape: 0,
+        proxyUrl: 'https://refreshed.colab.dev',
+        proxyToken: 'tok-fresh',
+        tokenExpiresInSeconds: 3600,
+        refreshedAt: new Date(fakeNow).toISOString(),
+      };
+    },
+  };
+
+  const mgr = new KeepAliveManager(store, mockApi, {
+    tickIntervalMs: 60_000,
+    intervalMs: 60_000,
+    tokenRefreshLeadMs: 15 * 60_000,
+    now: () => fakeNow,
+  });
+  t.after(() => mgr.stop());
+
+  mgr.syncAccountRuntimes(
+    'acct-t',
+    [{ endpoint: 'ep-t1', accountId: 'acct-t', isGhost: false, tokenExpiresInSeconds: 3600 }],
+    true
+  );
+
+  // Advance +46m (14m remaining). A genuinely refreshed token (tokenRefreshed: true) with fresh 3600s TTL advances expiry.
+  fakeNow += 46 * 60_000;
+  mgr.syncAccountRuntimes(
+    'acct-t',
+    [
+      {
+        endpoint: 'ep-t1',
+        accountId: 'acct-t',
+        isGhost: false,
+        tokenExpiresInSeconds: 3600,
+        tokenRefreshed: true,
+      },
+    ],
+    true
+  );
+  await mgr.tick();
+  assert.equal(refreshCalls.length, 0, 'strictly newer refreshed token must defer background refresh');
+
+  // An older TTL even with tokenRefreshed: true must NOT regress existing tokenExpiresAtMs
+  mgr.syncAccountRuntimes(
+    'acct-t',
+    [
+      {
+        endpoint: 'ep-t1',
+        accountId: 'acct-t',
+        isGhost: false,
+        tokenExpiresInSeconds: 300,
+        tokenRefreshed: true,
+      },
+    ],
+    true
+  );
+  await mgr.tick();
+  assert.equal(refreshCalls.length, 0, 'older TTL must NOT overwrite strictly newer tokenExpiresAtMs');
+
+  // After +46m from the refreshed timestamp, lead window triggers refresh normally
+  fakeNow += 46 * 60_000;
+  await mgr.tick();
+  assert.equal(refreshCalls.length, 1);
+});
+
+test('syncDaemonWithAssignments uses 5m default sync interval, scopes polling to active/tracked/task/legacy accounts, and daemon cleanly idle-exits with 0 eligible accounts', async (t) => {
+  const { keepAliveMod, keepAliveDaemonMod, storeMod } = await loadModules();
+  const { KeepAliveManager } = keepAliveMod;
+  const {
+    DEFAULT_DAEMON_ASSIGNMENT_SYNC_MS,
+    syncDaemonWithAssignments,
+    runKeepAliveDaemonLoop,
+  } = keepAliveDaemonMod;
+
+  assert.equal(DEFAULT_DAEMON_ASSIGNMENT_SYNC_MS, 300_000);
+
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-ka-scoped-'));
+  t.after(() => fs.rmSync(tmpData, { recursive: true, force: true }));
+  const store = new storeMod.PluginStore(tmpData);
+  await store.ensureInitialized();
+  await store.updateConfig({ proxyEnabled: false, defaultKeepAlive: true, persistentKeepAlive: true });
+
+  const creds = {
+    type: 'authorized_user',
+    client_id: 'cid',
+    client_secret: 'csec',
+    refresh_token: 'rt-scoped',
+  };
+
+  const emptyLegacyPath = path.join(tmpData, 'empty-legacy-sessions.json');
+  fs.writeFileSync(emptyLegacyPath, '{}', 'utf8');
+
+  const activeLegacyPath = path.join(tmpData, 'active-legacy-sessions.json');
+  fs.writeFileSync(
+    activeLegacyPath,
+    JSON.stringify({
+      'legacy-s1': {
+        name: 'legacy-s1',
+        endpoint: 'ep-legacy-1',
+        token: 'tok-leg-1',
+        url: 'https://leg.colab.dev',
+      },
+    }),
+    'utf8'
+  );
+
+  // Seed accounts covering every eligibility & exclusion path
+  const accountSpecs = [
+    { id: 'acct-idle', label: 'Idle', email: 'idle@example.com' },
+    { id: 'acct-empty-legacy', label: 'Empty Legacy', email: 'emptyleg@example.com', legacySessionsPath: emptyLegacyPath },
+    { id: 'acct-done-task', label: 'Done Task', email: 'done@example.com' },
+    { id: 'acct-frozen', label: 'Frozen', email: 'frozen@example.com', frozen: true, frozenAt: new Date().toISOString() },
+    { id: 'acct-leased', label: 'Leased', email: 'leased@example.com' },
+    { id: 'acct-tracked', label: 'Tracked', email: 'tracked@example.com' },
+    { id: 'acct-task', label: 'Running Task', email: 'task@example.com' },
+    { id: 'acct-legacy', label: 'Active Legacy', email: 'legacy@example.com', legacySessionsPath: activeLegacyPath },
+  ];
+  for (const spec of accountSpecs) {
+    await store.saveAccount(
+      {
+        source: 'oauth',
+        createdAt: new Date().toISOString(),
+        ...spec,
+      },
+      creds
+    );
+  }
+
+  // (a) acct-leased has an active lease; acct-frozen also has a lease but is frozen
+  await store.registerReadyCard({
+    endpoint: 'ep-leased-1',
+    sessionName: 's-leased',
+    accountId: 'acct-leased',
+    accelerator: 'L4',
+    machineShape: 'Standard',
+    vramGb: 24,
+  });
+  await store.registerReadyCard({
+    endpoint: 'ep-frozen-1',
+    sessionName: 's-frozen',
+    accountId: 'acct-frozen',
+    accelerator: 'T4',
+    machineShape: 'Standard',
+    vramGb: 16,
+  });
+
+  // (c) acct-task bound via runtime-sessions.json + running task; acct-done-task only has a completed task
+  await store.upsertRuntimeSession('ep-task-1', {
+    accountId: 'acct-task',
+    proxyUrl: 'https://task.colab.dev',
+    proxyToken: 'tok-task-old',
+  });
+  await store.upsertTask({
+    title: 'Active training job',
+    status: 'running',
+    assignedEndpoint: 'ep-task-1',
+    estimatedMinutes: 30,
+  });
+  await store.upsertRuntimeSession('ep-done-1', {
+    accountId: 'acct-done-task',
+    proxyUrl: 'https://done.colab.dev',
+    proxyToken: 'tok-done',
+  });
+  await store.upsertTask({
+    title: 'Finished training job',
+    status: 'completed',
+    assignedEndpoint: 'ep-done-1',
+    estimatedMinutes: 30,
+  });
+
+  const polledAccounts = [];
+  const assignmentsByAccount = {
+    'acct-leased': [
+      {
+        endpoint: 'ep-leased-1',
+        accelerator: 'L4',
+        machineShape: 0,
+        runtimeProxyInfo: { url: 'https://leased.colab.dev', token: 'tok-leased-new', tokenExpiresInSeconds: 3600 },
+      },
+    ],
+    'acct-tracked': [],
+    'acct-task': [
+      {
+        endpoint: 'ep-task-1',
+        accelerator: 'A100',
+        machineShape: 1,
+        runtimeProxyInfo: { url: 'https://task.colab.dev', token: 'tok-task-new', tokenExpiresInSeconds: 3600 },
+      },
+    ],
+    'acct-legacy': [
+      {
+        endpoint: 'ep-legacy-1',
+        accelerator: 'T4',
+        machineShape: 0,
+        runtimeProxyInfo: { url: 'https://leg.colab.dev', token: 'tok-leg-1', tokenExpiresInSeconds: 3600 },
+      },
+    ],
+  };
+
+  const mockApi = {
+    async listAssignments(accountId) {
+      polledAccounts.push(accountId);
+      return assignmentsByAccount[accountId] ?? [];
+    },
+    async sendKeepAlive() {
+      return { ok: true, status: 200 };
+    },
+  };
+
+  const keepAlive = new KeepAliveManager(store, mockApi, {
+    tickIntervalMs: 60_000,
+    isDaemonProcess: true,
+  });
+  t.after(() => keepAlive.stop());
+
+  // (b) Seed acct-tracked directly in KeepAliveManager (and seed acct-frozen to verify untrack)
+  keepAlive.syncAccountRuntimes(
+    'acct-tracked',
+    [{ endpoint: 'ep-tracked-stale', accountId: 'acct-tracked', isGhost: false }],
+    true
+  );
+  keepAlive.syncAccountRuntimes(
+    'acct-frozen',
+    [{ endpoint: 'ep-frozen-1', accountId: 'acct-frozen', isGhost: false }],
+    true
+  );
+  assert.equal(keepAlive.hasTrackedAccount('acct-tracked'), true);
+  assert.equal(keepAlive.hasTrackedAccount('acct-idle'), false);
+  assert.ok(keepAlive.getTrackedAccountIds().has('acct-tracked'));
+
+  const syncRes = await syncDaemonWithAssignments({ store, api: mockApi, keepAlive });
+  assert.deepEqual(
+    polledAccounts.slice().sort(),
+    ['acct-leased', 'acct-legacy', 'acct-task', 'acct-tracked'],
+    'syncDaemonWithAssignments must skip idle, empty-legacy, completed-task, and frozen accounts'
+  );
+  assert.equal(syncRes.syncedAccounts, 4);
+  assert.equal(syncRes.failedAccounts, 0);
+  assert.equal(syncRes.activeEndpoints, 3);
+  assert.equal(keepAlive.getStatus('ep-frozen-1'), null, 'frozen account must be untracked');
+  assert.equal(keepAlive.getStatus('ep-tracked-stale'), null, 'stale tracked runtime removed after empty poll');
+  assert.equal(keepAlive.getStatus('ep-leased-1')?.enabled, true);
+  assert.equal(keepAlive.getStatus('ep-task-1')?.enabled, true);
+  assert.equal(keepAlive.getStatus('ep-legacy-1')?.enabled, true);
+  assert.ok(keepAlive.getStatus('ep-task-1')?.lastTokenRefreshAt, 'persisted new proxyToken updates token freshness');
+
+  // Daemon idle-exit test when ONLY idle non-frozen accounts exist (0 qualifying accounts, 0 listAssignments calls)
+  const idleDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-ka-idle-exit-'));
+  t.after(() => fs.rmSync(idleDir, { recursive: true, force: true }));
+  const idleStore = new storeMod.PluginStore(idleDir);
+  await idleStore.ensureInitialized();
+  await idleStore.updateConfig({
+    proxyEnabled: false,
+    defaultKeepAlive: true,
+    persistentKeepAlive: true,
+    kernelKeepAlive: false,
+  });
+  await idleStore.saveAccount(
+    {
+      id: 'acct-only-idle-1',
+      label: 'Idle 1',
+      email: 'idle1@example.com',
+      source: 'oauth',
+      createdAt: new Date().toISOString(),
+    },
+    creds
+  );
+  await idleStore.saveAccount(
+    {
+      id: 'acct-only-idle-2',
+      label: 'Idle 2',
+      email: 'idle2@example.com',
+      source: 'oauth',
+      legacySessionsPath: emptyLegacyPath,
+      createdAt: new Date().toISOString(),
+    },
+    creds
+  );
+
+  const idlePollCalls = [];
+  const idleMockApi = {
+    async listAssignments(accountId) {
+      idlePollCalls.push(accountId);
+      return [];
+    },
+    async sendKeepAlive() {
+      return { ok: true, status: 200 };
+    },
+  };
+
+  let loopNow = Date.parse('2026-12-10T05:00:00.000Z');
+  const outcome = await runKeepAliveDaemonLoop({
+    store: idleStore,
+    api: idleMockApi,
+    tickIntervalMs: 50,
+    idleExitTicks: 2,
+    maxTicks: 10,
+    keepAliveOptions: {
+      now: () => {
+        loopNow += 1_000;
+        return loopNow;
+      },
+    },
+  });
+
+  assert.equal(outcome.exitReason, 'no_active_runtimes', 'daemon must cleanly idle-exit when 0 accounts qualify');
+  assert.equal(outcome.ticks, 2);
+  assert.equal(idlePollCalls.length, 0, 'daemon must make ZERO listAssignments calls when all accounts are idle');
+});

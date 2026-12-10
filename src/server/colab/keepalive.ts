@@ -33,6 +33,7 @@ export const TOKEN_REFRESH_FALLBACK_INTERVAL_MS = 40 * 60_000;
 export const TOKEN_REFRESH_MIN_RETRY_MS = 5 * 60_000;
 
 export const KERNEL_KEEP_ALIVE_INTERVAL_MS = 180_000;
+export const KERNEL_IDLE_RECHECK_INTERVAL_MS = 5 * 60_000;
 export const KERNEL_ACTIVITY_FRESH_MS = 150_000;
 export const KERNEL_IDLE_PAUSE_PROBES = 3;
 export const KERNEL_VRAM_ACTIVE_GB = 0.5;
@@ -194,6 +195,7 @@ export interface ObservedKeepAliveRuntime {
   leaseState?: 'ready' | 'in_use';
   leaseKeepAlive?: boolean;
   tokenExpiresInSeconds?: number;
+  tokenRefreshed?: boolean;
 }
 
 export interface RuntimeKeepAliveStatus {
@@ -222,6 +224,7 @@ export interface KeepAliveManagerOptions {
   tokenRefreshMinRetryMs?: number;
   kernelIntervalMs?: number;
   kernelInspectIntervalMs?: number;
+  kernelIdleRecheckIntervalMs?: number;
   kernelActivityFreshMs?: number;
   kernelIdlePauseProbes?: number;
   daemonHealthyStaleMs?: number;
@@ -294,6 +297,7 @@ export class KeepAliveManager {
   private readonly tokenRefreshMinRetryMs: number;
   private readonly kernelIntervalMs: number;
   private readonly kernelInspectIntervalMs: number;
+  private readonly kernelIdleRecheckIntervalMs: number;
   private readonly kernelActivityFreshMs: number;
   private readonly kernelIdlePauseProbes: number;
   private readonly daemonHealthyStaleMs: number;
@@ -338,6 +342,10 @@ export class KeepAliveManager {
       1_000,
       options.kernelInspectIntervalMs ?? Math.min(this.kernelIntervalMs, KEEP_ALIVE_INTERVAL_MS)
     );
+    this.kernelIdleRecheckIntervalMs = Math.max(
+      1_000,
+      options.kernelIdleRecheckIntervalMs ?? KERNEL_IDLE_RECHECK_INTERVAL_MS
+    );
     this.kernelActivityFreshMs = Math.max(1_000, options.kernelActivityFreshMs ?? KERNEL_ACTIVITY_FRESH_MS);
     this.kernelIdlePauseProbes = Math.max(1, options.kernelIdlePauseProbes ?? KERNEL_IDLE_PAUSE_PROBES);
     this.daemonHealthyStaleMs = Math.max(10_000, options.daemonHealthyStaleMs ?? DAEMON_HEALTHY_STALE_MS);
@@ -357,6 +365,35 @@ export class KeepAliveManager {
       if (entry.enabled) return true;
     }
     return false;
+  }
+
+  hasTrackedAccount(accountId: string): boolean {
+    const cleanId = accountId.trim();
+    if (!cleanId) return false;
+    for (const entry of this.entries.values()) {
+      if (entry.accountId === cleanId) return true;
+    }
+    return false;
+  }
+
+  getTrackedAccountIds(): Set<string> {
+    const ids = new Set<string>();
+    for (const entry of this.entries.values()) {
+      if (entry.accountId) ids.add(entry.accountId);
+    }
+    return ids;
+  }
+
+  private resetKernelIdlePause(entry: TrackedEntry, clearLastAttempt = false): void {
+    if (clearLastAttempt && entry.kernelPausedIdle) {
+      entry.lastKernelAttemptAtMs = null;
+    }
+    entry.kernelPausedIdle = false;
+    entry.lastKernelPausedAtMs = null;
+    entry.consecutiveIdleProbes = 0;
+    if (entry.kernelActionReason === 'paused_idle') {
+      entry.kernelActionReason = null;
+    }
   }
 
   private parseTimestampMs(raw: string | null | undefined): number | null {
@@ -695,12 +732,10 @@ export class KeepAliveManager {
           entry.consecutiveFailures = 0;
           entry.consecutiveNotFound = 0;
           entry.authError = false;
-          entry.kernelPausedIdle = false;
-          entry.consecutiveIdleProbes = 0;
+          this.resetKernelIdlePause(entry, true);
         }
         if (prevLeaseState !== entry.leaseState && entry.leaseState === 'in_use') {
-          entry.kernelPausedIdle = false;
-          entry.consecutiveIdleProbes = 0;
+          this.resetKernelIdlePause(entry, true);
         }
       }
 
@@ -755,6 +790,9 @@ export class KeepAliveManager {
           entry.lastKernelPingAtMs = this.parseTimestampMs(persisted.lastKernelPingAt);
           entry.kernelActionReason = persisted.kernelActionReason;
           entry.kernelPausedIdle = Boolean(persisted.kernelPausedIdle);
+          if (entry.kernelPausedIdle && entry.lastKernelPingAtMs !== null) {
+            entry.lastKernelPausedAtMs = entry.lastKernelPingAtMs;
+          }
           entry.consecutiveIdleProbes = persisted.consecutiveIdleProbes;
           const persistedTokenRef = this.parseTimestampMs(persisted.lastTokenRefreshAt);
           if (persistedTokenRef !== null) {
@@ -841,6 +879,9 @@ export class KeepAliveManager {
           entry.lastKernelPingAtMs = this.parseTimestampMs(persisted.lastKernelPingAt);
           entry.kernelActionReason = persisted.kernelActionReason;
           entry.kernelPausedIdle = Boolean(persisted.kernelPausedIdle);
+          if (entry.kernelPausedIdle && entry.lastKernelPingAtMs !== null) {
+            entry.lastKernelPausedAtMs = entry.lastKernelPingAtMs;
+          }
           entry.consecutiveIdleProbes = persisted.consecutiveIdleProbes;
           const persistedTokenRef = this.parseTimestampMs(persisted.lastTokenRefreshAt);
           if (persistedTokenRef !== null) {
@@ -887,6 +928,7 @@ export class KeepAliveManager {
       const existing = this.entries.get(rt.endpoint);
       if (existing) {
         const wasDisabled = !existing.enabled;
+        const prevLeaseState = existing.leaseState;
         existing.accountId = rt.accountId;
         existing.isGhost = rt.isGhost;
         if (rt.leaseState) {
@@ -895,8 +937,19 @@ export class KeepAliveManager {
         existing.leaseKeepAlive = rt.leaseKeepAlive;
         existing.enabled = nextEnabled;
         existing.consecutiveNotFound = 0;
-        if (existing.tokenExpiresAtMs === null && nextExpiresAtMs !== null) {
-          existing.tokenExpiresAtMs = nextExpiresAtMs;
+        if (nextExpiresAtMs !== null) {
+          if (
+            existing.tokenExpiresAtMs === null ||
+            (rt.tokenRefreshed && nextExpiresAtMs > existing.tokenExpiresAtMs)
+          ) {
+            existing.tokenExpiresAtMs = nextExpiresAtMs;
+            if (rt.tokenRefreshed) {
+              existing.lastTokenRefreshSuccessAtMs = nowMs;
+            }
+          }
+        }
+        if (prevLeaseState !== existing.leaseState && existing.leaseState === 'in_use') {
+          this.resetKernelIdlePause(existing, true);
         }
 
         if (nextEnabled && (wasDisabled || existing.lastAttemptAtMs === null)) {
@@ -904,27 +957,27 @@ export class KeepAliveManager {
             existing.lastError = null;
             existing.authError = false;
             existing.consecutiveFailures = 0;
-            existing.kernelPausedIdle = false;
-            existing.consecutiveIdleProbes = 0;
+            this.resetKernelIdlePause(existing, true);
           }
           if (this.started && !this.isExternalDaemonHealthy(nowMs).healthy) {
             void this.pingEndpoint(rt.endpoint);
           }
         }
       } else {
-        this.entries.set(
-          rt.endpoint,
-          this.createEntry({
-            endpoint: rt.endpoint,
-            accountId: rt.accountId,
-            isGhost: rt.isGhost,
-            leaseState: rt.leaseState,
-            leaseKeepAlive: rt.leaseKeepAlive,
-            enabled: nextEnabled,
-            tokenExpiresAtMs: nextExpiresAtMs,
-            nowMs,
-          })
-        );
+        const created = this.createEntry({
+          endpoint: rt.endpoint,
+          accountId: rt.accountId,
+          isGhost: rt.isGhost,
+          leaseState: rt.leaseState,
+          leaseKeepAlive: rt.leaseKeepAlive,
+          enabled: nextEnabled,
+          tokenExpiresAtMs: nextExpiresAtMs,
+          nowMs,
+        });
+        if (rt.tokenRefreshed && nextExpiresAtMs !== null) {
+          created.lastTokenRefreshSuccessAtMs = nowMs;
+        }
+        this.entries.set(rt.endpoint, created);
         if (nextEnabled && this.started && !this.isExternalDaemonHealthy(nowMs).healthy) {
           void this.pingEndpoint(rt.endpoint);
         }
@@ -975,16 +1028,14 @@ export class KeepAliveManager {
         existing.tokenExpiresAtMs = nextExpiresAtMs;
       }
       if (prevLeaseState !== existing.leaseState && existing.leaseState === 'in_use') {
-        existing.kernelPausedIdle = false;
-        existing.consecutiveIdleProbes = 0;
+        this.resetKernelIdlePause(existing, true);
       }
       if (nextEnabled && (wasDisabled || existing.lastAttemptAtMs === null)) {
         if (wasDisabled) {
           existing.lastError = null;
           existing.authError = false;
           existing.consecutiveFailures = 0;
-          existing.kernelPausedIdle = false;
-          existing.consecutiveIdleProbes = 0;
+          this.resetKernelIdlePause(existing, true);
         }
         if (this.started && !this.isExternalDaemonHealthy(nowMs).healthy) {
           void this.pingEndpoint(params.endpoint);
@@ -1040,8 +1091,7 @@ export class KeepAliveManager {
       existing.consecutiveFailures = 0;
       existing.consecutiveNotFound = 0;
       existing.authError = false;
-      existing.kernelPausedIdle = false;
-      existing.consecutiveIdleProbes = 0;
+      this.resetKernelIdlePause(existing, true);
       if (enabled) {
         this.maybeEnsureDaemon(true);
         if (this.started) {
@@ -1107,8 +1157,7 @@ export class KeepAliveManager {
         entry.consecutiveFailures = 0;
         entry.consecutiveNotFound = 0;
         entry.authError = false;
-        entry.kernelPausedIdle = false;
-        entry.consecutiveIdleProbes = 0;
+        this.resetKernelIdlePause(entry, true);
         if (this.started && !this.isExternalDaemonHealthy().healthy) {
           void this.pingEndpoint(entry.endpoint);
         }
@@ -1222,15 +1271,34 @@ export class KeepAliveManager {
     }
   }
 
-  private isKernelInspectDue(entry: TrackedEntry, nowMs: number): boolean {
+  private isKernelEligible(entry: TrackedEntry): boolean {
     if (!this.kernelKeepAlive || !this.kernelBridge) return false;
-    if (entry.isGhost || !entry.enabled || entry.leaseState === 'ready' || entry.authError || entry.kernelInFlight) {
+    return !(
+      entry.isGhost ||
+      !entry.enabled ||
+      entry.leaseState === 'ready' ||
+      entry.authError ||
+      entry.kernelInFlight
+    );
+  }
+
+  private isInKernelCooldown(entry: TrackedEntry, nowMs: number): boolean {
+    return entry.lastKernelPingAtMs !== null && nowMs - entry.lastKernelPingAtMs < this.kernelIntervalMs;
+  }
+
+  private isKernelInspectDue(entry: TrackedEntry, nowMs: number): boolean {
+    if (!this.isKernelEligible(entry)) return false;
+    if (this.isInKernelCooldown(entry, nowMs)) {
       return false;
     }
-    if (entry.lastKernelAttemptAtMs === null) {
+    const inspectIntervalMs = entry.kernelPausedIdle
+      ? this.kernelIdleRecheckIntervalMs
+      : this.kernelInspectIntervalMs;
+    const lastCheckMs = entry.lastKernelAttemptAtMs ?? (entry.kernelPausedIdle ? entry.lastKernelPingAtMs : null);
+    if (lastCheckMs === null) {
       return true;
     }
-    return nowMs - entry.lastKernelAttemptAtMs >= this.kernelInspectIntervalMs;
+    return nowMs - lastCheckMs >= inspectIntervalMs;
   }
 
   private async collectActiveTaskEndpoints(nowMs: number): Promise<Set<string>> {
@@ -1418,6 +1486,13 @@ export class KeepAliveManager {
         tasks.push(async () => {
           await this.runKernelCheckForEndpoint(ep, activeTaskEndpoints);
         });
+      } else if (
+        this.isKernelEligible(entry) &&
+        !entry.kernelPausedIdle &&
+        this.isInKernelCooldown(entry, nowMs) &&
+        (entry.lastKernelAttemptAtMs === null || nowMs - entry.lastKernelAttemptAtMs >= this.kernelInspectIntervalMs)
+      ) {
+        entry.kernelActionReason = 'cooldown';
       }
     }
 
@@ -1517,7 +1592,9 @@ export class KeepAliveManager {
 
     const kernelFromPersisted =
       Boolean(persistedEp) &&
-      (persistedKernelMs !== null && (localKernelMs === null || persistedKernelMs >= localKernelMs));
+      persistedKernelMs !== null &&
+      (localKernelMs === null ||
+        (ext.healthy ? persistedKernelMs >= localKernelMs : persistedKernelMs > localKernelMs));
 
     return {
       enabled: entry.enabled,
