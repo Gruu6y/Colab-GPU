@@ -6,6 +6,7 @@ export type AccountSyncState = 'fresh' | 'stale' | 'error' | 'frozen';
 export const ERROR_ESCALATION_THRESHOLD = 3;
 export const MIN_COOLDOWN_MS = 3000;
 export const RESOURCE_CACHE_MAX_AGE_MS = 5 * 60 * 1000;
+export const IDLE_ACCOUNT_CCU_CACHE_MS = 5 * 60 * 1000;
 
 export function isAuthFailureMessage(msg?: string): boolean {
   if (!msg) return false;
@@ -30,8 +31,16 @@ interface AccountCacheEntry<TRuntime = unknown> {
   lastGoodCcu: CcuInfo | null;
   lastGoodRuntimes: TRuntime[];
   lastSyncedAt?: string;
+  lastCcuFetchedAtMs?: number;
+  ccuEpoch?: number;
+  lastSyncState?: AccountSyncState;
   consecutiveFailures: number;
   lastError?: string;
+}
+
+export interface RunCoalescedOptions {
+  force?: boolean;
+  localOnly?: boolean;
 }
 
 export type IdleReason = 'bare_idle' | 'vram_resident' | 'keepalive_idle' | 'ready_timeout';
@@ -102,6 +111,68 @@ export interface ReconciledRuntimeTelemetry {
   lastKernelActivityAt: string | null;
 }
 
+function classifyRuntimeIdleState(params: {
+  effectiveResources: RuntimeResourcesSnapshot | null;
+  kernelBusy: boolean;
+  idleAlertMinutes: number;
+  now: number;
+  idleSinceMs: number | null;
+  context?: RuntimeIdleContext;
+}): {
+  idleMinutes: number;
+  idleThresholdMinutes: number;
+  idleReason: IdleReason | null;
+  isSustainedIdle: boolean;
+} {
+  const { effectiveResources, kernelBusy, idleAlertMinutes, now, idleSinceMs, context } = params;
+  const vramUsed = effectiveResources?.vramUsedGb ?? null;
+  const isBareVram = vramUsed !== null && vramUsed < 1.0;
+  const finishTs = context?.activeTaskEstimatedFinishAt
+    ? Date.parse(context.activeTaskEstimatedFinishAt)
+    : NaN;
+  const taskWithinEta = Number.isFinite(finishTs) && finishTs > now;
+  const isReady = context?.leaseState === 'ready';
+  const accUpper = (context?.accelerator || '').toUpperCase();
+  const isHighCostGpu =
+    accUpper.includes('G4') ||
+    accUpper.includes('H100') ||
+    (accUpper.includes('A100') && context?.machineShape === 'High-RAM');
+
+  const baseThreshold = Math.max(1, idleAlertMinutes || 15);
+  let candidateReason: IdleReason | null;
+  let effectiveThreshold: number;
+  if (isReady) {
+    candidateReason = 'ready_timeout';
+    effectiveThreshold = isHighCostGpu ? Math.max(baseThreshold, 20) : Math.max(baseThreshold, 30);
+  } else if (effectiveResources === null) {
+    // Telemetry probe failed and cache expired (>5m): pause idle-burn classification
+    // rather than falsely reporting vram_resident while blind.
+    candidateReason = null;
+    effectiveThreshold = baseThreshold;
+  } else if (kernelBusy && isBareVram) {
+    candidateReason = 'keepalive_idle';
+    effectiveThreshold = Math.max(baseThreshold, 20);
+  } else if (isBareVram) {
+    candidateReason = 'bare_idle';
+    effectiveThreshold = baseThreshold >= 5 ? Math.min(baseThreshold, 10) : baseThreshold;
+  } else {
+    candidateReason = 'vram_resident';
+    effectiveThreshold = taskWithinEta ? Math.max(baseThreshold * 2, 30) : baseThreshold;
+  }
+
+  const idleMinutes =
+    idleSinceMs !== null ? Math.max(0, Math.floor((now - idleSinceMs) / 60000)) : 0;
+  const isSustainedIdle =
+    candidateReason !== null && idleSinceMs !== null && idleMinutes >= effectiveThreshold;
+
+  return {
+    idleMinutes,
+    idleThresholdMinutes: effectiveThreshold,
+    idleReason: isSustainedIdle ? candidateReason : null,
+    isSustainedIdle,
+  };
+}
+
 export class DashboardCache {
   private readonly nowFn: () => number;
   private readonly accounts = new Map<string, AccountCacheEntry<unknown>>();
@@ -114,9 +185,52 @@ export class DashboardCache {
     this.nowFn = nowFn;
   }
 
-  async runCoalesced<T>(force: boolean, fn: () => Promise<T>): Promise<T> {
+  now(): number {
+    return this.nowFn();
+  }
+
+  getLastCompleted<T>(): T | null {
+    if (this.lastCompleted && this.lastCompleted.epoch === this.mutationEpoch) {
+      return this.lastCompleted.value as T;
+    }
+    return null;
+  }
+
+  getReusableIdleCcu(accountId: string, nowMs?: number): CcuInfo | null {
+    const entry = this.accounts.get(accountId);
+    if (!entry) return null;
+    if (entry.consecutiveFailures > 0 || entry.lastSyncState !== 'fresh') return null;
+    if (!entry.lastGoodCcu || entry.lastCcuFetchedAtMs === undefined) return null;
+    if (entry.ccuEpoch !== this.mutationEpoch) return null;
+    if (entry.lastGoodRuntimes.length > 0) return null;
+    if ((entry.lastGoodCcu.assignmentsCount ?? 0) > 0) return null;
+
+    const now = nowMs ?? this.nowFn();
+    if (now - entry.lastCcuFetchedAtMs >= IDLE_ACCOUNT_CCU_CACHE_MS) {
+      return null;
+    }
+    return entry.lastGoodCcu;
+  }
+
+  async runCoalesced<T>(
+    forceOrOptions: boolean | RunCoalescedOptions,
+    fn: () => Promise<T>
+  ): Promise<T> {
+    const force =
+      typeof forceOrOptions === 'boolean' ? forceOrOptions : Boolean(forceOrOptions.force);
+    const localOnly =
+      typeof forceOrOptions === 'boolean' ? false : Boolean(forceOrOptions.localOnly) && !force;
     const startEpoch = this.mutationEpoch;
     const now = this.nowFn();
+
+    if (
+      localOnly &&
+      this.lastCompleted &&
+      this.lastCompleted.epoch === startEpoch
+    ) {
+      return this.lastCompleted.value as T;
+    }
+
     if (
       !force &&
       this.lastCompleted &&
@@ -151,6 +265,7 @@ export class DashboardCache {
     accountId: string;
     ccuResult: PromiseSettledResult<CcuInfo>;
     assignmentsResult: PromiseSettledResult<TRuntime[]>;
+    ccuReusedFromCache?: boolean;
     nowMs?: number;
   }): ReconciledAccountResult<TRuntime> {
     const nowMs = params.nowMs ?? this.nowFn();
@@ -162,7 +277,9 @@ export class DashboardCache {
         consecutiveFailures: 0,
       };
 
-    const ccuFresh = params.ccuResult.status === 'fulfilled';
+    const ccuOk = params.ccuResult.status === 'fulfilled';
+    const ccuReused = Boolean(params.ccuReusedFromCache && ccuOk);
+    const ccuFresh = ccuOk && !ccuReused;
     const assignmentsFresh = params.assignmentsResult.status === 'fulfilled';
 
     const resolvedCcu = params.ccuResult.status === 'fulfilled' ? params.ccuResult.value : prev.lastGoodCcu;
@@ -170,19 +287,24 @@ export class DashboardCache {
       params.assignmentsResult.status === 'fulfilled'
         ? params.assignmentsResult.value
         : prev.lastGoodRuntimes;
+    const nextCcuFetchedAtMs = ccuFresh ? nowMs : prev.lastCcuFetchedAtMs;
+    const nextCcuEpoch = ccuFresh ? this.mutationEpoch : prev.ccuEpoch;
 
-    if (ccuFresh && assignmentsFresh) {
+    if (ccuOk && assignmentsFresh) {
       this.accounts.set(params.accountId, {
         lastGoodCcu: resolvedCcu,
         lastGoodRuntimes: resolvedRuntimes,
         lastSyncedAt: nowIso,
+        lastCcuFetchedAtMs: nextCcuFetchedAtMs,
+        ccuEpoch: nextCcuEpoch,
+        lastSyncState: 'fresh',
         consecutiveFailures: 0,
         lastError: undefined,
       });
       return {
         ccu: resolvedCcu,
         runtimes: resolvedRuntimes,
-        ccuFresh: true,
+        ccuFresh,
         assignmentsFresh: true,
         status: 'ok',
         syncState: 'fresh',
@@ -204,16 +326,22 @@ export class DashboardCache {
     const consecutiveFailures = prev.consecutiveFailures + 1;
     const lastSyncedAt = ccuFresh || assignmentsFresh ? nowIso : prev.lastSyncedAt;
 
+    const hasAnyData = Boolean(resolvedCcu);
+    const nextSyncState: AccountSyncState =
+      !authError && hasAnyData && consecutiveFailures < ERROR_ESCALATION_THRESHOLD ? 'stale' : 'error';
+
     this.accounts.set(params.accountId, {
       lastGoodCcu: resolvedCcu,
       lastGoodRuntimes: resolvedRuntimes,
       lastSyncedAt,
+      lastCcuFetchedAtMs: nextCcuFetchedAtMs,
+      ccuEpoch: nextCcuEpoch,
+      lastSyncState: nextSyncState,
       consecutiveFailures,
       lastError: errMsg,
     });
 
-    const hasAnyData = Boolean(resolvedCcu);
-    if (!authError && hasAnyData && consecutiveFailures < ERROR_ESCALATION_THRESHOLD) {
+    if (nextSyncState === 'stale') {
       return {
         ccu: resolvedCcu,
         runtimes: resolvedRuntimes,
@@ -352,41 +480,99 @@ export class DashboardCache {
       this.runtimeTelemetry.set(endpoint, entry);
     }
 
-    const baseThreshold = Math.max(1, idleAlertMinutes || 15);
-    let candidateReason: IdleReason | null;
-    let effectiveThreshold: number;
-    if (isReady) {
-      candidateReason = 'ready_timeout';
-      effectiveThreshold = isHighCostGpu ? Math.max(baseThreshold, 20) : Math.max(baseThreshold, 30);
-    } else if (effectiveResources === null) {
-      // Telemetry probe failed and cache expired (>5m): pause idle-burn classification
-      // rather than falsely reporting vram_resident while blind.
-      candidateReason = null;
-      effectiveThreshold = baseThreshold;
-    } else if (kernelBusy && isBareVram) {
-      candidateReason = 'keepalive_idle';
-      effectiveThreshold = Math.max(baseThreshold, 20);
-    } else if (isBareVram) {
-      candidateReason = 'bare_idle';
-      effectiveThreshold = baseThreshold >= 5 ? Math.min(baseThreshold, 10) : baseThreshold;
-    } else {
-      candidateReason = 'vram_resident';
-      effectiveThreshold = taskWithinEta ? Math.max(baseThreshold * 2, 30) : baseThreshold;
-    }
-
-    const idleMinutes =
-      entry.idleSinceMs !== null ? Math.max(0, Math.floor((now - entry.idleSinceMs) / 60000)) : 0;
-    const isSustainedIdle =
-      candidateReason !== null && entry.idleSinceMs !== null && idleMinutes >= effectiveThreshold;
+    const classified = classifyRuntimeIdleState({
+      effectiveResources,
+      kernelBusy,
+      idleAlertMinutes,
+      now,
+      idleSinceMs: entry.idleSinceMs,
+      context,
+    });
 
     return {
       resources: effectiveResources,
-      idleMinutes,
-      idleThresholdMinutes: effectiveThreshold,
-      idleReason: isSustainedIdle ? candidateReason : null,
-      isSustainedIdle,
+      idleMinutes: classified.idleMinutes,
+      idleThresholdMinutes: classified.idleThresholdMinutes,
+      idleReason: classified.idleReason,
+      isSustainedIdle: classified.isSustainedIdle,
       kernelBusy,
       lastKernelActivityAt: kernelSummary?.lastActivityAt ?? null,
+    };
+  }
+
+  /**
+   * Pure read-only re-evaluation of idle-burn classification using cached telemetry
+   * with fresh local config / lease / task context (used during localOnly & cooldown overlays).
+   */
+  recomputeRuntimeIdle(
+    endpoint: string,
+    fallback: {
+      resources: RuntimeResourcesSnapshot | null;
+      kernelBusy?: boolean;
+      idleMinutes?: number;
+      lastKernelActivityAt?: string | null;
+    },
+    idleAlertMinutes: number,
+    nowMs?: number,
+    context?: RuntimeIdleContext
+  ): ReconciledRuntimeTelemetry {
+    const now = nowMs ?? this.nowFn();
+    const entry = this.runtimeTelemetry.get(endpoint);
+    const effectiveResources = fallback.resources;
+    const util = effectiveResources?.gpuUtilPct ?? null;
+    const vramUsed = effectiveResources?.vramUsedGb ?? null;
+    const isBareVram = vramUsed !== null && vramUsed < 1.0;
+    const kernelBusy = Boolean(fallback.kernelBusy);
+    const taskTs = parsePastTimestampMs(context?.activeTaskUpdatedAt, now);
+    const taskRecentlyUpdated = taskTs !== null && now - taskTs < 10 * 60_000;
+    const finishTs = context?.activeTaskEstimatedFinishAt
+      ? Date.parse(context.activeTaskEstimatedFinishAt)
+      : NaN;
+    const taskWithinEta = Number.isFinite(finishTs) && finishTs > now;
+    const isReady = context?.leaseState === 'ready';
+
+    const isActive =
+      (util !== null && util >= 5) ||
+      taskRecentlyUpdated ||
+      (kernelBusy && (!isBareVram || taskWithinEta));
+
+    let idleSinceMs: number | null = null;
+    if (!isActive && (effectiveResources !== null || isReady)) {
+      const leaseStateChanged = Boolean(
+        entry?.lastLeaseState && context?.leaseState && entry.lastLeaseState !== context.leaseState
+      );
+      if (leaseStateChanged) {
+        if (isReady) {
+          idleSinceMs = parsePastTimestampMs(context?.leaseReadySince ?? context?.leaseCreatedAt, now) ?? now;
+        } else {
+          idleSinceMs = now;
+        }
+      } else if (entry) {
+        idleSinceMs = entry.idleSinceMs;
+      } else if (isReady) {
+        idleSinceMs = parsePastTimestampMs(context?.leaseReadySince ?? context?.leaseCreatedAt, now) ?? now;
+      } else if (typeof fallback.idleMinutes === 'number' && fallback.idleMinutes > 0) {
+        idleSinceMs = now - fallback.idleMinutes * 60000;
+      }
+    }
+
+    const classified = classifyRuntimeIdleState({
+      effectiveResources,
+      kernelBusy,
+      idleAlertMinutes,
+      now,
+      idleSinceMs,
+      context,
+    });
+
+    return {
+      resources: effectiveResources,
+      idleMinutes: classified.idleMinutes,
+      idleThresholdMinutes: classified.idleThresholdMinutes,
+      idleReason: classified.idleReason,
+      isSustainedIdle: classified.isSustainedIdle,
+      kernelBusy,
+      lastKernelActivityAt: fallback.lastKernelActivityAt ?? null,
     };
   }
 

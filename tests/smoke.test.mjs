@@ -160,7 +160,12 @@ test('MCP stdio server initializes with MCP-App capabilities, serves ui:// resou
 
     assert.ok(byName.app_get_dashboard, 'app_get_dashboard must exist');
     assert.deepEqual(byName.app_get_dashboard._meta?.ui?.visibility, ['app']);
-    assert.deepEqual(Object.keys(byName.app_get_dashboard.inputSchema?.properties || {}), []);
+    assert.deepEqual(
+      Object.keys(byName.app_get_dashboard.inputSchema?.properties || {}),
+      ['localOnly', 'background']
+    );
+    assert.deepEqual(byName.app_get_dashboard.inputSchema?.required || [], []);
+    assert.equal('demo' in (byName.app_get_dashboard.inputSchema?.properties || {}), false);
     assert.deepEqual(byName.app_stop_runtime._meta?.ui?.visibility, ['app']);
 
     // New app-only tools & model-visible token refresh tool

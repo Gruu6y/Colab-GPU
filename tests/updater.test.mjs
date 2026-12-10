@@ -239,7 +239,14 @@ test('Updater helpers: compareSemver, parseSha256Sums, selectReleaseAsset, and d
 
 test('PluginUpdater end-to-end: check caching, junction-safe apply, fail-closed SHA-256, Zip-Slip, guardrails & rollback', async () => {
   const mod = await loadUpdaterModule();
-  const { PluginUpdater, detectInstallMode, extractArchiveSafely, removeEntrySafe } = mod;
+  const {
+    PluginUpdater,
+    UPDATE_CHECK_TTL_MS,
+    detectInstallMode,
+    extractArchiveSafely,
+    removeEntrySafe,
+  } = mod;
+  assert.equal(UPDATE_CHECK_TTL_MS, 6 * 60 * 60 * 1000, 'UPDATE_CHECK_TTL_MS must be 6 hours');
 
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-updater-test-'));
   const bundleStageParent = path.join(workDir, 'stage-1.2.0');
@@ -384,11 +391,23 @@ test('PluginUpdater end-to-end: check caching, junction-safe apply, fail-closed 
 
     const c2 = await updater.checkForUpdate({ force: false });
     assert.equal(c2.fromCache, true);
-    assert.equal(latestCalls, 1, 'second check within 30m TTL must use cache');
+    assert.equal(latestCalls, 1, 'second check within 6h TTL must use cache');
+
+    // Advancing 5h 59m still stays within 6h TTL cache
+    fakeNow += 5 * 60 * 60 * 1000 + 59 * 60 * 1000;
+    const c2b = await updater.checkForUpdate({ force: false });
+    assert.equal(c2b.fromCache, true);
+    assert.equal(latestCalls, 1, 'check at 5h 59m must still hit 6h cache');
+
+    // Advancing past 6h TTL triggers a fresh GitHub check
+    fakeNow += 2 * 60 * 1000;
+    const c2c = await updater.checkForUpdate({ force: false });
+    assert.equal(c2c.fromCache, false);
+    assert.equal(latestCalls, 2, 'check after 6h TTL expiry must fetch fresh release metadata');
 
     const c3 = await updater.checkForUpdate({ force: true });
     assert.equal(c3.fromCache, false);
-    assert.equal(latestCalls, 2, 'force=true must bypass cache');
+    assert.equal(latestCalls, 3, 'force=true must bypass 6h cache');
 
     // 4. Active race running must block applyUpdate
     const racingUpdater = new PluginUpdater({

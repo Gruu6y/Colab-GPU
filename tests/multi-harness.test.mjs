@@ -36,6 +36,8 @@ async function loadServerModules() {
     storeMod: path.join(repoRoot, 'src', 'server', 'state', 'store.ts'),
     authMod: path.join(repoRoot, 'src', 'server', 'colab', 'auth.ts'),
     keepAliveMod: path.join(repoRoot, 'src', 'server', 'colab', 'keepalive.ts'),
+    loopbackMod: path.join(repoRoot, 'src', 'server', 'ui', 'loopback-server.ts'),
+    cacheMod: path.join(repoRoot, 'src', 'server', 'state', 'dashboard-cache.ts'),
   };
 
   const outFiles = {};
@@ -1104,5 +1106,145 @@ test('Multi-harness installer: default install isolates codexHome/dshHome, --har
     assert.equal(uninstallDshHarness({ dshHome }).updatedConfigPaths.length, 0);
   } finally {
     fs.rmSync(sandboxRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('Loopback server idle timeout hygiene: background app_get_dashboard does NOT bump lastActivityMs while interactive/manual calls do', async () => {
+  const { storeMod, loopbackMod, cacheMod } = await loadServerModules();
+  const { PluginStore } = storeMod;
+  const { startLoopbackUiServer } = loopbackMod;
+  const { DashboardCache } = cacheMod;
+
+  const tempDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-loopback-idle-'));
+  let handle = null;
+  try {
+    const store = new PluginStore(tempDataDir);
+    await store.ensureInitialized();
+    await store.updateConfig({ proxyEnabled: false, proxyUrl: '', proxyPool: [] });
+
+    let fakeNow = Date.parse('2026-12-10T12:00:00.000Z');
+    const mockAuth = { invalidateToken() {} };
+    const mockApi = {
+      async getCcuInfo() {
+        return { currentBalance: 100, consumptionRateHourly: 0, assignmentsCount: 0, eligibleGpus: ['L4'] };
+      },
+      async listAssignments() {
+        return [];
+      },
+    };
+    const mockRacer = {
+      isRunning: () => false,
+      getSnapshot: () => null,
+      getVisibleSnapshots: () => [],
+      getRateLimitedAccounts: () => new Map(),
+      stopAndWait: async () => {},
+    };
+
+    handle = await startLoopbackUiServer({
+      store,
+      port: 0,
+      idleTimeoutSec: 0.4,
+      persistState: false,
+      startKeepAlive: false,
+      nowFn: () => fakeNow,
+      auth: mockAuth,
+      api: mockApi,
+      cache: new DashboardCache(() => fakeNow),
+      racer: mockRacer,
+    });
+
+    const expectedHost = `127.0.0.1:${handle.port}`;
+    const expectedOrigin = `http://127.0.0.1:${handle.port}`;
+    const nonce = handle.mintNonce();
+    const bootstrapRes = await rawHttpRequest({
+      port: handle.port,
+      method: 'POST',
+      reqPath: '/api/auth/bootstrap',
+      headers: {
+        Host: expectedHost,
+        Origin: expectedOrigin,
+        'Content-Type': 'application/json',
+      },
+      body: { nonce },
+    });
+    assert.equal(bootstrapRes.status, 200);
+    const csrfToken = bootstrapRes.json?.csrfToken;
+    const cookieInfo = extractSessionCookiePair(bootstrapRes.headers['set-cookie']);
+    assert.ok(csrfToken && cookieInfo);
+
+    const callAppTool = (name, args) =>
+      rawHttpRequest({
+        port: handle.port,
+        method: 'POST',
+        reqPath: '/api/app-tool',
+        headers: {
+          Host: expectedHost,
+          Origin: expectedOrigin,
+          Cookie: cookieInfo.pair,
+          'X-Agy-Csrf': csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: { name, arguments: args },
+      });
+
+    const tAfterBootstrap = handle.getLastActivityMs();
+    assert.equal(tAfterBootstrap, fakeNow);
+
+    // 1. Passive background polls MUST NOT update lastActivityMs
+    fakeNow += 200;
+    const bgRes1 = await callAppTool('app_get_dashboard', { background: true });
+    assert.equal(bgRes1.status, 200);
+    assert.equal(bgRes1.json?.ok, true);
+    assert.equal(
+      handle.getLastActivityMs(),
+      tAfterBootstrap,
+      'app_get_dashboard({ background: true }) must NOT bump lastActivityMs'
+    );
+
+    fakeNow += 100;
+    const bgRes2 = await callAppTool('app_get_dashboard', { background: true, localOnly: true });
+    assert.equal(bgRes2.status, 200);
+    assert.equal(bgRes2.json?.ok, true);
+    assert.equal(
+      handle.getLastActivityMs(),
+      tAfterBootstrap,
+      'app_get_dashboard({ background: true, localOnly: true }) must NOT bump lastActivityMs'
+    );
+
+    // 2. Interactive app_get_dashboard (no background flag) MUST bump lastActivityMs
+    fakeNow += 50;
+    const interactiveRes = await callAppTool('app_get_dashboard', {});
+    assert.equal(interactiveRes.status, 200);
+    assert.equal(handle.getLastActivityMs(), fakeNow, 'interactive app_get_dashboard({}) must update lastActivityMs');
+
+    // 3. Manual app_refresh_dashboard MUST bump lastActivityMs
+    fakeNow += 100;
+    const refreshRes = await callAppTool('app_refresh_dashboard', {});
+    assert.equal(refreshRes.status, 200);
+    assert.equal(handle.getLastActivityMs(), fakeNow, 'app_refresh_dashboard must update lastActivityMs');
+
+    const lastInteractiveMs = handle.getLastActivityMs();
+
+    // 4. Repeated background polls while unattended must allow idle timeout auto-shutdown
+    fakeNow = lastInteractiveMs + 250;
+    const bgStillOpen = await callAppTool('app_get_dashboard', { background: true });
+    assert.equal(bgStillOpen.status, 200);
+    assert.equal(handle.getLastActivityMs(), lastInteractiveMs);
+    assert.equal(handle.isClosed(), false);
+
+    fakeNow = lastInteractiveMs + 500;
+    const exitReason = await Promise.race([
+      handle.waitUntilClosed(),
+      new Promise((_, reject) =>
+        setTimeout(() => reject(new Error('Loopback server did not auto-close on idle_timeout')), 2000)
+      ),
+    ]);
+    assert.equal(exitReason, 'idle_timeout');
+    assert.equal(handle.isClosed(), true);
+  } finally {
+    if (handle && !handle.isClosed()) {
+      await handle.close('test_cleanup');
+    }
+    fs.rmSync(tempDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

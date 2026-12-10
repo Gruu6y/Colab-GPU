@@ -30,6 +30,12 @@ export interface HostBridgeEvents {
   onToolDashboard: (snapshot: DashboardSnapshot) => void;
 }
 
+export interface GetDashboardOptions {
+  bypassInFlight?: boolean;
+  localOnly?: boolean;
+  background?: boolean;
+}
+
 export interface TestProxyPoolArgs {
   proxyEnabled?: boolean;
   proxyUrl?: string;
@@ -72,7 +78,11 @@ class McpBridgeClient {
   private events: HostBridgeEvents | null = null;
   private connectPromise: Promise<boolean> | null = null;
   private mutationEpoch = 0;
-  private inFlightDashboard: { promise: Promise<DashboardSnapshot>; epoch: number } | null = null;
+  private inFlightDashboard: {
+    promise: Promise<DashboardSnapshot>;
+    epoch: number;
+    background: boolean;
+  } | null = null;
   private inFlightRefresh: { promise: Promise<DashboardSnapshot>; epoch: number } | null = null;
 
   isEmbedded(): boolean {
@@ -433,14 +443,32 @@ class McpBridgeClient {
     return (res.structuredContent || {}) as T;
   }
 
-  async getDashboard(): Promise<DashboardSnapshot> {
+  async getDashboard(options?: GetDashboardOptions): Promise<DashboardSnapshot> {
+    const args: Record<string, unknown> = {
+      ...(options?.localOnly ? { localOnly: true } : {}),
+      ...(options?.background ? { background: true } : {}),
+    };
+
+    // Local-only overlays are fast, zero-remote-fetch reads; never stall behind or mutate the remote slot.
+    if (options?.localOnly) {
+      return this.callTool<DashboardSnapshot>('app_get_dashboard', args);
+    }
+
     const epoch = this.mutationEpoch;
-    if (this.inFlightDashboard && this.inFlightDashboard.epoch === epoch) {
+    const isBackground = Boolean(options?.background);
+    if (
+      !options?.bypassInFlight &&
+      this.inFlightDashboard &&
+      this.inFlightDashboard.epoch === epoch &&
+      (!this.inFlightDashboard.background || isBackground)
+    ) {
       return this.inFlightDashboard.promise;
     }
+
     const flight = {
       epoch,
-      promise: this.callTool<DashboardSnapshot>('app_get_dashboard', {}).finally(() => {
+      background: isBackground,
+      promise: this.callTool<DashboardSnapshot>('app_get_dashboard', args).finally(() => {
         if (this.inFlightDashboard?.promise === flight.promise) {
           this.inFlightDashboard = null;
         }

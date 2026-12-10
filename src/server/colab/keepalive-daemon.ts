@@ -23,7 +23,7 @@ import {
 import { formatShapeLabel } from './runtime.js';
 import { RuntimeExecutor } from './runtime-exec.js';
 
-export const DEFAULT_DAEMON_ASSIGNMENT_SYNC_MS = 90_000;
+export const DEFAULT_DAEMON_ASSIGNMENT_SYNC_MS = 300_000;
 export const DEFAULT_DAEMON_IDLE_EXIT_TICKS = 3;
 
 export interface KeepAliveDaemonStatus {
@@ -397,8 +397,10 @@ export async function reconcileDaemonLocalState(
 }
 
 /**
- * Poll Colab assignments across non-frozen accounts and sync fresh proxy credentials,
- * ghost classification, and endpoint liveness into KeepAliveManager + runtime-sessions.json.
+ * Poll Colab assignments across non-frozen accounts with active leases, tracked keep-alive
+ * entries, running task bindings, or non-empty legacy sessions, and sync fresh proxy
+ * credentials, ghost classification, and endpoint liveness into KeepAliveManager +
+ * runtime-sessions.json.
  */
 export async function syncDaemonWithAssignments(params: {
   store: PluginStore;
@@ -426,18 +428,59 @@ export async function syncDaemonWithAssignments(params: {
     }
   }
 
-  const activeAccounts = accounts.filter((a) => !a.frozen);
+  const leasedAccountIds = new Set<string>();
+  for (const lease of Object.values(leases)) {
+    const accountId = lease?.accountId?.trim();
+    if (accountId) {
+      leasedAccountIds.add(accountId);
+    }
+  }
+
+  const activeTaskAccountIds = new Set<string>();
+  for (const ep of activeTaskEndpoints) {
+    const leaseAccountId = leases[ep]?.accountId?.trim();
+    if (leaseAccountId) {
+      activeTaskAccountIds.add(leaseAccountId);
+    }
+    const sessionAccountId = existingSessions[ep]?.accountId?.trim();
+    if (sessionAccountId) {
+      activeTaskAccountIds.add(sessionAccountId);
+    }
+  }
+
   for (const acc of accounts) {
     if (acc.frozen) {
       keepAlive.untrackAccount(acc.id);
     }
   }
 
+  const trackedAccountIds = keepAlive.getTrackedAccountIds();
+  const legacyMapByAccountId = new Map<string, Record<string, LegacySessionRecord>>();
+  const accountsToPoll = accounts.filter((meta) => {
+    if (meta.frozen) return false;
+    if (
+      leasedAccountIds.has(meta.id) ||
+      trackedAccountIds.has(meta.id) ||
+      activeTaskAccountIds.has(meta.id)
+    ) {
+      return true;
+    }
+    const legacyPath = meta.legacySessionsPath?.trim();
+    if (legacyPath) {
+      const legacyMap = readLegacySessionMap(legacyPath);
+      if (Object.keys(legacyMap).length > 0) {
+        legacyMapByAccountId.set(meta.id, legacyMap);
+        return true;
+      }
+    }
+    return false;
+  });
+
   let syncedAccounts = 0;
   let failedAccounts = 0;
   let activeEndpoints = 0;
 
-  await mapWithLimit(activeAccounts, 2, async (meta) => {
+  await mapWithLimit(accountsToPoll, 2, async (meta) => {
     let assignments: ListedAssignment[];
     try {
       assignments = await api.listAssignments(meta.id);
@@ -447,10 +490,10 @@ export async function syncDaemonWithAssignments(params: {
       return;
     }
 
-    const legacyMap: Record<string, LegacySessionRecord> = meta.legacySessionsPath
-      ? readLegacySessionMap(meta.legacySessionsPath)
-      : {};
-    const hasLegacyStore = Boolean(meta.legacySessionsPath);
+    const legacyPath = meta.legacySessionsPath?.trim();
+    const legacyMap: Record<string, LegacySessionRecord> =
+      legacyMapByAccountId.get(meta.id) ?? (legacyPath ? readLegacySessionMap(legacyPath) : {});
+    const hasLegacyStore = Boolean(legacyPath);
 
     const observed: ObservedKeepAliveRuntime[] = [];
     for (const a of assignments) {
@@ -462,22 +505,15 @@ export async function syncDaemonWithAssignments(params: {
       const leaseState: 'ready' | 'in_use' = lease?.state === 'ready' ? 'ready' : 'in_use';
       const tokenExpiresInSeconds = Number(a.runtimeProxyInfo?.tokenExpiresInSeconds ?? 0);
 
-      observed.push({
-        endpoint: a.endpoint,
-        accountId: meta.id,
-        isGhost,
-        leaseState,
-        leaseKeepAlive: lease?.keepAliveEnabled,
-        tokenExpiresInSeconds,
-      });
-
       const proxyUrl = a.runtimeProxyInfo?.url || '';
       const proxyToken = a.runtimeProxyInfo?.token || '';
+      let tokenRefreshed = false;
       if (proxyUrl && proxyToken) {
         const curSession = existingSessions[a.endpoint];
-        if (!curSession || curSession.proxyUrl !== proxyUrl || curSession.proxyToken !== proxyToken) {
-          await store
-            .upsertRuntimeSession(a.endpoint, {
+        const tokenChanged = !curSession || curSession.proxyToken !== proxyToken;
+        if (tokenChanged || curSession.proxyUrl !== proxyUrl) {
+          try {
+            await store.upsertRuntimeSession(a.endpoint, {
               accountId: meta.id,
               proxyUrl,
               proxyToken,
@@ -487,10 +523,25 @@ export async function syncDaemonWithAssignments(params: {
               accelerator: String(a.accelerator || 'GPU'),
               machineShape: formatShapeLabel(a.machineShape),
               ...(lease?.sessionName ? { sessionName: lease.sessionName } : {}),
-            })
-            .catch(() => {});
+            });
+            if (tokenChanged && (!hasLegacyStore || !legacy || legacy.token === proxyToken)) {
+              tokenRefreshed = true;
+            }
+          } catch {
+            // ignore transient runtime-session write failures
+          }
         }
       }
+
+      observed.push({
+        endpoint: a.endpoint,
+        accountId: meta.id,
+        isGhost,
+        leaseState,
+        leaseKeepAlive: lease?.keepAliveEnabled,
+        tokenExpiresInSeconds,
+        ...(tokenRefreshed ? { tokenRefreshed: true } : {}),
+      });
     }
 
     activeEndpoints += observed.length;
