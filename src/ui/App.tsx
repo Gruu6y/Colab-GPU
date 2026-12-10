@@ -13,6 +13,15 @@ import { RuntimeCard } from './components/RuntimeCard';
 import { StatusBeacon } from './components/StatusBeacon';
 import { TaskPipeline } from './components/TaskPipeline';
 import { useI18n } from './lib/i18n';
+import {
+  computePollDelayMs,
+  hasProxyConfigChanged,
+  PANEL_IDLE_SLEEP_MS,
+  resolvePanelPollState,
+  shouldSyncOnWake,
+  type PollPauseMode,
+  type WakeTrigger,
+} from './lib/idle-policy';
 import { EXPECTED_PROTOCOL_VERSION, mcpClient } from './lib/mcp-client';
 import { playWebAudioChime } from './lib/sound';
 import {
@@ -232,6 +241,12 @@ export const App: React.FC = () => {
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updateChecking, setUpdateChecking] = useState(false);
   const [updateApplying, setUpdateApplying] = useState(false);
+  const [documentHidden, setDocumentHidden] = useState<boolean>(
+    () => typeof document !== 'undefined' && Boolean(document.hidden)
+  );
+  const [idleClockMs, setIdleClockMs] = useState<number>(() => Date.now());
+  const connectingHostRef = useRef(connectingHost);
+  connectingHostRef.current = connectingHost;
   const hostConnectedRef = useRef(hostConnected);
   hostConnectedRef.current = hostConnected;
   const dashboardRef = useRef(dashboard);
@@ -251,6 +266,11 @@ export const App: React.FC = () => {
   const fetchSeqRef = useRef(0);
   const pendingNotesRef = useRef<Record<string, string>>(readPendingNotes());
   const flushingPendingRef = useRef(false);
+  const lastInteractionAtRef = useRef<number>(Date.now());
+  const lastInteractionThrottleRef = useRef<number>(0);
+  const lastWakeSyncAtRef = useRef<number>(0);
+  const wakeSyncInFlightRef = useRef<boolean>(false);
+  const suppressNextAccountAddedRefreshRef = useRef<boolean>(false);
 
   const handleHubSummaryChange = useCallback(
     (summary: HubPublicSummary) => {
@@ -348,12 +368,20 @@ export const App: React.FC = () => {
   );
 
   const fetchLive = useCallback(
-    async (opts?: { silent?: boolean; force?: boolean; bypassInFlight?: boolean }): Promise<boolean> => {
+    async (opts?: {
+      silent?: boolean;
+      force?: boolean;
+      bypassInFlight?: boolean;
+      localOnly?: boolean;
+      background?: boolean;
+    }): Promise<boolean> => {
       if (!mcpClient.isHostConnected()) return false;
       const seq = ++fetchSeqRef.current;
       const silent = Boolean(opts?.silent);
       const force = Boolean(opts?.force);
       const bypassInFlight = Boolean(opts?.bypassInFlight);
+      const localOnly = Boolean(opts?.localOnly);
+      const background = Boolean(opts?.background);
       if (silent) {
         setBackgroundSyncing(true);
       } else {
@@ -362,7 +390,7 @@ export const App: React.FC = () => {
       try {
         const rawSnap = force
           ? await mcpClient.refreshDashboard({ bypassInFlight })
-          : await mcpClient.getDashboard();
+          : await mcpClient.getDashboard({ bypassInFlight, localOnly, background });
         if (seq !== fetchSeqRef.current) return false;
         const normalized = normalizeDashboardSnapshot(rawSnap, DEFAULT_LIVE_CONFIG);
         const guarded = mergeLiveSnapshotWithGuard(
@@ -372,9 +400,11 @@ export const App: React.FC = () => {
         );
         const finalSnap = applyPendingNotesAndDetectStale(rawSnap, guarded);
         lastLiveSnapRef.current = finalSnap;
-        pollBackoffRef.current = 0;
-        setLastPollError(null);
-        setHostConnectError(null);
+        if (!localOnly) {
+          pollBackoffRef.current = 0;
+          setLastPollError(null);
+          setHostConnectError(null);
+        }
         setDashboard(finalSnap);
         if (rawSnap.activeRaces !== undefined) {
           setRaces(rawSnap.activeRaces);
@@ -385,8 +415,10 @@ export const App: React.FC = () => {
       } catch (err) {
         if (seq !== fetchSeqRef.current) return false;
         const msg = err instanceof Error ? err.message : String(err);
-        pollBackoffRef.current = Math.min(3, pollBackoffRef.current + 1);
-        setLastPollError(msg);
+        if (!localOnly) {
+          pollBackoffRef.current = Math.min(3, pollBackoffRef.current + 1);
+          setLastPollError(msg);
+        }
         if (!silent) {
           showToast(
             isEnRef.current
@@ -404,6 +436,116 @@ export const App: React.FC = () => {
       }
     },
     [applyPendingNotesAndDetectStale, showToast]
+  );
+
+  const tasks = useMemo(() => dashboard.tasks || [], [dashboard.tasks]);
+  const { runningTaskCount, queuedTaskCount } = useMemo(() => {
+    let running = 0;
+    let queued = 0;
+    for (const t of tasks) {
+      if (t.status === 'running') running += 1;
+      else if (t.status === 'queued') queued += 1;
+    }
+    return { runningTaskCount: running, queuedTaskCount: queued };
+  }, [tasks]);
+  const activeTaskCount = runningTaskCount + queuedTaskCount;
+
+  const runningRaces = useMemo(
+    () => races.filter((r) => r.status === 'running' || r.status === 'cleaning'),
+    [races]
+  );
+  const runningRaceCount = runningRaces.length;
+  const isLiveRaceRunning = Boolean(hostConnected && runningRaceCount > 0);
+  const hasErrorOrStale =
+    Boolean(lastPollError) || (dashboard.syncSummary?.staleCount ?? 0) > 0;
+
+  const pollPolicySnapshotRef = useRef({
+    pollIntervalSec: dashboard.config?.pollIntervalSec,
+    runtimeCount: dashboard.runtimes.length,
+    activeTaskCount,
+    runningRaceCount,
+    hasErrorOrStale,
+    documentHidden,
+  });
+  pollPolicySnapshotRef.current = {
+    pollIntervalSec: dashboard.config?.pollIntervalSec,
+    runtimeCount: dashboard.runtimes.length,
+    activeTaskCount,
+    runningRaceCount,
+    hasErrorOrStale,
+    documentHidden,
+  };
+
+  const getLivePollDecision = useCallback(
+    (nowMs = Date.now(), hiddenOverride?: boolean) => {
+      const snap = pollPolicySnapshotRef.current;
+      return resolvePanelPollState({
+        pollIntervalSec: snap.pollIntervalSec,
+        runtimeCount: snap.runtimeCount,
+        activeTaskCount: snap.activeTaskCount,
+        runningRaceCount: snap.runningRaceCount,
+        hasErrorOrStale: snap.hasErrorOrStale,
+        nowMs,
+        lastInteractionAtMs: lastInteractionAtRef.current,
+        documentHidden: hiddenOverride ?? snap.documentHidden,
+      });
+    },
+    []
+  );
+
+  const pollDecision = resolvePanelPollState({
+    pollIntervalSec: dashboard.config?.pollIntervalSec,
+    runtimeCount: dashboard.runtimes.length,
+    activeTaskCount,
+    runningRaceCount,
+    hasErrorOrStale,
+    nowMs: Math.max(Date.now(), idleClockMs),
+    lastInteractionAtMs: lastInteractionAtRef.current,
+    documentHidden,
+  });
+  const pollModeRef = useRef<PollPauseMode>(pollDecision.mode);
+  pollModeRef.current = pollDecision.mode;
+  const pollShouldRunRef = useRef<boolean>(pollDecision.shouldPoll);
+  pollShouldRunRef.current = pollDecision.shouldPoll;
+
+  const recordInteraction = useCallback(() => {
+    const now = Date.now();
+    const wasIdleSleep =
+      pollModeRef.current === 'idle_sleep' || getLivePollDecision(now).mode === 'idle_sleep';
+    lastInteractionThrottleRef.current = now;
+    lastInteractionAtRef.current = now;
+    if (wasIdleSleep) {
+      setIdleClockMs(now);
+    }
+  }, [getLivePollDecision]);
+
+  const triggerWakeSyncIfNeeded = useCallback(
+    (modeBeforeWake: PollPauseMode, trigger: WakeTrigger, nowMs = Date.now()) => {
+      if (!hostConnectedRef.current || connectingHostRef.current) return;
+      const rawFetchedAt = lastLiveSnapRef.current?.fetchedAt;
+      const parsedFetchedAt = rawFetchedAt ? Date.parse(rawFetchedAt) : NaN;
+      const lastFetchedAtMs =
+        Number.isFinite(parsedFetchedAt) && parsedFetchedAt > 0 ? parsedFetchedAt : null;
+      if (
+        !shouldSyncOnWake({
+          mode: modeBeforeWake,
+          lastFetchedAtMs,
+          nowMs,
+          trigger,
+        })
+      ) {
+        return;
+      }
+      if (wakeSyncInFlightRef.current || nowMs - lastWakeSyncAtRef.current < 2000) {
+        return;
+      }
+      wakeSyncInFlightRef.current = true;
+      lastWakeSyncAtRef.current = nowMs;
+      void fetchLive({ silent: true }).finally(() => {
+        wakeSyncInFlightRef.current = false;
+      });
+    },
+    [fetchLive]
   );
 
   useEffect(() => {
@@ -480,6 +622,7 @@ export const App: React.FC = () => {
         }
       },
       onToolDashboard: (rawSnap) => {
+        recordInteraction();
         fetchSeqRef.current += 1;
         setConnectingHost(false);
         setHostConnectError(null);
@@ -501,71 +644,153 @@ export const App: React.FC = () => {
         }
       },
     });
-  }, [applyPendingNotesAndDetectStale, applyHostLocaleHint, showToast]);
+  }, [applyPendingNotesAndDetectStale, applyHostLocaleHint, recordInteraction, showToast]);
 
-  // Calm serial polling in live mode with visibility pause + exponential backoff
+  // Passive user activity, focus, and visibility tracking for idle sleep & quiet wake
   useEffect(() => {
-    if (!hostConnected) return;
-    const rawSec = dashboard.config?.pollIntervalSec;
-    const baseSec =
-      typeof rawSec === 'number' && Number.isFinite(rawSec)
-        ? rawSec === 0
-          ? 0
-          : rawSec === 10
-            ? 30
-            : Math.max(15, rawSec)
-        : 30;
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
 
-    if (baseSec === 0) return;
-
-    let cancelled = false;
-    let timerId: number | null = null;
-
-    const scheduleNext = () => {
-      if (cancelled || (typeof document !== 'undefined' && document.hidden)) return;
-      const delaySec = Math.min(180, baseSec * Math.pow(2, pollBackoffRef.current));
-      timerId = window.setTimeout(async () => {
-        if (cancelled) return;
-        await fetchLive({ silent: true });
-        if (!cancelled) scheduleNext();
-      }, delaySec * 1000);
-    };
-
-    const onVisibility = () => {
-      if (cancelled) return;
-      if (document.hidden) {
-        if (timerId !== null) {
-          window.clearTimeout(timerId);
-          timerId = null;
-        }
-      } else {
-        const lastAt = Date.parse(lastLiveSnapRef.current?.fetchedAt || '');
-        const staleAgeMs = Number.isFinite(lastAt) ? Date.now() - lastAt : Infinity;
-        if (staleAgeMs > 15000) {
-          void fetchLive({ silent: true }).finally(() => {
-            if (!cancelled) scheduleNext();
-          });
-        } else {
-          scheduleNext();
+    const onUserActivity = (event: Event) => {
+      const now = Date.now();
+      const currentMode = getLivePollDecision(now).mode;
+      if (currentMode !== 'idle_sleep' && now - lastInteractionThrottleRef.current < 1000) {
+        return;
+      }
+      lastInteractionThrottleRef.current = now;
+      lastInteractionAtRef.current = now;
+      if (currentMode === 'idle_sleep') {
+        setIdleClockMs(now);
+        const target = event.target;
+        const skipWakeSync =
+          event.type === 'pointerdown' &&
+          target instanceof Element &&
+          Boolean(target.closest('[data-skip-wake-sync="true"]'));
+        if (!skipWakeSync) {
+          triggerWakeSyncIfNeeded('idle_sleep', 'interaction', now);
         }
       }
     };
 
+    const onWindowFocus = () => {
+      if (document.hidden) return;
+      const now = Date.now();
+      const currentMode = getLivePollDecision(now, false).mode;
+      lastInteractionThrottleRef.current = now;
+      lastInteractionAtRef.current = now;
+      if (currentMode === 'idle_sleep') {
+        setIdleClockMs(now);
+      }
+      triggerWakeSyncIfNeeded(currentMode, 'focus', now);
+    };
+
+    const onVisibilityChange = () => {
+      const hidden = Boolean(document.hidden);
+      setDocumentHidden(hidden);
+      if (hidden) return;
+      const now = Date.now();
+      const modeBeforeWake = getLivePollDecision(now, false).mode;
+      lastInteractionThrottleRef.current = now;
+      lastInteractionAtRef.current = now;
+      if (modeBeforeWake === 'idle_sleep') {
+        setIdleClockMs(now);
+      }
+      triggerWakeSyncIfNeeded(modeBeforeWake, 'visibility', now);
+    };
+
+    const passiveOpts: AddEventListenerOptions = { passive: true };
+    window.addEventListener('pointerdown', onUserActivity, passiveOpts);
+    window.addEventListener('keydown', onUserActivity, passiveOpts);
+    window.addEventListener('wheel', onUserActivity, passiveOpts);
+    window.addEventListener('touchstart', onUserActivity, passiveOpts);
+    window.addEventListener('focus', onWindowFocus, passiveOpts);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    return () => {
+      window.removeEventListener('pointerdown', onUserActivity);
+      window.removeEventListener('keydown', onUserActivity);
+      window.removeEventListener('wheel', onUserActivity);
+      window.removeEventListener('touchstart', onUserActivity);
+      window.removeEventListener('focus', onWindowFocus);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [getLivePollDecision, triggerWakeSyncIfNeeded]);
+
+  // Calm serial polling only when policy is 'active' or 'retrying' (zero timers while idle)
+  useEffect(() => {
+    if (!hostConnected || !pollDecision.shouldPoll || pollDecision.baseIntervalSec === 0) {
+      return;
+    }
+
+    const baseSec = pollDecision.baseIntervalSec;
+    let cancelled = false;
+    let timerId: number | null = null;
+
+    const scheduleNext = () => {
+      if (cancelled || !pollShouldRunRef.current) return;
+      const delayMs = computePollDelayMs(baseSec, pollBackoffRef.current);
+      timerId = window.setTimeout(async () => {
+        timerId = null;
+        if (cancelled || !pollShouldRunRef.current) return;
+        const liveDecision = getLivePollDecision(Date.now());
+        if (!liveDecision.shouldPoll) {
+          if (liveDecision.mode === 'idle_sleep') {
+            setIdleClockMs(Date.now());
+          }
+          return;
+        }
+        await fetchLive({ silent: true, background: true });
+        if (!cancelled && pollShouldRunRef.current) {
+          scheduleNext();
+        }
+      }, delayMs);
+    };
+
     scheduleNext();
-    document.addEventListener('visibilitychange', onVisibility);
     return () => {
       cancelled = true;
       if (timerId !== null) window.clearTimeout(timerId);
-      document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [hostConnected, dashboard.config?.pollIntervalSec, fetchLive]);
+  }, [
+    hostConnected,
+    pollDecision.shouldPoll,
+    pollDecision.baseIntervalSec,
+    fetchLive,
+    getLivePollDecision,
+  ]);
+
+  // Single lightweight local timeout to enter 'idle_sleep' cleanly between poll ticks
+  const canTransitionToIdleSleep =
+    pollDecision.idleRemainingMs !== null && pollDecision.idleRemainingMs > 0;
+
+  useEffect(() => {
+    if (!hostConnected || !canTransitionToIdleSleep) return;
+
+    let cancelled = false;
+    let timerId: number | null = null;
+
+    const armIdleSleepTimer = () => {
+      if (cancelled) return;
+      const now = Date.now();
+      const elapsed = Math.max(0, now - lastInteractionAtRef.current);
+      const remaining = PANEL_IDLE_SLEEP_MS - elapsed;
+      if (remaining <= 0) {
+        setIdleClockMs(now);
+        return;
+      }
+      timerId = window.setTimeout(() => {
+        timerId = null;
+        armIdleSleepTimer();
+      }, remaining + 50);
+    };
+
+    armIdleSleepTimer();
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [hostConnected, pollDecision.mode, canTransitionToIdleSleep]);
 
   // Live backend race job polling while active
-  const runningRaces = useMemo(
-    () => races.filter((r) => r.status === 'running' || r.status === 'cleaning'),
-    [races]
-  );
-  const isLiveRaceRunning = Boolean(hostConnected && runningRaces.length > 0);
   const raceProgressRef = useRef<Map<string, { wonCount: number; status: ActiveRaceState['status'] }>>(
     new Map()
   );
@@ -774,6 +999,7 @@ export const App: React.FC = () => {
   }, [hostConnected, handleCheckUpdate]);
 
   const handleReconnectHost = useCallback(async () => {
+    recordInteraction();
     if (reconnectingRef.current) return;
     setReconnecting(true);
     try {
@@ -812,10 +1038,11 @@ export const App: React.FC = () => {
     } finally {
       setReconnecting(false);
     }
-  }, [fetchLive, isLoopbackConsole, pick, showToast]);
+  }, [fetchLive, isLoopbackConsole, pick, recordInteraction, showToast]);
 
   const handleToggleKeepConfirmed = useCallback(
     async (endpoint: string, keep: boolean, snoozeMinutes = 60) => {
+      recordInteraction();
       if (!hostConnectedRef.current) {
         showToast(getDisconnectedActionMsg());
         return;
@@ -860,7 +1087,7 @@ export const App: React.FC = () => {
               ? `Resumed idle alerts for ${targetName}`
               : `已恢复 ${targetName} 空烧提醒`
         );
-        void fetchLive({ silent: true });
+        void fetchLive({ silent: true, localOnly: true });
       } catch (err) {
         const errStr = err instanceof Error ? err.message : String(err);
         showToast(
@@ -868,14 +1095,15 @@ export const App: React.FC = () => {
             ? `Failed to update snooze, syncing state: ${errStr}`
             : `${keep ? '保留' : '恢复提醒'}写入失败，正在同步真实状态: ${errStr}`
         );
-        void fetchLive({ silent: true });
+        void fetchLive({ silent: true, localOnly: true });
       }
     },
-    [fetchLive, getDisconnectedActionMsg, showToast]
+    [fetchLive, getDisconnectedActionMsg, recordInteraction, showToast]
   );
 
   const handleToggleKeepAlive = useCallback(
     async (endpoint: string, nextValue: boolean) => {
+      recordInteraction();
       if (!hostConnectedRef.current) {
         showToast(getDisconnectedActionMsg());
         return;
@@ -917,11 +1145,11 @@ export const App: React.FC = () => {
               ? `Disabled background keep-alive for ${targetName}`
               : `已为 ${targetName} 关闭后台保活`
         );
-        void fetchLive({ silent: true });
+        void fetchLive({ silent: true, localOnly: true });
         if (nextValue) {
           const timerId = window.setTimeout(() => {
             keepAliveRefreshTimersRef.current.delete(timerId);
-            void fetchLive({ silent: true });
+            void fetchLive({ silent: true, localOnly: true });
           }, 2000);
           keepAliveRefreshTimersRef.current.add(timerId);
         }
@@ -932,13 +1160,14 @@ export const App: React.FC = () => {
             ? `Failed to update keep-alive, syncing state: ${errStr}`
             : `保活设置写入失败，正在同步真实状态: ${errStr}`
         );
-        void fetchLive({ silent: true });
+        void fetchLive({ silent: true, localOnly: true });
       }
     },
-    [fetchLive, getDisconnectedActionMsg, showToast]
+    [fetchLive, getDisconnectedActionMsg, recordInteraction, showToast]
   );
 
   const handleRefresh = useCallback(async () => {
+    recordInteraction();
     if (!hostConnectedRef.current) {
       if (isEmbeddedHost || isLoopbackConsole) {
         await handleReconnectHost();
@@ -954,10 +1183,11 @@ export const App: React.FC = () => {
     }
     const ok = await fetchLive({ silent: false, force: true });
     if (ok) showToast(pick('已拉取最新 Colab 状态', 'Fetched latest Colab state'));
-  }, [fetchLive, handleReconnectHost, isEmbeddedHost, isLoopbackConsole, pick, showToast]);
+  }, [fetchLive, handleReconnectHost, isEmbeddedHost, isLoopbackConsole, pick, recordInteraction, showToast]);
 
   const handleUpdateAccountNote = useCallback(
     async (accountId: string, note: string) => {
+      recordInteraction();
       if (!hostConnectedRef.current) {
         showToast(getDisconnectedActionMsg());
         return;
@@ -989,7 +1219,7 @@ export const App: React.FC = () => {
         if (res?.account && 'note' in res.account) {
           delete pendingNotesRef.current[accountId];
           writePendingNotes(pendingNotesRef.current);
-          await fetchLive({ force: true });
+          await fetchLive({ silent: true, localOnly: true });
           showToast(pick('备注已保存', 'Note saved'));
         } else {
           pendingNotesRef.current[accountId] = cleanNote;
@@ -1016,11 +1246,12 @@ export const App: React.FC = () => {
         );
       }
     },
-    [fetchLive, getDisconnectedActionMsg, isLoopbackConsole, pick, showToast]
+    [fetchLive, getDisconnectedActionMsg, isLoopbackConsole, pick, recordInteraction, showToast]
   );
 
   const handleRenameAccount = useCallback(
     async (accountId: string, label: string) => {
+      recordInteraction();
       const cleanLabel = label.trim();
       if (!cleanLabel) {
         throw new Error(pick('账号别名不能为空', 'Account label cannot be empty'));
@@ -1049,20 +1280,21 @@ export const App: React.FC = () => {
           accountId,
           label: cleanLabel,
         });
-        await fetchLive({ silent: true, force: true });
+        await fetchLive({ silent: true, localOnly: true });
         showToast(pick(`账号别名已更新为「${cleanLabel}」`, `Renamed account to "${cleanLabel}"`));
       } catch (err) {
-        void fetchLive({ silent: true });
+        void fetchLive({ silent: true, localOnly: true });
         const msg = err instanceof Error ? err.message : String(err);
         showToast(pick(`重命名失败: ${msg}`, `Rename failed: ${msg}`));
         throw err;
       }
     },
-    [fetchLive, getDisconnectedActionMsg, pick, showToast]
+    [fetchLive, getDisconnectedActionMsg, pick, recordInteraction, showToast]
   );
 
   const handleToggleAccountAutoMountDrive = useCallback(
     async (accountId: string, enabled: boolean) => {
+      recordInteraction();
       if (!hostConnectedRef.current) {
         const err = new Error(getDisconnectedActionMsg());
         showToast(err.message);
@@ -1092,7 +1324,7 @@ export const App: React.FC = () => {
           accountId,
           autoMountDrive: enabled,
         });
-        await fetchLive({ silent: true, force: true });
+        await fetchLive({ silent: true, localOnly: true });
         showToast(
           enabled
             ? pick(
@@ -1105,17 +1337,18 @@ export const App: React.FC = () => {
               )
         );
       } catch (err) {
-        void fetchLive({ silent: true });
+        void fetchLive({ silent: true, localOnly: true });
         const msg = err instanceof Error ? err.message : String(err);
         showToast(pick(`自动挂载设置更新失败: ${msg}`, `Failed to update auto-mount: ${msg}`));
         throw err;
       }
     },
-    [fetchLive, getDisconnectedActionMsg, pick, showToast]
+    [fetchLive, getDisconnectedActionMsg, pick, recordInteraction, showToast]
   );
 
   const handleToggleFreezeAccount = useCallback(
     async (accountId: string, frozen: boolean, force = false) => {
+      recordInteraction();
       if (!hostConnectedRef.current) {
         const err = new Error(getDisconnectedActionMsg());
         showToast(err.message);
@@ -1149,7 +1382,7 @@ export const App: React.FC = () => {
         setAccountActionBusyId(null);
       }
     },
-    [fetchLive, getDisconnectedActionMsg, pick, showToast]
+    [fetchLive, getDisconnectedActionMsg, pick, recordInteraction, showToast]
   );
 
   const handleQuickToggleFreezeFromStrip = useCallback(
@@ -1180,6 +1413,7 @@ export const App: React.FC = () => {
 
   const handleRemoveAccount = useCallback(
     async (accountId: string, force = false) => {
+      recordInteraction();
       if (!hostConnectedRef.current) {
         const err = new Error(getDisconnectedActionMsg());
         showToast(err.message);
@@ -1210,11 +1444,12 @@ export const App: React.FC = () => {
         setAccountActionBusyId(null);
       }
     },
-    [fetchLive, getDisconnectedActionMsg, pick, showToast]
+    [fetchLive, getDisconnectedActionMsg, pick, recordInteraction, showToast]
   );
 
   const handleStartRace = useCallback(
     async (input: StartRaceInput) => {
+      recordInteraction();
       const specs = SPEC_PRIORITY_ORDER.filter((id) => input.specs.includes(id));
       if (specs.length === 0) {
         showToast(pick('请至少选择一种要抢的显卡', 'Select at least one target GPU spec'));
@@ -1255,11 +1490,12 @@ export const App: React.FC = () => {
         setRaceBusy(false);
       }
     },
-    [getDisconnectedActionMsg, pick, showToast]
+    [getDisconnectedActionMsg, pick, recordInteraction, showToast]
   );
 
   const handleStopRace = useCallback(
     async (raceId?: string) => {
+      recordInteraction();
       if (!hostConnectedRef.current) {
         showToast(getDisconnectedActionMsg());
         return;
@@ -1284,7 +1520,7 @@ export const App: React.FC = () => {
         );
       }
     },
-    [fetchLive, getDisconnectedActionMsg, pick, showToast]
+    [fetchLive, getDisconnectedActionMsg, pick, recordInteraction, showToast]
   );
 
   const handleDismissRace = useCallback(async (raceId?: string) => {
@@ -1305,6 +1541,7 @@ export const App: React.FC = () => {
 
   const handleToggleRaceNotify = useCallback(
     async (patch: { raceNotifyDesktop?: boolean; raceNotifySound?: boolean }) => {
+      recordInteraction();
       if (!hostConnectedRef.current) {
         showToast(getDisconnectedActionMsg());
         return;
@@ -1346,10 +1583,10 @@ export const App: React.FC = () => {
             `Failed to save alert preference: ${err instanceof Error ? err.message : String(err)}`
           )
         );
-        void fetchLive({ silent: true });
+        void fetchLive({ silent: true, localOnly: true });
       }
     },
-    [fetchLive, getDisconnectedActionMsg, pick, showToast]
+    [fetchLive, getDisconnectedActionMsg, pick, recordInteraction, showToast]
   );
 
   const handleToggleNotifyDesktop = useCallback(
@@ -1453,6 +1690,7 @@ export const App: React.FC = () => {
 
   const handleConfirmStop = useCallback(
     async (rt: RuntimeView) => {
+      recordInteraction();
       if (!hostConnectedRef.current) {
         showToast(getDisconnectedActionMsg());
         return;
@@ -1492,7 +1730,7 @@ export const App: React.FC = () => {
         setStopBusy(false);
       }
     },
-    [fetchLive, getDisconnectedActionMsg, pick, showToast]
+    [fetchLive, getDisconnectedActionMsg, pick, recordInteraction, showToast]
   );
 
   const applyOptimisticRuntimePatch = useCallback(
@@ -1535,6 +1773,7 @@ export const App: React.FC = () => {
 
   const handleUpdateLease = useCallback(
     async (endpoint: string, owner: string) => {
+      recordInteraction();
       if (!hostConnectedRef.current) {
         showToast(getDisconnectedActionMsg());
         return;
@@ -1581,7 +1820,7 @@ export const App: React.FC = () => {
             ? pick(`已更新归属标签：${cleanOwner}`, `Updated lease owner: ${cleanOwner}`)
             : pick('已清除自定义归属标签', 'Cleared custom lease owner')
         );
-        await fetchLive({ force: true, bypassInFlight: true });
+        await fetchLive({ silent: true, localOnly: true });
       } catch (err) {
         if (prevSnap) {
           lastLiveSnapRef.current = prevSnap;
@@ -1595,11 +1834,12 @@ export const App: React.FC = () => {
         );
       }
     },
-    [applyOptimisticRuntimePatch, fetchLive, getDisconnectedActionMsg, pick, showToast]
+    [applyOptimisticRuntimePatch, fetchLive, getDisconnectedActionMsg, pick, recordInteraction, showToast]
   );
 
   const handleSetLeaseReady = useCallback(
     async (rt: RuntimeView) => {
+      recordInteraction();
       if (!hostConnectedRef.current) {
         showToast(getDisconnectedActionMsg());
         return;
@@ -1637,7 +1877,7 @@ export const App: React.FC = () => {
             `Moved ${rt.sessionName} into READY pool for Agent discover/claim`
           )
         );
-        await fetchLive({ force: true, bypassInFlight: true });
+        await fetchLive({ silent: true, localOnly: true });
       } catch (err) {
         if (prevSnap) {
           lastLiveSnapRef.current = prevSnap;
@@ -1651,7 +1891,7 @@ export const App: React.FC = () => {
         );
       }
     },
-    [applyOptimisticRuntimePatch, fetchLive, getDisconnectedActionMsg, pick, showToast]
+    [applyOptimisticRuntimePatch, fetchLive, getDisconnectedActionMsg, pick, recordInteraction, showToast]
   );
 
   const handleToggleRacer = useCallback(() => {
@@ -1705,32 +1945,58 @@ export const App: React.FC = () => {
 
   const handleConfigUpdated = useCallback(
     (nextCfg: PluginConfig) => {
-      setDashboard((prev) => {
-        const mergedCfg: PluginConfig = {
+      recordInteraction();
+      const prevCfg = dashboardRef.current.config;
+      const mergedCfg: PluginConfig = {
+        ...DEFAULT_LIVE_CONFIG,
+        ...prevCfg,
+        ...(nextCfg || {}),
+      };
+      const proxyChanged = hasProxyConfigChanged(prevCfg, mergedCfg);
+      setDashboard((prev) => ({
+        ...prev,
+        config: {
           ...DEFAULT_LIVE_CONFIG,
           ...prev.config,
           ...(nextCfg || {}),
-        };
-        return {
-          ...prev,
+        },
+      }));
+      if (lastLiveSnapRef.current) {
+        lastLiveSnapRef.current = {
+          ...lastLiveSnapRef.current,
           config: mergedCfg,
         };
+      }
+      // AuthProxyModal invokes onAccountAdded synchronously right after onConfigUpdated for toast feedback;
+      // prevent that follow-up call from triggering an unnecessary remote force refresh.
+      suppressNextAccountAddedRefreshRef.current = true;
+      queueMicrotask(() => {
+        suppressNextAccountAddedRefreshRef.current = false;
       });
       if (hostConnectedRef.current) {
-        void fetchLive({ silent: true, force: true });
+        void fetchLive(
+          proxyChanged
+            ? { silent: true, force: true }
+            : { silent: true, localOnly: true }
+        );
       }
     },
-    [fetchLive]
+    [fetchLive, recordInteraction]
   );
 
   const handleAccountAdded = useCallback(
     (msg: string) => {
+      recordInteraction();
       showToast(msg);
+      if (suppressNextAccountAddedRefreshRef.current) {
+        suppressNextAccountAddedRefreshRef.current = false;
+        return;
+      }
       if (hostConnectedRef.current) {
         void fetchLive({ force: true });
       }
     },
-    [fetchLive, showToast]
+    [fetchLive, recordInteraction, showToast]
   );
 
   const handleCloseConfirmDialog = useCallback(() => {
@@ -1743,6 +2009,7 @@ export const App: React.FC = () => {
 
   const handleDriveMounted = useCallback(
     (res: DriveMountResult) => {
+      recordInteraction();
       const mountedAt = new Date().toISOString();
       setDashboard((prev) => ({
         ...prev,
@@ -1780,7 +2047,7 @@ export const App: React.FC = () => {
         void fetchLive({ silent: true, force: true });
       }
     },
-    [fetchLive, showToast]
+    [fetchLive, recordInteraction, showToast]
   );
 
   const visibleRuntimes = useMemo(
@@ -1790,17 +2057,6 @@ export const App: React.FC = () => {
         : dashboard.runtimes,
     [dashboard.runtimes, selectedAccountId]
   );
-
-  const tasks = useMemo(() => dashboard.tasks || [], [dashboard.tasks]);
-  const { runningTaskCount, queuedTaskCount } = useMemo(() => {
-    let running = 0;
-    let queued = 0;
-    for (const t of tasks) {
-      if (t.status === 'running') running += 1;
-      else if (t.status === 'queued') queued += 1;
-    }
-    return { runningTaskCount: running, queuedTaskCount: queued };
-  }, [tasks]);
 
   const readyPoolCount = useMemo(() => {
     if (typeof dashboard.totals.readyCount === 'number') {
@@ -1930,6 +2186,7 @@ export const App: React.FC = () => {
         fetchedAt={dashboard.fetchedAt}
         syncSummary={dashboard.syncSummary}
         pollIntervalSec={dashboard.config?.pollIntervalSec}
+        pollMode={pollDecision.mode}
         lastPollError={lastPollError}
         totals={dashboard.totals}
         proxyPoolStatus={dashboard.proxyPoolStatus ?? null}

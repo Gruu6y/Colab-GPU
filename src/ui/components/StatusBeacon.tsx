@@ -1,5 +1,6 @@
 import React from 'react';
 import { useI18n } from '../lib/i18n';
+import type { PollPauseMode } from '../lib/idle-policy';
 import { mcpClient } from '../lib/mcp-client';
 import type {
   ActiveRaceState,
@@ -25,6 +26,7 @@ interface StatusBeaconProps {
     errorCount: number;
   };
   pollIntervalSec?: number;
+  pollMode?: PollPauseMode;
   lastPollError?: string | null;
   proxyPoolStatus?: ProxyPoolSnapshot | null;
   totals: {
@@ -84,6 +86,7 @@ export const StatusBeacon = React.memo(function StatusBeacon({
   fetchedAt,
   syncSummary,
   pollIntervalSec,
+  pollMode,
   lastPollError,
   proxyPoolStatus,
   totals,
@@ -209,29 +212,55 @@ export const StatusBeacon = React.memo(function StatusBeacon({
           ? { cls: 'ok', text: isEn ? `${totalTaskCount} Total` : `${totalTaskCount} 条` }
           : { cls: '', text: isEn ? 'Idle' : '空闲' };
 
-  const isStaleMode =
-    hostConnected && ((syncSummary?.staleCount ?? 0) > 0 || Boolean(lastPollError));
+  const effectivePollMode: PollPauseMode =
+    pollMode ??
+    (pollIntervalSec === 0
+      ? 'manual'
+      : (syncSummary?.staleCount ?? 0) > 0 || Boolean(lastPollError)
+        ? 'retrying'
+        : 'active');
+  const isRetryingMode = hostConnected && effectivePollMode === 'retrying';
+  const isIdleQuietMode =
+    hostConnected && (effectivePollMode === 'idle_empty' || effectivePollMode === 'idle_sleep');
   const syncTimeText = formatSyncTimeHm(fetchedAt);
-  const syncLabel = isStaleMode
-    ? isEn
-      ? 'Cached · Retrying'
-      : '缓存 · 重试中'
-    : pollIntervalSec === 0
+  const syncLabel =
+    effectivePollMode === 'retrying'
       ? isEn
-        ? `Manual · ${syncTimeText}`
-        : `手动 · ${syncTimeText}`
-      : syncTimeText;
-  const syncTitle = isStaleMode
-    ? isEn
-      ? `Colab API hiccup — retrying in background with cached snapshot (last synced ${syncTimeText}${lastPollError ? ` · ${lastPollError}` : ''})`
-      : `Colab 接口短暂波动，正在后台自动重试并保留上次成功快照（上次同步 ${syncTimeText}${lastPollError ? ` · ${lastPollError}` : ''}）`
-    : pollIntervalSec === 0
+        ? 'Cached · Retrying'
+        : '缓存 · 重试中'
+      : effectivePollMode === 'idle_empty'
+        ? isEn
+          ? 'Quiet · Idle'
+          : '空池静默'
+        : effectivePollMode === 'idle_sleep'
+          ? isEn
+            ? 'Idle · Paused'
+            : '空闲休眠'
+          : effectivePollMode === 'manual'
+            ? isEn
+              ? `Manual · ${syncTimeText}`
+              : `手动 · ${syncTimeText}`
+            : syncTimeText;
+  const syncTitle =
+    effectivePollMode === 'retrying'
       ? isEn
-        ? `Manual refresh mode (last synced ${syncTimeText})`
-        : `当前已设为仅手动刷新（上次同步 ${syncTimeText}）`
-      : isEn
-        ? `Auto-syncing silently every ${pollIntervalSec || 30}s (last synced ${syncTimeText})`
-        : `自动每 ${pollIntervalSec || 30}s 静默同步（上次同步 ${syncTimeText}）`;
+        ? `Colab API hiccup — retrying in background with cached snapshot (last synced ${syncTimeText}${lastPollError ? ` · ${lastPollError}` : ''})`
+        : `Colab 接口短暂波动，正在后台自动重试并保留上次成功快照（上次同步 ${syncTimeText}${lastPollError ? ` · ${lastPollError}` : ''}）`
+      : effectivePollMode === 'idle_empty'
+        ? isEn
+          ? `No active GPUs or tasks — auto-polling paused to avoid unnecessary external requests. Click here or Refresh to sync (last synced ${syncTimeText})`
+          : `当前无在跑 GPU 或活跃任务，已暂停自动轮询以减少不必要的外部请求；点击此处或「刷新」可随时同步（上次同步 ${syncTimeText}）`
+        : effectivePollMode === 'idle_sleep'
+          ? isEn
+            ? `Auto-polling paused after 5m inactivity — interact or click here to resume & refresh (last synced ${syncTimeText})`
+            : `连续 5 分钟无操作已暂停自动轮询；操作界面或点击此处即可恢复并同步（上次同步 ${syncTimeText}）`
+          : effectivePollMode === 'manual'
+            ? isEn
+              ? `Manual refresh mode (last synced ${syncTimeText})`
+              : `当前已设为仅手动刷新（上次同步 ${syncTimeText}）`
+            : isEn
+              ? `Auto-syncing silently every ${pollIntervalSec || 30}s (last synced ${syncTimeText})`
+              : `自动每 ${pollIntervalSec || 30}s 静默同步（上次同步 ${syncTimeText}）`;
 
   const proxyPill = (() => {
     if (!proxyPoolStatus || !proxyPoolStatus.enabled) return null;
@@ -290,15 +319,28 @@ export const StatusBeacon = React.memo(function StatusBeacon({
             </span>
           )}
 
-          {hostConnected && (
-            <span
-              className={`sync-pill tabular ${isStaleMode ? 'stale' : ''} ${backgroundSyncing ? 'syncing' : ''}`}
-              title={syncTitle}
-            >
-              {backgroundSyncing && <span className="sync-dot" />}
-              {syncLabel}
-            </span>
-          )}
+          {hostConnected &&
+            (isIdleQuietMode ? (
+              <button
+                type="button"
+                className={`sync-pill tabular stale ${backgroundSyncing ? 'syncing' : ''}`}
+                title={syncTitle}
+                disabled={loading}
+                data-skip-wake-sync="true"
+                onClick={onRefresh}
+              >
+                {backgroundSyncing && <span className="sync-dot" />}
+                {syncLabel}
+              </button>
+            ) : (
+              <span
+                className={`sync-pill tabular ${isRetryingMode ? 'stale' : ''} ${backgroundSyncing ? 'syncing' : ''}`}
+                title={syncTitle}
+              >
+                {backgroundSyncing && <span className="sync-dot" />}
+                {syncLabel}
+              </span>
+            ))}
 
           {updateInfo?.restartRequired && updateInfo.appliedVersion ? (
             <button
@@ -359,6 +401,7 @@ export const StatusBeacon = React.memo(function StatusBeacon({
             className="btn"
             onClick={onRefresh}
             disabled={loading}
+            data-skip-wake-sync="true"
             title={pick('立即刷新（任何状态均可直接刷新）', 'Refresh accounts and GPU pool now')}
           >
             {loading ? pick('刷新中…', 'Syncing…') : pick('↻ 刷新', '↻ Refresh')}
