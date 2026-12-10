@@ -857,7 +857,6 @@ export async function startLoopbackUiServer(
       }
 
       const nowMs = nowFn();
-      lastActivityMs = nowMs;
 
       const sid = getCookieValue(req.headers.cookie, LOOPBACK_COOKIE_NAME);
       const session = validateSession(sid, nowMs);
@@ -903,16 +902,26 @@ export async function startLoopbackUiServer(
         return;
       }
 
+      const toolArgs = (rawArgs as Record<string, unknown> | undefined) ?? {};
+      const isPassiveBackgroundPoll =
+        toolName === 'app_get_dashboard' && toolArgs.background === true;
+
+      if (!isPassiveBackgroundPoll) {
+        lastActivityMs = nowFn();
+      }
+
       try {
         const result = await inMemoryClient.callTool(
           {
             name: toolName,
-            arguments: (rawArgs as Record<string, unknown> | undefined) ?? {},
+            arguments: toolArgs,
           },
           undefined,
           { timeout: LOOPBACK_TOOL_CALL_TIMEOUT_MS }
         );
-        lastActivityMs = nowFn();
+        if (!isPassiveBackgroundPoll) {
+          lastActivityMs = nowFn();
+        }
         sendJson(res, 200, {
           ok: true,
           result: scrubResultIfError(result as Record<string, unknown>),

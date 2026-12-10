@@ -47,6 +47,7 @@ export const PROTOCOL_VERSION = 3;
 
 export interface BuildLiveDashboardOptions {
   force?: boolean;
+  localOnly?: boolean;
   serverBuildId?: string;
   pluginVersion?: string;
   updatePendingVersion?: string | null;
@@ -208,6 +209,422 @@ async function mapWithConcurrency<T, R>(
   return results;
 }
 
+function buildActiveTaskEndpointMaps(runningTasks: PoolTask[]): {
+  activeTaskUpdatedByEndpoint: Map<string, string>;
+  activeTaskEstimatedFinishByEndpoint: Map<string, string>;
+} {
+  const activeTaskUpdatedByEndpoint = new Map<string, string>();
+  const activeTaskUpdatedMsByEndpoint = new Map<string, number>();
+  const activeTaskEstimatedFinishByEndpoint = new Map<string, string>();
+  const activeTaskEstimatedFinishMsByEndpoint = new Map<string, number>();
+
+  for (const t of runningTasks) {
+    // Prefer the zero-token auto-calibrated ETA (tqdm / steps / progress rate / history) over the Agent's guess.
+    const finishIso = effectiveFinishAt(t);
+    const finishMs = finishIso ? Date.parse(finishIso) : NaN;
+    const updatedMs = Date.parse(t.updatedAt);
+    for (const ep of getActiveTaskBoundEndpoints(t)) {
+      const prevUpdatedMs = activeTaskUpdatedMsByEndpoint.get(ep);
+      if (prevUpdatedMs === undefined || updatedMs > prevUpdatedMs) {
+        activeTaskUpdatedByEndpoint.set(ep, t.updatedAt);
+        activeTaskUpdatedMsByEndpoint.set(ep, updatedMs);
+      }
+      if (Number.isFinite(finishMs) && finishIso) {
+        const prevFinishMs = activeTaskEstimatedFinishMsByEndpoint.get(ep);
+        if (prevFinishMs === undefined || finishMs > prevFinishMs) {
+          activeTaskEstimatedFinishByEndpoint.set(ep, finishIso);
+          activeTaskEstimatedFinishMsByEndpoint.set(ep, finishMs);
+        }
+      }
+    }
+  }
+
+  return { activeTaskUpdatedByEndpoint, activeTaskEstimatedFinishByEndpoint };
+}
+
+function summarizeDashboard(
+  accounts: AccountDashboardView[],
+  runtimes: RuntimeDashboardView[],
+  hasLegacyStoreByAccountId: Map<string, boolean>
+): Pick<LiveDashboardSnapshot, 'alerts' | 'totals' | 'syncSummary'> {
+  const alerts: DashboardAlert[] = [];
+  let ghostCount = 0;
+  let idleBurnCount = 0;
+  let readyCount = 0;
+  let inUseCount = 0;
+
+  for (const rt of runtimes) {
+    if (rt.isGhost) {
+      ghostCount += 1;
+      const hasLegacyStore = hasLegacyStoreByAccountId.get(rt.accountId) ?? false;
+      alerts.push({
+        id: `ghost-${rt.endpoint}`,
+        severity: 'critical',
+        code: 'GHOST_GPU',
+        title: `发现无名幽灵卡 [?] ${rt.endpoint}`,
+        detail: hasLegacyStore
+          ? `账号 ${rt.accountLabel} (${rt.accelerator}) 未在本地 sessions.json 登记，但正在后台计费！`
+          : `账号 ${rt.accountLabel} (${rt.accelerator}) 未在本地租约或任务池登记，但正在后台计费！`,
+        accountId: rt.accountId,
+        endpoint: rt.endpoint,
+      });
+      continue;
+    }
+
+    if (rt.idleReason && !rt.keepConfirmed) {
+      idleBurnCount += 1;
+      const mins = rt.idleMinutes ?? 0;
+      const vramText =
+        rt.resources?.vramUsedGb != null && rt.resources?.vramTotalGb != null
+          ? `${rt.resources.vramUsedGb}/${rt.resources.vramTotalGb} GB`
+          : '未知';
+
+      let title = `${rt.sessionName} 疑似空烧 ${mins} 分钟`;
+      let detail = `当前显存 ${vramText} 且持续无波动，请确认「保留 1 小时」或「立即关停」。`;
+
+      if (rt.idleReason === 'bare_idle') {
+        title = `${rt.sessionName} 疑似裸机空烧 ${mins} 分钟`;
+        detail = `显存近空（${vramText}）且硬件持续无波动，请确认「保留 1 小时」或「立即关停」。`;
+      } else if (rt.idleReason === 'vram_resident') {
+        title = `${rt.sessionName} 模型驻留闲置 ${mins} 分钟`;
+        detail = `显存仍占 ${vramText} 但持续无计算，任务是否已结束？可「保留 1 小时」或「立即关停」。`;
+      } else if (rt.idleReason === 'keepalive_idle') {
+        title = `${rt.sessionName} 疑似保活空跑 ${mins} 分钟`;
+        detail = `Kernel 占用但显存近空（${vramText}）且长期无波动，请核查是否为保活脚本空跑。`;
+      } else if (rt.idleReason === 'ready_timeout') {
+        title = `${rt.sessionName} 待用超时 ${mins} 分钟（仍在计费）`;
+        detail = '待用卡长时间未被 Agent 认领，若暂不需要可立即关停止损。';
+      }
+
+      alerts.push({
+        id: `idle-${rt.endpoint}`,
+        severity: 'warning',
+        code: 'IDLE_BURN',
+        title,
+        detail,
+        accountId: rt.accountId,
+        endpoint: rt.endpoint,
+      });
+      continue;
+    }
+
+    if (rt.leaseState === 'ready') {
+      readyCount += 1;
+    } else {
+      inUseCount += 1;
+    }
+  }
+
+  for (const acct of accounts) {
+    if (acct.status === 'error') {
+      alerts.push({
+        id: `acct-err-${acct.id}`,
+        severity: 'warning',
+        code: 'ACCOUNT_ERROR',
+        title: `账号 ${acct.label} 同步受阻${acct.consecutiveFailures ? ` (连续 ${acct.consecutiveFailures} 次)` : ''}`,
+        detail: acct.error || acct.lastSyncError || '未知错误',
+        accountId: acct.id,
+      });
+    }
+  }
+
+  let totalBalance = 0;
+  let totalHourlyBurn = 0;
+  let freshCount = 0;
+  let staleCount = 0;
+  let errorCount = 0;
+  let frozenCount = 0;
+  for (const a of accounts) {
+    totalBalance += a.ccu?.currentBalance ?? 0;
+    totalHourlyBurn += a.ccu?.consumptionRateHourly ?? 0;
+    if (a.syncState === 'fresh') freshCount += 1;
+    else if (a.syncState === 'stale') staleCount += 1;
+    if (a.syncState === 'error' || a.status === 'error') errorCount += 1;
+    if (a.frozen || a.syncState === 'frozen') frozenCount += 1;
+  }
+
+  return {
+    alerts,
+    totals: {
+      totalBalance: Math.round(totalBalance * 100) / 100,
+      totalHourlyBurn: Math.round(totalHourlyBurn * 100) / 100,
+      activeRuntimeCount: runtimes.length,
+      readyCount,
+      inUseCount,
+      idleBurnCount,
+      ghostCount,
+    },
+    syncSummary: {
+      freshCount,
+      staleCount,
+      errorCount,
+      frozenCount,
+    },
+  };
+}
+
+function applyKeepAliveStatus(
+  runtimes: RuntimeDashboardView[],
+  keepAlive?: KeepAliveManager
+): RuntimeDashboardView[] {
+  if (!keepAlive) return runtimes;
+  return runtimes.map((rt) => {
+    const status = keepAlive.getStatus(rt.endpoint);
+    if (!status) return rt;
+    return {
+      ...rt,
+      keepAliveEnabled: status.enabled,
+      lastHeartbeatSecAgo: status.lastHeartbeatSecAgo,
+      lastHeartbeatAt: status.lastHeartbeatAt,
+      keepAliveError: status.lastError,
+      lastKernelPingAt: status.lastKernelPingAt ?? null,
+      kernelActionReason: status.kernelActionReason ?? null,
+      kernelPausedIdle: Boolean(status.kernelPausedIdle),
+      daemonActive: Boolean(status.daemonActive),
+      daemonPid: status.daemonPid ?? null,
+    };
+  });
+}
+
+async function overlayLocalDashboardState(params: {
+  base: Omit<LiveDashboardSnapshot, 'tasks'>;
+  store: PluginStore;
+  activeCache: DashboardCache;
+  racer?: RaceManager;
+  serverBuildId: string;
+  options?: BuildLiveDashboardOptions;
+}): Promise<LiveDashboardSnapshot> {
+  const { base, store, activeCache, racer, serverBuildId, options } = params;
+  const [config, accountMetas, leases, rawTasks, hubState, runtimeSessions] = await Promise.all([
+    store.getConfig(),
+    store.listAccounts(),
+    store.getLeases(),
+    store.listTasks(),
+    store.getHubPublicState(),
+    store.listRuntimeSessions().catch(() => ({} as Record<string, RuntimeSessionRecord>)),
+  ]);
+
+  const expiringBatches = await Promise.all(
+    accountMetas.map((m) => store.getAccountExpiringBatch(m.id))
+  );
+
+  const runningTasks = rawTasks.filter((t) => t.status === 'running');
+  const { activeTaskUpdatedByEndpoint, activeTaskEstimatedFinishByEndpoint } =
+    buildActiveTaskEndpointMaps(runningTasks);
+
+  const accountMetaById = new Map<string, AccountMeta>(accountMetas.map((m) => [m.id, m]));
+  const hasLegacyStoreByAccountId = new Map<string, boolean>(
+    accountMetas.map((m) => [m.id, Boolean(m.legacySessionsPath)])
+  );
+  const legacyMapByPath = new Map<string, ReturnType<typeof readLegacySessionMap>>();
+  const getLegacyMap = (legacyPath?: string) => {
+    if (!legacyPath) return {};
+    let cached = legacyMapByPath.get(legacyPath);
+    if (!cached) {
+      cached = readLegacySessionMap(legacyPath);
+      legacyMapByPath.set(legacyPath, cached);
+    }
+    return cached;
+  };
+
+  const nowMs = Date.now();
+  const retainedRuntimes: RuntimeDashboardView[] = [];
+  const runtimeCountByAccountId = new Map<string, number>();
+
+  for (const rt of base.runtimes) {
+    const meta = accountMetaById.get(rt.accountId);
+    if (!meta || meta.frozen) {
+      continue;
+    }
+
+    const legacyMap = getLegacyMap(meta.legacySessionsPath);
+    const hasLegacyStore = Boolean(meta.legacySessionsPath);
+    const legacy = legacyMap[rt.endpoint];
+    const lease = leases[rt.endpoint];
+    const hasLocalLease = Boolean(lease && (lease.state || lease.sessionName || lease.owner));
+    const hasBoundTask = activeTaskUpdatedByEndpoint.has(rt.endpoint);
+    const isGhost = hasLegacyStore
+      ? !legacy && !hasLocalLease
+      : !hasLocalLease && !hasBoundTask;
+    const sessionName =
+      legacy?.name || lease?.sessionName || (isGhost ? `[?] ${rt.endpoint}` : rt.endpoint);
+    const leaseState: 'ready' | 'in_use' = lease?.state === 'ready' ? 'ready' : 'in_use';
+    const reservation = resolveActiveLeaseReservation(lease, nowMs);
+    const snoozeTs = lease?.snoozeUntil ? Date.parse(lease.snoozeUntil) : NaN;
+    const snoozeUntil =
+      Number.isFinite(snoozeTs) && snoozeTs > nowMs ? lease!.snoozeUntil! : null;
+    const keepAliveEnabled = resolveEffectiveKeepAlive({
+      isGhost,
+      leaseKeepAlive: lease?.keepAliveEnabled,
+      defaultKeepAlive: config.defaultKeepAlive,
+    });
+    const rtSession = runtimeSessions[rt.endpoint];
+
+    const telemetry = activeCache.recomputeRuntimeIdle(
+      rt.endpoint,
+      {
+        resources: rt.resources,
+        kernelBusy: rt.kernelBusy,
+        idleMinutes: rt.idleMinutes,
+        lastKernelActivityAt: rt.lastKernelActivityAt,
+      },
+      config.idleAlertMinutes,
+      undefined,
+      {
+        leaseState,
+        leaseCreatedAt: lease?.createdAt || lease?.updatedAt || null,
+        leaseReadySince: lease?.readySince || lease?.createdAt || lease?.updatedAt || null,
+        accelerator: rt.accelerator,
+        machineShape: rt.machineShape,
+        activeTaskUpdatedAt: activeTaskUpdatedByEndpoint.get(rt.endpoint) ?? null,
+        activeTaskEstimatedFinishAt: activeTaskEstimatedFinishByEndpoint.get(rt.endpoint) ?? null,
+      }
+    );
+
+    const {
+      driveMounted: _prevDriveMounted,
+      driveMountPath: _prevDriveMountPath,
+      driveMountedAt: _prevDriveMountedAt,
+      driveAutoMountStatus: _prevDriveAutoStatus,
+      driveAutoMountNote: _prevDriveAutoNote,
+      ...rtBase
+    } = rt;
+
+    retainedRuntimes.push({
+      ...rtBase,
+      sessionName,
+      isGhost,
+      accountLabel: meta.label,
+      accountEmail: meta.email,
+      leaseState,
+      reservedFor: reservation.reservedFor,
+      reservedUntil: reservation.reservedUntil,
+      owner: lease?.owner || (legacy?.name ? `session:${legacy.name}` : '未登记归属'),
+      ownerNote: lease?.note || '',
+      lastExecutionAt: legacy?.last_execution?.[2] ?? rt.lastExecutionAt,
+      resources: telemetry.resources,
+      idleMinutes: telemetry.idleMinutes,
+      idleThresholdMinutes: telemetry.idleThresholdMinutes,
+      idleReason: telemetry.idleReason,
+      kernelBusy: telemetry.kernelBusy,
+      lastKernelActivityAt: telemetry.lastKernelActivityAt,
+      snoozeUntil,
+      keepConfirmed: Boolean(snoozeUntil),
+      keepAliveEnabled,
+      ...(rtSession?.driveMounted
+        ? {
+            driveMounted: true,
+            driveMountPath: rtSession.driveMountPath || '/content/drive',
+            driveMountedAt: rtSession.driveMountedAt || null,
+          }
+        : {}),
+      ...(rtSession?.driveAutoMountStatus
+        ? {
+            driveAutoMountStatus: rtSession.driveAutoMountStatus,
+            ...(rtSession.driveAutoMountNote
+              ? { driveAutoMountNote: rtSession.driveAutoMountNote }
+              : {}),
+          }
+        : {}),
+    });
+
+    runtimeCountByAccountId.set(meta.id, (runtimeCountByAccountId.get(meta.id) ?? 0) + 1);
+  }
+
+  const runtimesWithKeepAlive = applyKeepAliveStatus(retainedRuntimes, options?.keepAlive);
+
+  const cachedAccountById = new Map<string, AccountDashboardView>(
+    base.accounts.map((a) => [a.id, a])
+  );
+  const rateLimitedIds = racer?.getRateLimitedAccounts();
+
+  const overlaidAccounts: AccountDashboardView[] = accountMetas.map((meta, idx) => {
+    const expiringBatch = expiringBatches[idx];
+    if (meta.frozen) {
+      return {
+        id: meta.id,
+        label: meta.label,
+        email: meta.email,
+        note: typeof meta.note === 'string' ? meta.note : '',
+        tierTag: meta.tierTag,
+        autoMountDrive: Boolean(meta.autoMountDrive),
+        frozen: true,
+        ...(meta.frozenAt ? { frozenAt: meta.frozenAt } : {}),
+        activeGpuCount: 0,
+        rateLimited412: false,
+        expiringBatch,
+        source: meta.source,
+        createdAt: meta.createdAt,
+        hasLegacyLink: Boolean(meta.legacyAdcPath),
+        lockedByActiveGpu: false,
+        status: 'ok',
+        syncState: 'frozen',
+        consecutiveFailures: 0,
+        ccu: null,
+      };
+    }
+
+    const prev = cachedAccountById.get(meta.id);
+    const cachedLive = prev && !prev.frozen && prev.syncState !== 'frozen' ? prev : null;
+    const rtCount = runtimeCountByAccountId.get(meta.id) ?? 0;
+    const ccu = cachedLive?.ccu ?? null;
+    const activeGpuCount = ccu ? Math.max(rtCount, ccu.assignmentsCount) : rtCount;
+
+    return {
+      id: meta.id,
+      label: meta.label,
+      email: meta.email,
+      note: typeof meta.note === 'string' ? meta.note : '',
+      tierTag: meta.tierTag,
+      autoMountDrive: Boolean(meta.autoMountDrive),
+      frozen: false,
+      activeGpuCount,
+      rateLimited412: rateLimitedIds?.has(meta.id) ?? false,
+      eligibleGpus: cachedLive?.eligibleGpus ?? ccu?.eligibleGpus,
+      eligibleTpus: cachedLive?.eligibleTpus ?? ccu?.eligibleTpus,
+      ...(cachedLive?.detectedTier ? { detectedTier: cachedLive.detectedTier } : {}),
+      expiringBatch,
+      source: meta.source,
+      createdAt: meta.createdAt,
+      hasLegacyLink: Boolean(meta.legacyAdcPath),
+      lockedByActiveGpu: activeGpuCount > 0,
+      status: cachedLive?.status ?? 'ok',
+      syncState: cachedLive?.syncState ?? 'stale',
+      lastSyncedAt: cachedLive?.lastSyncedAt,
+      consecutiveFailures: cachedLive?.consecutiveFailures ?? 0,
+      lastSyncError: cachedLive?.lastSyncError,
+      ...(cachedLive?.error ? { error: cachedLive.error } : {}),
+      ccu,
+    };
+  });
+
+  const summary = summarizeDashboard(
+    overlaidAccounts,
+    runtimesWithKeepAlive,
+    hasLegacyStoreByAccountId
+  );
+
+  return {
+    mode: 'live',
+    protocolVersion: PROTOCOL_VERSION,
+    serverBuildId,
+    ...(options?.pluginVersion ? { pluginVersion: options.pluginVersion } : {}),
+    ...(options?.updatePendingVersion !== undefined
+      ? { updatePendingVersion: options.updatePendingVersion }
+      : {}),
+    config,
+    proxyPoolStatus: globalProxyPool.getSnapshot(config),
+    accounts: overlaidAccounts,
+    runtimes: runtimesWithKeepAlive,
+    tasks: enrichTasksWithRuntimes(rawTasks, runtimesWithKeepAlive),
+    hubSummary: hubState.summary,
+    alerts: summary.alerts,
+    totals: summary.totals,
+    syncSummary: summary.syncSummary,
+    fetchedAt: base.fetchedAt,
+  };
+}
+
 export async function buildLiveDashboard(
   store: PluginStore,
   _auth: AuthManager,
@@ -218,45 +635,28 @@ export async function buildLiveDashboard(
 ): Promise<LiveDashboardSnapshot> {
   const activeCache = cache ?? new DashboardCache();
   const force = Boolean(options?.force);
+  const localOnly = Boolean(options?.localOnly) && !force;
   const serverBuildId = options?.serverBuildId ?? 'dev';
 
-  const base = await activeCache.runCoalesced<Omit<LiveDashboardSnapshot, 'tasks'>>(force, async () => {
-    const [config, accountMetas, runningTasks, runtimeSessions] = await Promise.all([
-      store.getConfig(),
-      store.listAccounts(),
-      store.listTasks('running'),
-      store.listRuntimeSessions().catch(() => ({} as Record<string, RuntimeSessionRecord>)),
-    ]);
+  let fetchedLive = false;
+  const base = await activeCache.runCoalesced<Omit<LiveDashboardSnapshot, 'tasks'>>(
+    { force, localOnly },
+    async () => {
+      fetchedLive = true;
+      const [config, accountMetas, runningTasks, runtimeSessions] = await Promise.all([
+        store.getConfig(),
+        store.listAccounts(),
+        store.listTasks('running'),
+        store.listRuntimeSessions().catch(() => ({} as Record<string, RuntimeSessionRecord>)),
+      ]);
 
-    const rateLimitedIds = racer?.getRateLimitedAccounts();
-    const hasLegacyStoreByAccountId = new Map<string, boolean>(
-      accountMetas.map((m) => [m.id, Boolean(m.legacySessionsPath)])
-    );
+      const rateLimitedIds = racer?.getRateLimitedAccounts();
+      const hasLegacyStoreByAccountId = new Map<string, boolean>(
+        accountMetas.map((m) => [m.id, Boolean(m.legacySessionsPath)])
+      );
 
-    const activeTaskUpdatedByEndpoint = new Map<string, string>();
-    const activeTaskUpdatedMsByEndpoint = new Map<string, number>();
-    const activeTaskEstimatedFinishByEndpoint = new Map<string, string>();
-    const activeTaskEstimatedFinishMsByEndpoint = new Map<string, number>();
-    for (const t of runningTasks) {
-      // Prefer the zero-token auto-calibrated ETA (tqdm / steps / progress rate / history) over the Agent's guess.
-      const finishIso = effectiveFinishAt(t);
-      const finishMs = finishIso ? Date.parse(finishIso) : NaN;
-      const updatedMs = Date.parse(t.updatedAt);
-      for (const ep of getActiveTaskBoundEndpoints(t)) {
-        const prevUpdatedMs = activeTaskUpdatedMsByEndpoint.get(ep);
-        if (prevUpdatedMs === undefined || updatedMs > prevUpdatedMs) {
-          activeTaskUpdatedByEndpoint.set(ep, t.updatedAt);
-          activeTaskUpdatedMsByEndpoint.set(ep, updatedMs);
-        }
-        if (Number.isFinite(finishMs) && finishIso) {
-          const prevFinishMs = activeTaskEstimatedFinishMsByEndpoint.get(ep);
-          if (prevFinishMs === undefined || finishMs > prevFinishMs) {
-            activeTaskEstimatedFinishByEndpoint.set(ep, finishIso);
-            activeTaskEstimatedFinishMsByEndpoint.set(ep, finishMs);
-          }
-        }
-      }
-    }
+      const { activeTaskUpdatedByEndpoint, activeTaskEstimatedFinishByEndpoint } =
+        buildActiveTaskEndpointMaps(runningTasks);
 
     const enabledNodes = globalProxyPool.getEnabledNodeCount(config);
     const accountConcurrency = Math.min(6, Math.max(3, enabledNodes * 2));
@@ -299,10 +699,25 @@ export async function buildLiveDashboard(
         }
       }
 
-      const [ccuResult, assignmentsSettled] = await Promise.allSettled([
-        api.getCcuInfo(meta.id),
-        api.listAssignments(meta.id),
-      ]);
+      const reusableIdleCcu = !force ? activeCache.getReusableIdleCcu(meta.id) : null;
+      let ccuResult: PromiseSettledResult<CcuInfo>;
+      let ccuReusedFromCache = false;
+      let assignmentsSettled: PromiseSettledResult<ListedAssignment[]>;
+
+      if (reusableIdleCcu) {
+        [assignmentsSettled] = await Promise.allSettled([api.listAssignments(meta.id)]);
+        if (assignmentsSettled.status === 'fulfilled' && assignmentsSettled.value.length > 0) {
+          [ccuResult] = await Promise.allSettled([api.getCcuInfo(meta.id)]);
+        } else {
+          ccuResult = { status: 'fulfilled', value: reusableIdleCcu };
+          ccuReusedFromCache = true;
+        }
+      } else {
+        [ccuResult, assignmentsSettled] = await Promise.allSettled([
+          api.getCcuInfo(meta.id),
+          api.listAssignments(meta.id),
+        ]);
+      }
 
       const latestLeases = await store.getLeases();
       let runtimeResult: PromiseSettledResult<RuntimeDashboardView[]>;
@@ -411,6 +826,7 @@ export async function buildLiveDashboard(
         accountId: meta.id,
         ccuResult,
         assignmentsResult: runtimeResult,
+        ccuReusedFromCache,
       });
 
       if (reconciled.assignmentsFresh && assignmentsSettled.status === 'fulfilled') {
@@ -529,101 +945,7 @@ export async function buildLiveDashboard(
     const runtimes = perAccount.flatMap((x) => x.runtimes);
     activeCache.pruneMissingEndpoints(new Set(runtimes.map((r) => r.endpoint)));
 
-    const alerts: DashboardAlert[] = [];
-    let ghostCount = 0;
-    let idleBurnCount = 0;
-    let readyCount = 0;
-    let inUseCount = 0;
-
-    for (const rt of runtimes) {
-      if (rt.isGhost) {
-        ghostCount += 1;
-        const hasLegacyStore = hasLegacyStoreByAccountId.get(rt.accountId) ?? false;
-        alerts.push({
-          id: `ghost-${rt.endpoint}`,
-          severity: 'critical',
-          code: 'GHOST_GPU',
-          title: `发现无名幽灵卡 [?] ${rt.endpoint}`,
-          detail: hasLegacyStore
-            ? `账号 ${rt.accountLabel} (${rt.accelerator}) 未在本地 sessions.json 登记，但正在后台计费！`
-            : `账号 ${rt.accountLabel} (${rt.accelerator}) 未在本地租约或任务池登记，但正在后台计费！`,
-          accountId: rt.accountId,
-          endpoint: rt.endpoint,
-        });
-        continue;
-      }
-
-      if (rt.idleReason && !rt.keepConfirmed) {
-        idleBurnCount += 1;
-        const mins = rt.idleMinutes ?? 0;
-        const vramText =
-          rt.resources?.vramUsedGb != null && rt.resources?.vramTotalGb != null
-            ? `${rt.resources.vramUsedGb}/${rt.resources.vramTotalGb} GB`
-            : '未知';
-
-        let title = `${rt.sessionName} 疑似空烧 ${mins} 分钟`;
-        let detail = `当前显存 ${vramText} 且持续无波动，请确认「保留 1 小时」或「立即关停」。`;
-
-        if (rt.idleReason === 'bare_idle') {
-          title = `${rt.sessionName} 疑似裸机空烧 ${mins} 分钟`;
-          detail = `显存近空（${vramText}）且硬件持续无波动，请确认「保留 1 小时」或「立即关停」。`;
-        } else if (rt.idleReason === 'vram_resident') {
-          title = `${rt.sessionName} 模型驻留闲置 ${mins} 分钟`;
-          detail = `显存仍占 ${vramText} 但持续无计算，任务是否已结束？可「保留 1 小时」或「立即关停」。`;
-        } else if (rt.idleReason === 'keepalive_idle') {
-          title = `${rt.sessionName} 疑似保活空跑 ${mins} 分钟`;
-          detail = `Kernel 占用但显存近空（${vramText}）且长期无波动，请核查是否为保活脚本空跑。`;
-        } else if (rt.idleReason === 'ready_timeout') {
-          title = `${rt.sessionName} 待用超时 ${mins} 分钟（仍在计费）`;
-          detail = '待用卡长时间未被 Agent 认领，若暂不需要可立即关停止损。';
-        }
-
-        alerts.push({
-          id: `idle-${rt.endpoint}`,
-          severity: 'warning',
-          code: 'IDLE_BURN',
-          title,
-          detail,
-          accountId: rt.accountId,
-          endpoint: rt.endpoint,
-        });
-        continue;
-      }
-
-      if (rt.leaseState === 'ready') {
-        readyCount += 1;
-      } else {
-        inUseCount += 1;
-      }
-    }
-
-    for (const acct of accounts) {
-      if (acct.status === 'error') {
-        alerts.push({
-          id: `acct-err-${acct.id}`,
-          severity: 'warning',
-          code: 'ACCOUNT_ERROR',
-          title: `账号 ${acct.label} 同步受阻${acct.consecutiveFailures ? ` (连续 ${acct.consecutiveFailures} 次)` : ''}`,
-          detail: acct.error || acct.lastSyncError || '未知错误',
-          accountId: acct.id,
-        });
-      }
-    }
-
-    let totalBalance = 0;
-    let totalHourlyBurn = 0;
-    let freshCount = 0;
-    let staleCount = 0;
-    let errorCount = 0;
-    let frozenCount = 0;
-    for (const a of accounts) {
-      totalBalance += a.ccu?.currentBalance ?? 0;
-      totalHourlyBurn += a.ccu?.consumptionRateHourly ?? 0;
-      if (a.syncState === 'fresh') freshCount += 1;
-      else if (a.syncState === 'stale') staleCount += 1;
-      if (a.syncState === 'error' || a.status === 'error') errorCount += 1;
-      if (a.frozen || a.syncState === 'frozen') frozenCount += 1;
-    }
+    const summary = summarizeDashboard(accounts, runtimes, hasLegacyStoreByAccountId);
 
     return {
       mode: 'live',
@@ -633,48 +955,29 @@ export async function buildLiveDashboard(
       proxyPoolStatus: globalProxyPool.getSnapshot(config),
       accounts,
       runtimes,
-      alerts,
-      totals: {
-        totalBalance: Math.round(totalBalance * 100) / 100,
-        totalHourlyBurn: Math.round(totalHourlyBurn * 100) / 100,
-        activeRuntimeCount: runtimes.length,
-        readyCount,
-        inUseCount,
-        idleBurnCount,
-        ghostCount,
-      },
-      syncSummary: {
-        freshCount,
-        staleCount,
-        errorCount,
-        frozenCount,
-      },
+      alerts: summary.alerts,
+      totals: summary.totals,
+      syncSummary: summary.syncSummary,
       fetchedAt: new Date().toISOString(),
     };
   });
+
+  if (!fetchedLive) {
+    return overlayLocalDashboardState({
+      base,
+      store,
+      activeCache,
+      racer,
+      serverBuildId,
+      options,
+    });
+  }
 
   const [rawTasks, hubState] = await Promise.all([
     store.listTasks(),
     store.getHubPublicState(),
   ]);
-  const runtimesWithKeepAlive = options?.keepAlive
-    ? base.runtimes.map((rt) => {
-        const status = options.keepAlive!.getStatus(rt.endpoint);
-        if (!status) return rt;
-        return {
-          ...rt,
-          keepAliveEnabled: status.enabled,
-          lastHeartbeatSecAgo: status.lastHeartbeatSecAgo,
-          lastHeartbeatAt: status.lastHeartbeatAt,
-          keepAliveError: status.lastError,
-          lastKernelPingAt: status.lastKernelPingAt ?? null,
-          kernelActionReason: status.kernelActionReason ?? null,
-          kernelPausedIdle: Boolean(status.kernelPausedIdle),
-          daemonActive: Boolean(status.daemonActive),
-          daemonPid: status.daemonPid ?? null,
-        };
-      })
-    : base.runtimes;
+  const runtimesWithKeepAlive = applyKeepAliveStatus(base.runtimes, options?.keepAlive);
 
   return {
     ...base,

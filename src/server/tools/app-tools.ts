@@ -25,7 +25,7 @@ import {
   removeLegacySessionByEndpointAsync,
   scanLegacyAccounts,
 } from '../state/legacy-sync.js';
-import type { HfTokenPublicView, PluginStore } from '../state/store.js';
+import type { HfTokenPublicView, PluginConfig, PluginStore } from '../state/store.js';
 import type { PluginUpdater } from '../updater/updater.js';
 import { buildLiveDashboard } from './dashboard.js';
 
@@ -46,6 +46,21 @@ function getVisibleRacesSafe(racer?: RaceManager): RaceJobSnapshot[] {
   }
   const snap = racer.getSnapshot();
   return snap ? [snap] : [];
+}
+
+function hasProxyRoutingChanged(prev: PluginConfig, next: PluginConfig): boolean {
+  if (prev.proxyEnabled !== next.proxyEnabled) return true;
+  if (prev.proxyUrl !== next.proxyUrl) return true;
+  if (prev.proxyPoolStrategy !== next.proxyPoolStrategy) return true;
+  if (prev.proxyPool.length !== next.proxyPool.length) return true;
+  for (let i = 0; i < prev.proxyPool.length; i += 1) {
+    const a = prev.proxyPool[i];
+    const b = next.proxyPool[i];
+    if (a.id !== b.id || a.url !== b.url || a.enabled !== b.enabled || a.name !== b.name) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function proxyPoolsMatch(
@@ -92,11 +107,15 @@ export function registerAppOnlyTools(
     {
       title: 'Get Colab Dashboard State',
       description: 'Aggregated dashboard state for the Colab GPU UI.',
-      inputSchema: {},
+      inputSchema: {
+        localOnly: z.boolean().optional(),
+        background: z.boolean().optional(),
+      },
       _meta: appMeta,
     },
-    async () => {
+    async (args) => {
       const data = await buildLiveDashboard(store, auth, api, cache, racer, {
+        localOnly: Boolean(args?.localOnly),
         serverBuildId,
         pluginVersion: updater?.getCurrentVersion(),
         updatePendingVersion: updater?.getAppliedVersion() ?? null,
@@ -170,6 +189,7 @@ export function registerAppOnlyTools(
       _meta: appMeta,
     },
     async (args) => {
+      const prevConfig = await store.getConfig();
       const { proxyPool: rawProxyPool, ...restArgs } = args;
       const normalizedPool =
         rawProxyPool !== undefined
@@ -190,7 +210,9 @@ export function registerAppOnlyTools(
         persistentKeepAlive: config.persistentKeepAlive,
         kernelKeepAlive: config.kernelKeepAlive,
       });
-      cache?.invalidateAll();
+      if (hasProxyRoutingChanged(prevConfig, config)) {
+        cache?.invalidateAll();
+      }
       const proxyPoolStatus = globalProxyPool.getSnapshot(config);
       return {
         content: [{ type: 'text', text: 'Config saved.' }],
@@ -437,7 +459,6 @@ export function registerAppOnlyTools(
       if (!account) {
         throw new Error(`账号不存在: ${args.accountId}`);
       }
-      cache?.invalidateAll();
       return {
         content: [{ type: 'text', text: `Updated ${account.label}` }],
         structuredContent: { account } as unknown as Record<string, unknown>,
@@ -602,8 +623,6 @@ export function registerAppOnlyTools(
         args.amountCu,
         args.grantedAt
       );
-      cache?.invalidateAccount(args.accountId);
-      cache?.invalidateAll();
       return {
         content: [
           {
@@ -738,14 +757,16 @@ export function registerAppOnlyTools(
         }
 
         if (lease.accountId) {
-          void keepAlive?.onLeaseUpdated({
-            endpoint: cleanEndpoint,
-            accountId: lease.accountId,
-            isGhost: false,
-            leaseKeepAlive: lease.keepAliveEnabled,
-          });
+          await keepAlive
+            ?.onLeaseUpdated({
+              endpoint: cleanEndpoint,
+              accountId: lease.accountId,
+              isGhost: false,
+              leaseState: 'ready',
+              leaseKeepAlive: lease.keepAliveEnabled,
+            })
+            .catch(() => {});
         }
-        cache?.invalidateAll();
         const leases = await store.getLeases();
         return {
           content: [{ type: 'text', text: `Lease set to READY for ${cleanEndpoint}` }],
@@ -756,14 +777,16 @@ export function registerAppOnlyTools(
       const leases = await store.updateLease(cleanEndpoint, args.owner, args.note || '', fallbackMeta);
       const updatedLease = leases[cleanEndpoint] ?? null;
       if (updatedLease?.accountId) {
-        void keepAlive?.onLeaseUpdated({
-          endpoint: cleanEndpoint,
-          accountId: updatedLease.accountId,
-          isGhost: false,
-          leaseKeepAlive: updatedLease.keepAliveEnabled,
-        });
+        await keepAlive
+          ?.onLeaseUpdated({
+            endpoint: cleanEndpoint,
+            accountId: updatedLease.accountId,
+            isGhost: false,
+            leaseState: updatedLease.state === 'ready' ? 'ready' : 'in_use',
+            leaseKeepAlive: updatedLease.keepAliveEnabled,
+          })
+          .catch(() => {});
       }
-      cache?.invalidateAll();
       return {
         content: [{ type: 'text', text: `Lease updated for ${cleanEndpoint}` }],
         structuredContent: { leases, lease: updatedLease } as unknown as Record<string, unknown>,
@@ -793,7 +816,6 @@ export function registerAppOnlyTools(
         sessionName: args.sessionName,
         accountId: args.accountId,
       });
-      cache?.invalidateAll();
       return {
         content: [
           {
@@ -859,7 +881,6 @@ export function registerAppOnlyTools(
         { isGhost, leaseState }
       );
       void keepAlive?.persistStateToStore().catch(() => {});
-      cache?.invalidateAll();
 
       return {
         content: [

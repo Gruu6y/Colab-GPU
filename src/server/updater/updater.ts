@@ -18,7 +18,7 @@ import type { PluginStore } from '../state/store.js';
 export const DEFAULT_UPDATE_REPO = 'Gruu6y/Colab-GPU';
 export const DEFAULT_GITHUB_API_BASE = 'https://api.github.com';
 export const DEFAULT_GITHUB_WEB_BASE = 'https://github.com';
-export const UPDATE_CHECK_TTL_MS = 30 * 60 * 1000;
+export const UPDATE_CHECK_TTL_MS = 6 * 60 * 60 * 1000;
 export const MAX_ARCHIVE_BYTES = 50 * 1024 * 1024;
 export const MAX_RELEASE_NOTES_CHARS = 8000;
 

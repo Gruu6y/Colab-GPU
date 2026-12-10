@@ -2180,3 +2180,496 @@ test('colab_release_card supports action="ready", legacy alias "release_to_ready
     fs.rmSync(tmpData, { recursive: true, force: true });
   }
 });
+
+test('Zero-outbound localOnly overlay, 3s cooldown overlay, and selective cache invalidation on local vs proxy mutations', async () => {
+  const { cacheMod, storeMod, appToolsMod } = await loadModules();
+  const { DashboardCache } = cacheMod;
+  const { PluginStore } = storeMod;
+  const { registerAppOnlyTools } = appToolsMod;
+
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-local-overlay-'));
+  let resourceHits = 0;
+  let kernelHits = 0;
+  const runtimeSrv = http.createServer((req, res) => {
+    if (req.url === '/api/colab/resources') {
+      resourceHits += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          gpus: [
+            {
+              name: 'NVIDIA L4',
+              memoryUsedBytes: 12 * 1024 ** 3,
+              memoryTotalBytes: 24 * 1024 ** 3,
+              gpuUtilization: 0,
+            },
+          ],
+          memory: { totalBytes: 53 * 1024 ** 3, freeBytes: 40 * 1024 ** 3 },
+          disks: [{ filesystem: { totalBytes: 112 * 1024 ** 3, usedBytes: 25 * 1024 ** 3 } }],
+        })
+      );
+      return;
+    }
+    if (req.url === '/api/kernels') {
+      kernelHits += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([{ execution_state: 'idle', last_activity: '2026-12-10T10:00:00.000Z' }]));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => runtimeSrv.listen(0, '127.0.0.1', resolve));
+  const runtimeBaseUrl = `http://127.0.0.1:${runtimeSrv.address().port}`;
+
+  try {
+    const store = new PluginStore(tmpData);
+    await store.ensureInitialized();
+    await store.updateConfig({
+      proxyEnabled: false,
+      proxyUrl: '',
+      proxyPool: [],
+      proxyPoolStrategy: 'per_account',
+      idleAlertMinutes: 15,
+      defaultKeepAlive: true,
+    });
+
+    await store.saveAccount(
+      {
+        id: 'acct-local',
+        label: 'Initial Label',
+        email: 'local@example.com',
+        note: 'initial-note',
+        tierTag: 'Pro',
+        autoMountDrive: false,
+        source: 'oauth',
+        createdAt: '2026-12-10T00:00:00.000Z',
+      },
+      { refreshToken: 'rt-local', clientId: 'cid', clientSecret: 'csec' }
+    );
+    await store.saveAccount(
+      {
+        id: 'acct-secondary',
+        label: 'Secondary',
+        email: 'secondary@example.com',
+        note: '',
+        source: 'oauth',
+        createdAt: '2026-12-10T00:01:00.000Z',
+      },
+      { refreshToken: 'rt-sec', clientId: 'cid', clientSecret: 'csec' }
+    );
+
+    await store.claimCard('ep-local-1', 'owner-initial', 'note-initial', {
+      accountId: 'acct-local',
+      sessionName: 'sess-local-1',
+      accelerator: 'L4',
+      machineShape: 'Standard',
+    });
+
+    let ccuCalls = 0;
+    let listCalls = 0;
+    const mockAuth = { invalidateToken() {} };
+    const mockApi = {
+      async getCcuInfo(accountId) {
+        ccuCalls += 1;
+        return {
+          currentBalance: accountId === 'acct-local' ? 512.5 : 200,
+          consumptionRateHourly: accountId === 'acct-local' ? 2.33 : 0,
+          assignmentsCount: accountId === 'acct-local' ? 1 : 0,
+          eligibleGpus: ['L4', 'A100'],
+        };
+      },
+      async listAssignments(accountId) {
+        listCalls += 1;
+        if (accountId === 'acct-local') {
+          return [
+            {
+              endpoint: 'ep-local-1',
+              accelerator: 'L4',
+              shape: 0,
+              runtimeProxyInfo: { url: runtimeBaseUrl, token: 'tok-local', tokenExpiresInSeconds: 3600 },
+            },
+          ];
+        }
+        return [];
+      },
+    };
+
+    const keepAliveState = new Map([
+      [
+        'ep-local-1',
+        {
+          enabled: true,
+          leaseKeepAlive: undefined,
+          lastHeartbeatAt: '2026-12-10T11:59:30.000Z',
+          lastHeartbeatSecAgo: 30,
+          lastError: null,
+          consecutiveFailures: 0,
+          lastKernelPingAt: '2026-12-10T11:58:00.000Z',
+          kernelActionReason: 'vram_active',
+          kernelPausedIdle: false,
+          daemonActive: true,
+          daemonPid: 4242,
+        },
+      ],
+    ]);
+    const mockKeepAlive = {
+      applyConfig(cfg) {
+        for (const st of keepAliveState.values()) {
+          if (typeof cfg.defaultKeepAlive === 'boolean' && typeof st.leaseKeepAlive !== 'boolean') {
+            st.enabled = cfg.defaultKeepAlive;
+          }
+        }
+      },
+      setEndpointEnabled(endpoint, _accountId, enabled) {
+        const cur = keepAliveState.get(endpoint) || {
+          enabled,
+          leaseKeepAlive: enabled,
+          lastHeartbeatAt: null,
+          lastHeartbeatSecAgo: null,
+          lastError: null,
+          consecutiveFailures: 0,
+        };
+        keepAliveState.set(endpoint, { ...cur, enabled, leaseKeepAlive: enabled });
+      },
+      async onLeaseUpdated(info) {
+        const cur = keepAliveState.get(info.endpoint);
+        if (cur && typeof info.leaseKeepAlive === 'boolean') {
+          cur.leaseKeepAlive = info.leaseKeepAlive;
+          cur.enabled = info.leaseKeepAlive;
+        }
+      },
+      async persistStateToStore() {},
+      syncAccountRuntimes() {},
+      untrackAccount() {},
+      untrackEndpoint() {},
+      getStatus(endpoint) {
+        return keepAliveState.get(endpoint) ?? null;
+      },
+    };
+
+    let fakeNow = Date.parse('2026-12-10T12:00:00.000Z');
+    const cache = new DashboardCache(() => fakeNow);
+
+    const tools = new Map();
+    const mockServer = {
+      registerTool(name, cfg, handler) {
+        tools.set(name, { cfg, handler });
+      },
+    };
+    registerAppOnlyTools(
+      mockServer,
+      'ui://agy-colab/panel.html',
+      store,
+      mockAuth,
+      mockApi,
+      cache,
+      undefined,
+      'build-local-test',
+      undefined,
+      mockKeepAlive
+    );
+
+    const getDashTool = tools.get('app_get_dashboard');
+    assert.ok(getDashTool, 'app_get_dashboard must be registered');
+    assert.deepEqual(getDashTool.cfg._meta?.ui?.visibility, ['app'], 'app_get_dashboard must stay app-only');
+    assert.equal(getDashTool.cfg.inputSchema.localOnly.safeParse(undefined).success, true);
+    assert.equal(getDashTool.cfg.inputSchema.localOnly.safeParse(true).success, true);
+    assert.equal(getDashTool.cfg.inputSchema.background.safeParse(undefined).success, true);
+    assert.equal(getDashTool.cfg.inputSchema.background.safeParse(true).success, true);
+
+    // 1. Cold-start app_get_dashboard({ localOnly: true }) gracefully falls back to live fetch
+    const coldRes = await getDashTool.handler({ localOnly: true });
+    assert.equal(ccuCalls, 2, 'cold start localOnly must fall back to live fetch for both accounts');
+    assert.equal(listCalls, 2);
+    assert.equal(resourceHits, 1);
+    assert.equal(kernelHits, 1);
+    assert.equal(coldRes.structuredContent.accounts.length, 2);
+    assert.equal(coldRes.structuredContent.runtimes[0].idleMinutes, 0);
+
+    // Advance 18 minutes and do one live fetch so ep-local-1 enters sustained vram_resident idle (18m >= 15m)
+    fakeNow += 18 * 60_000;
+    const liveIdleRes = await tools.get('app_refresh_dashboard').handler({});
+    assert.equal(liveIdleRes.structuredContent.runtimes[0].idleMinutes, 18);
+    assert.equal(liveIdleRes.structuredContent.runtimes[0].idleReason, 'vram_resident');
+    assert.equal(liveIdleRes.structuredContent.totals.idleBurnCount, 1);
+    assert.equal(liveIdleRes.structuredContent.alerts.some((a) => a.code === 'IDLE_BURN'), true);
+
+    const ccuBaseline = ccuCalls;
+    const listBaseline = listCalls;
+    const resBaseline = resourceHits;
+    const kernBaseline = kernelHits;
+
+    // Advance past 3s cooldown (60s) so only localOnly avoids remote fetches
+    fakeNow += 60_000;
+
+    // 2. Local-only mutations must NOT invalidate remote cache and must appear via localOnly: true with ZERO API calls
+    await tools.get('app_account_update').handler({
+      accountId: 'acct-local',
+      label: 'Renamed Pro+',
+      note: 'updated-local-note',
+      tierTag: 'Pro+',
+      autoMountDrive: true,
+    });
+    await tools.get('app_add_balance_batch').handler({
+      accountId: 'acct-local',
+      amountCu: 250,
+    });
+    await tools.get('app_snooze_idle').handler({
+      endpoint: 'ep-local-1',
+      snoozeMinutes: 60,
+    });
+    await tools.get('app_set_keepalive').handler({
+      endpoint: 'ep-local-1',
+      enabled: false,
+      accountId: 'acct-local',
+    });
+    await tools.get('app_update_lease').handler({
+      endpoint: 'ep-local-1',
+      owner: 'owner-updated',
+      note: 'lease-note-updated',
+    });
+    await tools.get('app_set_config').handler({
+      pollIntervalSec: 45,
+      idleAlertMinutes: 25,
+      raceNotifySound: false,
+    });
+
+    const localSnap = (await getDashTool.handler({ localOnly: true })).structuredContent;
+    assert.equal(ccuCalls, ccuBaseline, 'localOnly must make ZERO getCcuInfo calls');
+    assert.equal(listCalls, listBaseline, 'localOnly must make ZERO listAssignments calls');
+    assert.equal(resourceHits, resBaseline, 'localOnly must make ZERO /api/colab/resources calls');
+    assert.equal(kernelHits, kernBaseline, 'localOnly must make ZERO /api/kernels calls');
+
+    const localAcct = localSnap.accounts.find((a) => a.id === 'acct-local');
+    assert.equal(localAcct.label, 'Renamed Pro+');
+    assert.equal(localAcct.note, 'updated-local-note');
+    assert.equal(localAcct.tierTag, 'Pro+');
+    assert.equal(localAcct.autoMountDrive, true);
+    assert.equal(localAcct.ccu.currentBalance, 512.5, 'cached remote CCU must be preserved');
+    assert.ok(localAcct.expiringBatch, 'fresh balance batch must appear on localOnly overlay');
+    assert.equal(localAcct.expiringBatch.remainingCu, 250);
+
+    const localRt = localSnap.runtimes[0];
+    assert.equal(localRt.accountLabel, 'Renamed Pro+');
+    assert.equal(localRt.owner, 'owner-updated');
+    assert.equal(localRt.ownerNote, 'lease-note-updated');
+    assert.equal(localRt.keepAliveEnabled, false);
+    assert.equal(localRt.daemonActive, true);
+    assert.equal(localRt.daemonPid, 4242);
+    assert.equal(localRt.kernelActionReason, 'vram_active');
+    assert.ok(localRt.snoozeUntil, 'snoozeUntil must reflect app_snooze_idle');
+    assert.equal(localRt.keepConfirmed, true);
+    assert.equal(localRt.idleThresholdMinutes, 25, 'idle threshold must recalculate from fresh config.idleAlertMinutes');
+    assert.equal(localRt.idleReason, null, '19m < 25m threshold must clear idleReason on localOnly overlay');
+    assert.equal(localSnap.totals.idleBurnCount, 0);
+    assert.equal(localSnap.alerts.some((a) => a.code === 'IDLE_BURN'), false);
+    assert.equal(localSnap.config.pollIntervalSec, 45);
+    assert.equal(localSnap.config.idleAlertMinutes, 25);
+    assert.equal(localSnap.config.raceNotifySound, false);
+
+    // Lower idleAlertMinutes back to 10 (19m >= 10m) and clear snooze -> IDLE_BURN alert immediately returns with ZERO API calls
+    await tools.get('app_set_config').handler({ idleAlertMinutes: 10 });
+    await tools.get('app_snooze_idle').handler({ endpoint: 'ep-local-1', snoozeMinutes: 0 });
+    const wokenSnap = (await getDashTool.handler({ localOnly: true })).structuredContent;
+    assert.equal(ccuCalls, ccuBaseline);
+    assert.equal(listCalls, listBaseline);
+    assert.equal(wokenSnap.runtimes[0].keepConfirmed, false);
+    assert.equal(wokenSnap.runtimes[0].idleReason, 'vram_resident');
+    assert.equal(wokenSnap.totals.idleBurnCount, 1);
+    assert.equal(wokenSnap.alerts.some((a) => a.code === 'IDLE_BURN'), true);
+
+    // app_update_lease({ state: 'ready' }) must NOT wipe cache and must immediately flip runtime to ready on localOnly
+    await tools.get('app_update_lease').handler({
+      endpoint: 'ep-local-1',
+      owner: '',
+      state: 'ready',
+      accountId: 'acct-local',
+    });
+    const readySnap = (await getDashTool.handler({ localOnly: true })).structuredContent;
+    assert.equal(ccuCalls, ccuBaseline);
+    assert.equal(listCalls, listBaseline);
+    assert.equal(readySnap.runtimes[0].leaseState, 'ready');
+    assert.equal(readySnap.totals.readyCount, 1);
+    assert.equal(readySnap.totals.idleBurnCount, 0);
+
+    // External account freeze & removal reflected on localOnly with ZERO API calls
+    await store.setAccountFrozen('acct-secondary', true);
+    const frozenOverlay = (await getDashTool.handler({ localOnly: true })).structuredContent;
+    const secView = frozenOverlay.accounts.find((a) => a.id === 'acct-secondary');
+    assert.equal(secView.frozen, true);
+    assert.equal(secView.syncState, 'frozen');
+    assert.equal(secView.status, 'ok');
+    assert.equal(secView.ccu, null);
+    assert.equal(frozenOverlay.syncSummary.frozenCount, 1);
+    assert.equal(ccuCalls, ccuBaseline);
+
+    await store.removeAccount('acct-secondary');
+    const removedOverlay = (await getDashTool.handler({ localOnly: true })).structuredContent;
+    assert.equal(removedOverlay.accounts.length, 1);
+    assert.equal(ccuCalls, ccuBaseline);
+
+    // 3. 3-second cooldown reuse path ALSO applies full local overlay immediately
+    await tools.get('app_refresh_dashboard').handler({});
+    const ccuAfterRefresh = ccuCalls;
+    const listAfterRefresh = listCalls;
+    fakeNow += 500; // within 3s MIN_COOLDOWN_MS
+    await tools.get('app_account_update').handler({
+      accountId: 'acct-local',
+      note: 'within-3s-cooldown-note',
+    });
+    const cooldownSnap = (await getDashTool.handler({})).structuredContent;
+    assert.equal(ccuCalls, ccuAfterRefresh, 'normal poll within 3s cooldown must reuse cache');
+    assert.equal(listCalls, listAfterRefresh);
+    assert.equal(
+      cooldownSnap.accounts[0].note,
+      'within-3s-cooldown-note',
+      '3s cooldown reuse path must overlay fresh local account note'
+    );
+
+    // 4. Proxy routing change in app_set_config MUST invalidate remote cache
+    await tools.get('app_set_config').handler({
+      proxyEnabled: true,
+      proxyUrl: 'http://127.0.0.1:7890',
+    });
+    assert.equal(cache.getLastCompleted(), null, 'proxy config change must invalidate cached dashboard snapshot');
+    const afterProxyChangeSnap = (await getDashTool.handler({})).structuredContent;
+    assert.equal(ccuCalls, ccuAfterRefresh + 1, 'poll after proxy config change must re-fetch remote CCU');
+    assert.equal(listCalls, listAfterRefresh + 1);
+    assert.equal(afterProxyChangeSnap.config.proxyEnabled, true);
+  } finally {
+    await new Promise((resolve) => runtimeSrv.close(resolve));
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});
+
+test('Idle 0-GPU account getCcuInfo 5-minute TTL cache skips CCU on idle polls, refreshes on GPU appearance, TTL expiry, and force=true', async () => {
+  const { cacheMod, storeMod, dashboardMod } = await loadModules();
+  const { DashboardCache, IDLE_ACCOUNT_CCU_CACHE_MS } = cacheMod;
+  const { PluginStore } = storeMod;
+  const { buildLiveDashboard } = dashboardMod;
+
+  assert.equal(IDLE_ACCOUNT_CCU_CACHE_MS, 5 * 60 * 1000);
+
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-idle-ccu-ttl-'));
+  try {
+    const store = new PluginStore(tmpData);
+    await store.ensureInitialized();
+    await store.updateConfig({ proxyEnabled: false, proxyUrl: '', proxyPool: [] });
+
+    await store.saveAccount(
+      {
+        id: 'acct-idle',
+        label: 'Idle Acct',
+        email: 'idle@example.com',
+        source: 'oauth',
+        createdAt: '2026-12-10T00:00:00.000Z',
+      },
+      { refreshToken: 'rt-idle', clientId: 'cid', clientSecret: 'csec' }
+    );
+    await store.saveAccount(
+      {
+        id: 'acct-active',
+        label: 'Active Acct',
+        email: 'active@example.com',
+        source: 'oauth',
+        createdAt: '2026-12-10T00:01:00.000Z',
+      },
+      { refreshToken: 'rt-active', clientId: 'cid', clientSecret: 'csec' }
+    );
+
+    const calls = { ccu: { 'acct-idle': 0, 'acct-active': 0 }, list: { 'acct-idle': 0, 'acct-active': 0 } };
+    let idleHasGpu = false;
+    let idleBalance = 350;
+
+    const mockApi = {
+      async getCcuInfo(accountId) {
+        calls.ccu[accountId] += 1;
+        if (accountId === 'acct-idle') {
+          return {
+            currentBalance: idleBalance,
+            consumptionRateHourly: idleHasGpu ? 2.33 : 0,
+            assignmentsCount: idleHasGpu ? 1 : 0,
+            eligibleGpus: ['L4'],
+          };
+        }
+        return {
+          currentBalance: 700,
+          consumptionRateHourly: 11.2,
+          assignmentsCount: 1,
+          eligibleGpus: ['G4'],
+        };
+      },
+      async listAssignments(accountId) {
+        calls.list[accountId] += 1;
+        if (accountId === 'acct-idle') {
+          return idleHasGpu
+            ? [{ endpoint: 'ep-new-idle', accelerator: 'L4', shape: 0, runtimeProxyInfo: { url: '', token: '', tokenExpiresInSeconds: 3600 } }]
+            : [];
+        }
+        return [{ endpoint: 'ep-busy', accelerator: 'G4', shape: 0, runtimeProxyInfo: { url: '', token: '', tokenExpiresInSeconds: 3600 } }];
+      },
+    };
+
+    let fakeNow = Date.parse('2026-12-10T14:00:00.000Z');
+    const cache = new DashboardCache(() => fakeNow);
+
+    // 1. Initial sync (t = 0): both accounts fetch getCcuInfo + listAssignments
+    const s1 = await buildLiveDashboard(store, {}, mockApi, cache, undefined, { force: false });
+    assert.equal(calls.ccu['acct-idle'], 1);
+    assert.equal(calls.list['acct-idle'], 1);
+    assert.equal(calls.ccu['acct-active'], 1);
+    assert.equal(calls.list['acct-active'], 1);
+    assert.equal(s1.accounts.find((a) => a.id === 'acct-idle')?.ccu?.currentBalance, 350);
+
+    // 2. Non-forced sync at t = 30s (< 5m TTL): idle 0-GPU account skips getCcuInfo while active account fetches both
+    fakeNow += 30_000;
+    const s2 = await buildLiveDashboard(store, {}, mockApi, cache, undefined, { force: false });
+    assert.equal(calls.list['acct-idle'], 2);
+    assert.equal(calls.ccu['acct-idle'], 1, 'idle 0-GPU account must skip getCcuInfo within 5m TTL');
+    assert.equal(calls.list['acct-active'], 2);
+    assert.equal(calls.ccu['acct-active'], 2, 'active GPU account must still fetch fresh getCcuInfo');
+    assert.equal(s2.accounts.find((a) => a.id === 'acct-idle')?.syncState, 'fresh');
+    assert.equal(s2.accounts.find((a) => a.id === 'acct-idle')?.ccu?.currentBalance, 350);
+
+    // 3. Still within 5m TTL at t = 4m 30s: still skips getCcuInfo (reusing cache must not reset TTL clock)
+    fakeNow += 4 * 60_000;
+    await buildLiveDashboard(store, {}, mockApi, cache, undefined, { force: false });
+    assert.equal(calls.list['acct-idle'], 3);
+    assert.equal(calls.ccu['acct-idle'], 1);
+
+    // 4. Past 5m TTL at t = 5m 05s: fetches fresh getCcuInfo automatically
+    fakeNow += 35_000;
+    idleBalance = 345;
+    const s4 = await buildLiveDashboard(store, {}, mockApi, cache, undefined, { force: false });
+    assert.equal(calls.list['acct-idle'], 4);
+    assert.equal(calls.ccu['acct-idle'], 2, 'idle account must refresh getCcuInfo once 5m TTL expires');
+    assert.equal(s4.accounts.find((a) => a.id === 'acct-idle')?.ccu?.currentBalance, 345);
+
+    // 5. Within fresh 5m TTL (t = 5m 35s), a GPU suddenly appears on acct-idle -> immediately calls getCcuInfo!
+    fakeNow += 30_000;
+    idleHasGpu = true;
+    idleBalance = 342.5;
+    const s5 = await buildLiveDashboard(store, {}, mockApi, cache, undefined, { force: false });
+    assert.equal(calls.list['acct-idle'], 5);
+    assert.equal(calls.ccu['acct-idle'], 3, 'newly appeared GPU must trigger immediate getCcuInfo fetch');
+    assert.equal(s5.accounts.find((a) => a.id === 'acct-idle')?.ccu?.currentBalance, 342.5);
+    assert.equal(s5.accounts.find((a) => a.id === 'acct-idle')?.activeGpuCount, 1);
+
+    // 6. GPU stops -> sync back to 0-GPU idle baseline, then force=true within 5m TTL MUST still fetch getCcuInfo
+    fakeNow += 30_000;
+    idleHasGpu = false;
+    await buildLiveDashboard(store, {}, mockApi, cache, undefined, { force: false });
+    assert.equal(calls.ccu['acct-idle'], 4, 'first sync after GPU stops fetches both because previous count > 0');
+
+    fakeNow += 30_000;
+    await buildLiveDashboard(store, {}, mockApi, cache, undefined, { force: false });
+    assert.equal(calls.ccu['acct-idle'], 4, 'subsequent idle sync within 5m TTL skips getCcuInfo again');
+
+    fakeNow += 30_000;
+    await buildLiveDashboard(store, {}, mockApi, cache, undefined, { force: true });
+    assert.equal(calls.ccu['acct-idle'], 5, 'force=true must always fetch getCcuInfo even for idle 0-GPU accounts');
+  } finally {
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});

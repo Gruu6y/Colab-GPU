@@ -285,9 +285,11 @@ test('MCP stdio exposes colab_task_* tools and reflects live updates in app_get_
       assert.ok(byName[name], `${name} must be registered`);
       assert.equal(byName[name]._meta?.ui?.visibility, undefined, `${name} must be model-visible`);
     }
-    // app_get_dashboard schema must remain empty {}
+    // app_get_dashboard schema only exposes optional localOnly/background flags (never demo, no required fields)
     const dashProps = byName.app_get_dashboard?.inputSchema?.properties || {};
-    assert.deepEqual(Object.keys(dashProps), []);
+    assert.deepEqual(Object.keys(dashProps), ['localOnly', 'background']);
+    assert.deepEqual(byName.app_get_dashboard?.inputSchema?.required || [], []);
+    assert.equal('demo' in dashProps, false);
 
     // colab_task_create MUST require estimatedMinutes in its JSON schema
     const createReq = byName.colab_task_create?.inputSchema?.required || [];
