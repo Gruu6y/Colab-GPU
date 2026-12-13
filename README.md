@@ -62,7 +62,7 @@
 | **⚡ Concurrent GPU Racer** | Parallel multi-account, multi-spec grabbing (`G4 96G > H100 > A100 80G > 40G > L4 > T4`), server-side `waitSec` long-polling + `autoClaim`, 120s auto-renewed owner reservations, and `maxAccounts` isolation. |
 | **🖥️ Native Exec & Google Drive** | Direct Jupyter WebSocket/HTTP execution (`colab_exec`, `colab_exec_logs`, `colab_files`, `colab_kernel`) + zero-token `colab-run.mjs` CLI, plus native `/content/drive` mounting (`colab_mount_drive`, per-account silent auto-mount, `login_hint` safety). |
 | **🤗 Zero-Leak Model Hub** | Dedicated **`🤗 Model Hub`** tab storing multiple named HuggingFace tokens in `hub-secrets.json` (`0600`) with online `whoami-v2` verification, `hf_transfer`, silent runtime injection, and full secret scrubbing. |
-| **🛡️ Persistent Daemon & Watchdog** | Detached `colab-run keepalive --daemon` keeps TFE heartbeats & `proxyToken` renewals alive after IDE/MCP close, paired with idle-guarded companion kernel pulses, Ghost GPU radar, compact RAM/Disk bars, and persistent Snooze. |
+| **🛡️ Persistent Daemon, Watchdog & Idle-Quiet Refresh** | Detached `colab-run keepalive --daemon` keeps TFE heartbeats & `proxyToken` renewals alive after IDE/MCP close, paired with idle-guarded companion kernel pulses (`paused_idle` 5m backoff), Ghost GPU radar, persistent Snooze, and idle-quiet polling (5m UI idle-sleep, empty-pool quiet mode, `localOnly` overlays, 5m idle CCU TTL, 6h updater cache). |
 | **🌐 Multi-Exit Proxy & Auth** | `direct` / `single` / multi-node `pool` (`per_account`, `fastest`, `round_robin`) with exponential circuit breaker & credential redaction, isolated PKCE OAuth, in-place credential **Freeze / Unfreeze**, safe delete, and 90-day FIFO CU ledger. |
 | **[📋 Multi-Card Leases & Auto-ETA](#task-pool)** | Cross-process OS `file-lock`, atomic `1..4` GPU sharding, zero-token `task-ping.mjs` updates, and local **0-LLM-token Auto-ETA** calibrated from `tqdm` / Keras / `AGY_PROGRESS` logs, step durations, progress rate, and per-agent history. |
 
@@ -113,10 +113,11 @@ Instead of leaving multi-hour Colab jobs running blind in a terminal—or burnin
 - **App-Only UI (`app_*`, 33 tools, `visibility: ['app']`)**: Hidden from LLM context via `visibility: ['app']` on MCP-App hosts and capability-negotiated pre-connect disabling on standard MCP hosts — covers OAuth, credential freeze/delete, proxy pool probes, balance batches, keep-alive toggles, Drive OAuth UI, `🤗 Model Hub` vault (`app_hub_*`), and SHA-256 verified self-updates (`app_check_update` / `app_apply_update`).
 
 <details>
-<summary><strong>Technical Deep Dive (Concurrency, Daemon Keep-Alive, Auto-ETA, Security)</strong></summary>
+<summary><strong>Technical Deep Dive (Concurrency, Daemon Keep-Alive, Idle-Quiet Refresh, Auto-ETA, Security)</strong></summary>
 
 - **Cross-Process State Safety**: `leases`, `tasks`, `config`, `accounts`, `ledger`, `race-state`, `runtime-sessions`, `keepalive-state`, and `hub-secrets` serialize through domain-locked async mutexes + OS file locks (`src/server/state/file-lock.ts`).
-- **Persistent Keep-Alive Daemon (`keepalive-daemon.ts`)**: Auto-spawns a singleton detached `colab-run keepalive --daemon` worker when eligible runtimes exist; deduplicates pings with in-process `KeepAliveManager`, refreshes expiring `proxyToken`s (~15m before expiry), sends 3-minute idle-guarded companion `shell`-kernel pulses (auto-pausing after 3 idle probes), stops cleanly before self-updates, and auto-exits when 0 runtimes remain.
+- **Persistent Keep-Alive Daemon (`keepalive-daemon.ts`, `keepalive.ts`)**: Auto-spawns a singleton detached `colab-run keepalive --daemon` worker when eligible runtimes exist; deduplicates pings with in-process `KeepAliveManager`, refreshes expiring `proxyToken`s (~15m before expiry), sends 3-minute idle-guarded companion `shell`-kernel pulses (auto-pausing after 3 idle probes with `paused_idle` 5-minute recheck backoff and zero cooldown telemetry GETs), scopes `5m` daemon assignment sync to active/leased/tracked accounts, stops cleanly before self-updates, and auto-exits when 0 runtimes remain.
+- **Idle-Quiet Outbound Refresh (`#31`, `idle-policy.ts`, `dashboard-cache.ts`, `loopback-server.ts`, `updater.ts`)**: Pauses UI polling after 5 minutes of inactivity (`idle_sleep`) or when the GPU/task pool is empty (`idle_empty`) with staleness-gated wake sync (`15s` active / `60s` empty-pool focus), uses `localOnly` dashboard overlays to avoid redundant upstream Colab calls on local UI mutations, caches zero-assignment account CCU for 5 minutes (`IDLE_ACCOUNT_CCU_CACHE_MS`, mutation-epoch guarded), excludes passive background polls from resetting `127.0.0.1` loopback idle shutdown timers, and caches GitHub release checks for `6h`.
 - **Zero-Token Automatic ETA (`task-eta.ts`, `progress-signal.ts`)**: Recomputed locally inside the `tasks` lock with priority `tqdm`/`log` (`AGY_PROGRESS`) → finished `steps` calibration → smoothed `progress` rate → per-agent `history` median (`eta-calibration.json`); explicit Agent revisions win until fresh evidence arrives.
 - **Native Drive & Data-Plane Exec (`runtime-exec.ts`, `api.ts`)**: Dual-kernel isolation (`kernelId` Python + `shellKernelId` companion bash), detached `/tmp/agy_jobs/<jobId>/`, automatic `401`/`403` token refresh retry, and Colab `credentials-propagation` + `dfs_ephemeral` WebSocket interception with `login_hint` multi-account protection.
 - **Security Invariants**: Zero `innerHTML` in `src/ui/`, strict HTTPS GitHub allowlist + `SHA256SUMS.txt` + Zip-Slip/symlink guards in the self-updater, and `scrubSecretsFromText` / `maskProxyUrl` across all MCP and CLI outputs.
@@ -200,6 +201,7 @@ Zero code changes are required — after installing the canonical bundle (`node 
 
 The bundled [`skills/colab-agent-workflow/SKILL.md`](./skills/colab-agent-workflow/SKILL.md) enforces a zero-waste protocol:
 
+0. **Pre-Flight Version Alignment & Incremental Iteration (`#32`)**: Read the SSOT-locked installed `agy-colab` version directly from `SKILL.md` (zero server/`colab_status` plumbing; plugin updates remain strictly manual user actions) and check it against the workspace's `# agy-colab-workflow: v1.3.6` baseline stamp & Version Capability Evolution Matrix — strictly preserving the user's established tech stack and confirming minimal incremental workflow upgrades before iterating.
 1. **Inspect & Claim**: Call `colab_status` → claim matching `[READY]` cards directly via `colab_claim_card` (`1..4` cards in one atomic call).
 2. **Long-Poll Race (If Needed)**: Confirm GPU specs, CU cost, and Drive needs with the user in one turn → `colab_race_start` (`owner`, `userConfirmed: true`, `waitSec: 45`, `autoClaim: true`). No timer/sleep polling.
 3. **Register & Execute**: Create a Task Pool card (`colab_task_create` with positive ETA) → run Python/shell/files via `colab_exec` / `colab_files` / `colab_mount_drive` or zero-token `dist/colab-run.mjs` (`exec`, `logs --follow --task-id`, `upload --tar`, `hf-pull`, `drive-mount`, `keepalive`).
@@ -223,11 +225,11 @@ The bundled [`skills/colab-agent-workflow/SKILL.md`](./skills/colab-agent-workfl
 <summary><strong>CLI Commands &amp; Repository Layout</strong></summary>
 
 ```bash
-npm run version:check    # Verify single SemVer SSOT across manifests, code & docs
+npm run version:check    # Verify single SemVer SSOT across manifests, code, SKILL.md & docs
 npm run typecheck        # Typecheck React UI & MCP Server
 npm run build            # Build dist/ui/index.html, server.mjs, task-ping.mjs & colab-run.mjs
 npm run test:gates       # Run architecture, XSS/secret hygiene, zero-demo & asset gates
-npm test                 # Run all 17 unit & MCP stdio integration test suites
+npm test                 # Run all 18 unit & MCP stdio integration test suites
 npm run install:plugin   # Deploy to ~/.gemini/config/plugins/agy-colab (-- --copy-deps)
 npm run update:plugin    # Check/apply SHA-256 verified GitHub Release updates (-- --check)
 npm run package:release  # Build portable .zip / .tar.gz bundles + SHA256SUMS.txt
@@ -253,7 +255,7 @@ Colab-GPU/
 │   │   ├── updater/                      # SHA-256 verified GitHub Release updater
 │   │   └── tools/                        # agent-tools.ts (18 colab_*), app-tools.ts (33 app_*), dashboard.ts
 │   └── ui/                               # React 19 single-file MCP App console
-└── tests/                                # 17 domain & architectural gate suites (node:test)
+└── tests/                                # 18 domain & architectural gate suites (node:test)
 ```
 
 </details>
