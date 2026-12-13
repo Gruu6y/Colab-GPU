@@ -5,6 +5,30 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 本项目遵循语义化版本（SemVer）规范，记录各正式版本的新增功能、架构变更、安全加固与缺陷修复。
 
+## [1.3.6] - 2026-12-13
+
+### English Summary
+
+#### Added & Changed
+- **SSOT-Locked Workflow Version Alignment & Incremental Stack Iteration (`#32`)**:
+  - **Zero-Plumbing Version Alignment (`skills/colab-agent-workflow/SKILL.md`, `scripts/check-version.mjs`, `AGENTS.md`, `tests/gates.test.mjs`)**: Preserved the user-manual update model with zero server or `colab_status` plumbing changes; `npm run version:check` now enforces exact SemVer SSOT parity across `SKILL.md`'s version header and `# agy-colab-workflow: v<version>` baseline stamp alongside manifests, runtime code, and docs.
+  - **Version Capability Evolution Matrix & Confirm-First Stack Preservation (`skills/colab-agent-workflow/SKILL.md`)**: Documented the cross-version capability evolution matrix and codified confirm-first, minimal incremental workflow iteration that strictly preserves existing user project tech stacks.
+- **Idle-Quiet Production Outbound Refresh Optimization (`#31`)**:
+  - **UI Idle-Sleep & Empty-Pool Quiet Polling (`src/ui/lib/idle-policy.ts`, `src/ui/App.tsx`, `src/ui/components/StatusBeacon.tsx`, `src/ui/lib/mcp-client.ts`)**: Added 5-minute user-inactivity `idle_sleep`, empty-pool quiet polling (`idle_empty`), `localOnly` refresh flows, staleness-gated wake sync (`15s` active / `60s` empty-pool focus), and poll-pause status indicators, backed by `tests/ui-idle-policy.test.mjs`.
+  - **`localOnly` Dashboard Overlay & Idle CCU TTL (`src/server/tools/dashboard.ts`, `src/server/state/dashboard-cache.ts`, `src/server/tools/app-tools.ts`)**: Added `localOnly` snapshot overlays to avoid redundant upstream Colab calls on local UI mutations and a mutation-epoch-guarded 5-minute `IDLE_ACCOUNT_CCU_CACHE_MS` reuse window for zero-assignment accounts.
+  - **Keep-Alive Backoff, Loopback Idle Hygiene & 6h Updater Cache (`src/server/colab/keepalive.ts`, `src/server/colab/keepalive-daemon.ts`, `src/server/ui/loopback-server.ts`, `src/server/updater/updater.ts`)**: Eliminated cooldown telemetry GETs, added 5-minute `paused_idle` companion kernel recheck backoff, scoped daemon assignment sync (`5m`) to active/leased/tracked accounts, excluded passive background polls from resetting loopback idle shutdown timers, and extended GitHub release check cache TTL from `30m` to `6h`.
+
+### 中文摘要
+
+#### 新增与优化
+- **SSOT 锁定的工作流版本对齐与渐进式技术栈迭代（`#32`）**：
+  - **零侵入版本对齐（`skills/colab-agent-workflow/SKILL.md`、`scripts/check-version.mjs`、`AGENTS.md`、`tests/gates.test.mjs`）**：保持用户手动更新模型且不改动服务端或 `colab_status` 管道；`npm run version:check` 现同步强校验 `SKILL.md` 版本头与 `# agy-colab-workflow: v<version>` 基线标记，确保与清单、代码及文档严格遵循单一版本源（SSOT）。
+  - **版本能力演进矩阵与“先确认、最小增量”迭代规范（`skills/colab-agent-workflow/SKILL.md`）**：新增跨版本能力演进矩阵，明确以最小增量迭代与严格保留用户既有技术栈为前提的确认优先协作约束。
+- **静默空闲出站刷新优化（`#31`）**：
+  - **UI 空闲休眠与空池静默轮询（`src/ui/lib/idle-policy.ts`、`App.tsx`、`StatusBeacon.tsx`、`mcp-client.ts`）**：新增 5 分钟无交互自动休眠（`idle_sleep`）、空卡池静默轮询（`idle_empty`）、`localOnly` 本地刷新流、按陈旧度门控的唤醒同步（活跃 `15s` / 空池聚焦 `60s`）及状态指示器，并补充 `tests/ui-idle-policy.test.mjs` 回归测试。
+  - **`localOnly` 仪表盘叠加与空闲 CCU 缓存（`dashboard.ts`、`dashboard-cache.ts`、`app-tools.ts`）**：本地变更采用 `localOnly` 快照叠加避免重复远端请求，并对零活跃卡账号启用受变更代际保护的 5 分钟空闲 CCU 复用窗口（`IDLE_ACCOUNT_CCU_CACHE_MS`）。
+  - **保活退避、本机控制台空闲收敛与 6 小时更新缓存（`keepalive.ts`、`keepalive-daemon.ts`、`loopback-server.ts`、`updater.ts`）**：消除冷却期多余遥测 GET、为 `paused_idle` 伴生内核增加 5 分钟退避复检、将守护进程任务同步（`5m`）限定于有租约/任务/保活跟踪的账号、避免后台被动轮询重置 `127.0.0.1` 控制台空闲自动关闭计时，并将 GitHub 更新检查缓存 TTL 从 `30m` 延长至 `6h`。
+
 ## [1.3.5] - 2026-12-10
 
 ### English Summary
