@@ -1,9 +1,9 @@
 ---
 name: colab-agent-workflow
-description: "Use this skill whenever an Agent works with Google Colab GPUs via the agy-colab MCP plugin — checking CU balances and READY runtimes in minimal turns, racing GPUs with server-side long-polling (waitSec + autoClaim) instead of timer polling, updating the Colab Task Pool via event-driven transitions and the zero-token task-ping.mjs CLI (no 5-8m LLM heartbeats), relying on background proxyToken auto-renewal, and releasing GPUs cleanly when finished."
+description: "Use this skill whenever an Agent works with Google Colab GPUs via the agy-colab MCP plugin — aligning the installed agy-colab version against existing workspace Colab workflows/tech stacks for minimal incremental upgrades without silent rewrites, checking CU balances and READY runtimes in minimal turns, racing GPUs with server-side long-polling (waitSec + autoClaim) instead of timer polling, updating the Colab Task Pool via event-driven transitions and the zero-token task-ping.mjs CLI (no 5-8m LLM heartbeats), relying on background proxyToken auto-renewal, and releasing GPUs cleanly when finished."
 ---
 
-# Colab GPU Zero-Waste Agent Workflow (`agy-colab` v1.3.3+)
+# Colab GPU Zero-Waste Agent Workflow (`agy-colab` v1.3.5)
 
 Follow this protocol whenever using `agy-colab` MCP tools (`colab_*`). Every step is designed to minimize LLM turns and token waste while keeping CU accounting, Task Pool tracking, and multi-session isolation strict.
 
@@ -12,6 +12,25 @@ Follow this protocol whenever using `agy-colab` MCP tools (`colab_*`). Every ste
 - **Never use `schedule` / shell `sleep` loops to poll `colab_race_status`.** Use server-side long-polling (`waitSec: 45, autoClaim: true`).
 - **Never set 5–8 minute LLM timer heartbeats solely to call `colab_task_update`.** The idle-burn watchdog respects `estimatedFinishAt` automatically while the kernel is busy, and `task-ping.mjs` updates the Task Pool locally at **0 LLM tokens**.
 - Call `colab_task_update` only on real phase transitions, failures, or completion.
+
+## 0. Version Alignment & Incremental Workflow Iteration
+
+1. **Installed Version Source (Zero Server Plumbing / Manual User Updates Only)**:
+   - Plugin updates are strictly manual user actions notified in the Sidecar UI panel or executed via `update-plugin.mjs`. **Never** query remote GitHub releases or prompt the user to update `agy-colab`.
+   - The heading version above (`agy-colab` v1.3.5 — locked to `package.json` and `plugin.json` by `npm run version:check`, and shared via single-source links across Antigravity, Codex, and DeepSeek Harness) **is** the currently installed version. Fallback if needed: read `<pluginRoot>/plugin.json` beside `dist/colab-run.mjs`.
+2. **Check Existing Workspace Workflow Baseline**:
+   - When the user's workspace already contains Colab scripts, launchers, configs, or project instructions (e.g., training/eval scripts, `Makefile`, Colab sections in `AGENTS.md` / `CLAUDE.md`), check for the baseline stamp `# agy-colab-workflow: v<X.Y.Z>` (or `<!-- agy-colab-workflow: v<X.Y.Z> -->` in Markdown). If unstamped, classify the workspace against the Version Capability Evolution Matrix below.
+   - **Baseline == installed version** (and no legacy shims remain): run directly with zero migration chatter.
+   - **Installed version > baseline** (or legacy patterns are detected): **never** rebuild from scratch or silently rewrite user files. Preserve the established tech stack (framework versions, Python/Conda/uv environment, directory layout, dataset/checkpoint paths, entrypoints, and business logic). Briefly summarize what changed between the project baseline and the installed `agy-colab` version, propose minimal incremental glue/workflow upgrades, and **confirm with the user before editing**.
+   - Whenever creating or upgrading workspace Colab workflow files or docs, record the current baseline stamp `# agy-colab-workflow: v1.3.5` (or `<!-- agy-colab-workflow: v1.3.5 -->` in Markdown).
+3. **Version Capability Evolution Matrix**:
+
+| Workspace Baseline / Legacy Pattern | Upgraded `agy-colab` Capability |
+| --- | --- |
+| `< v1.3.2` — external `colab-cli` wrappers, plaintext `HF_TOKEN` exports or chat pastes | `v1.3.2+` — native `colab_exec` / `colab_exec_logs` / `colab_files` / `colab_kernel`, zero-token `dist/colab-run.mjs`, `0600` `🤗 Model Hub` `hfProfile` silent injection |
+| `< v1.3.3` — ad-hoc Drive mount workarounds | `v1.3.3+` — native `colab_mount_drive` & `colab-run.mjs drive-mount` with `login_hint` safety, per-account silent `autoDrive=ON` |
+| `< v1.3.4` — IDE-bound foreground keep-alive, timer-polled LLM ETA turns | `v1.3.4+` — detached `colab-run.mjs keepalive --daemon` + idle-guarded companion shell heartbeat, 4-tier 0-token `autoEta` via `logs --follow --task-id` / tqdm / Keras / `AGY_PROGRESS` |
+| `< v1.3.5` — single-harness custom glue, `<45s` assign retry wrappers, no headless UI entry | `v1.3.5+` — single-source `--harness codex\|dsh\|all`, capability-gated 18 `colab_*` tools, `127.0.0.1` Web Console via `colab_open_panel` / `colab-run.mjs ui`, 45s assign reconnect + desktop toast/chime |
 
 ## 1. Check Status & Claim Directly (1–2 Calls Max)
 
