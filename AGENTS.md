@@ -32,11 +32,12 @@ Read this document before modifying code or workflows in `Gruu6y/Colab-GPU`.
 - `package.json`
 - `package-lock.json` (`version` & `packages[""].version`)
 - `plugin.json`
-- `src/server/index.ts` (`McpServer` info)
+- `src/server/index.ts` (`resolveBootVersion` & `McpServer` info)
 - `src/ui/lib/mcp-client.ts` (`new App(...)`)
 - `CITATION.cff`
 - `CHANGELOG.md` (`## [<version>]`)
 - `README.md` & `docs/README.zh-CN.md` (`Version-<version>-` badge)
+- `skills/colab-agent-workflow/SKILL.md` (header & `# agy-colab-workflow: v<version>` baseline stamp)
 
 ## 3. Mandatory Pre-Commit Verification
 
