@@ -123,10 +123,12 @@ function isMainEntrypoint(): boolean {
 async function main(): Promise<void> {
   const store = new PluginStore();
   await store.ensureInitialized();
+  const initialAccounts = await store.listAccounts().catch(() => []);
+  globalProxyPool.setAffinityAccounts(initialAccounts.filter((a) => !a.frozen).map((a) => a.id));
   const auth = new AuthManager(store);
   const api = new ColabApiClient(store, auth);
   const cache = new DashboardCache();
-  const bootVersion = resolveBootVersion('1.3.6');
+  const bootVersion = resolveBootVersion('1.3.7');
   const colabRunScriptPath = path.join(__dirname, 'colab-run.mjs');
   const keepAlive = new KeepAliveManager(store, api, {
     ensureDaemonFn: async () => {
@@ -191,7 +193,7 @@ async function main(): Promise<void> {
   const server = new McpServer(
     {
       name: 'agy-colab',
-      version: '1.3.6',
+      version: '1.3.7',
     },
     {
       capabilities: {

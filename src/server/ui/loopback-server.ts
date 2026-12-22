@@ -399,6 +399,8 @@ export async function startLoopbackUiServer(
 ): Promise<LoopbackUiServerHandle> {
   const { store } = options;
   await store.ensureInitialized();
+  const initialAccounts = await store.listAccounts().catch(() => []);
+  globalProxyPool.setAffinityAccounts(initialAccounts.filter((a) => !a.frozen).map((a) => a.id));
 
   const requestedPort = options.port ?? 0;
   if (!Number.isInteger(requestedPort) || requestedPort < 0 || requestedPort > 65535) {

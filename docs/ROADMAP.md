@@ -1,6 +1,6 @@
 # Colab GPU Roadmap & Host Harness Matrix / 路线图与宿主兼容矩阵
 
-> **Current Release**: 🟢 **`v1.3.6` (Stable)** — Production multi-account Colab GPU racer with native runtime execution & Google Drive mount, Zero-Leak Model Hub, detached keep-alive daemon, 0-token Auto-ETA, universal multi-harness MCP support (`ui://` Sidecar + `127.0.0.1` Web Console), idle-quiet outbound refresh ([#31](https://github.com/Gruu6y/Colab-GPU/pull/31)), and SSOT-locked workflow version alignment ([#32](https://github.com/Gruu6y/Colab-GPU/pull/32)).
+> **Current Release**: 🟢 **`v1.3.7` (Stable)** — Production multi-account Colab GPU racer with anti-risk-control stepped backoff & collision-free 1-IP-per-account proxy affinity, native runtime execution & Google Drive mount, Zero-Leak Model Hub, detached keep-alive daemon, 0-token Auto-ETA, universal multi-harness MCP support (`ui://` Sidecar + `127.0.0.1` Web Console), idle-quiet outbound refresh ([#31](https://github.com/Gruu6y/Colab-GPU/pull/31)), and SSOT-locked workflow version alignment ([#32](https://github.com/Gruu6y/Colab-GPU/pull/32)).
 
 ---
 
@@ -36,7 +36,7 @@ Colab GPU natively ships an interactive `ui://` Sidecar for **Google Antigravity
 
 ## 3. Milestones / 里程碑
 
-- **`v1.1` – `v1.3.6+` (✅ Shipped / 已交付)**:
+- **`v1.1` – `v1.3.7+` (✅ Shipped / 已交付)**:
   - Native Jupyter WebSocket/HTTP execution (`colab_exec`, `colab_exec_logs`, `colab_files`, `colab_kernel`, `colab-run.mjs`) and native `/content/drive` Google Drive mounting (`colab_mount_drive` + silent auto-mount).
   - Zero-Leak `🤗 Model Hub` credential vault (`0600` `hub-secrets.json`, online `whoami-v2` verification, silent runtime injection).
   - Detached singleton keep-alive daemon (`colab-run keepalive --daemon`) with idle-guarded kernel pulses and automatic `proxyToken` renewal.
@@ -44,6 +44,7 @@ Colab GPU natively ships an interactive `ui://` Sidecar for **Google Antigravity
   - Universal MCP capability bridge (`io.modelcontextprotocol/ui` auto-negotiation keeping all `33` `app_*` tools out of standard MCP hosts' context), authenticated single-instance `127.0.0.1` Web Console (`colab_open_panel` / `colab-run.mjs ui`), and single-source `--harness codex|dsh|all` / `--uninstall-harness` installer ([#26](https://github.com/Gruu6y/Colab-GPU/issues/26), [#27](https://github.com/Gruu6y/Colab-GPU/issues/27)).
   - Idle-quiet production outbound refresh optimization ([#31](https://github.com/Gruu6y/Colab-GPU/pull/31)): 5m UI `idle_sleep`, empty-pool quiet polling, `localOnly` dashboard overlays, 5m idle CCU TTL (`IDLE_ACCOUNT_CCU_CACHE_MS`), `paused_idle` companion kernel backoff, scoped daemon assignment sync, loopback idle hygiene, and `6h` updater cache.
   - SSOT-locked workflow version alignment & incremental stack iteration ([#32](https://github.com/Gruu6y/Colab-GPU/pull/32)): zero server/`colab_status` plumbing with manual user-controlled plugin updates preserved, `npm run version:check` enforcement of `SKILL.md` version header & `# agy-colab-workflow: v<ver>` baseline stamp, Version Capability Evolution Matrix, and confirm-first minimal incremental workflow upgrades.
+  - Anti-risk-control racing & collision-free 1-IP-per-account proxy affinity (`v1.3.7`): deterministic load-balanced `per_account` slot allocation with spare-node failover, fast-reject `NO_CAPACITY` soft risk-control detection with stepped backoff & account breathers, progressive `maxAccounts` preflight backfill, frozen-account hiding in `colab_status`, and VRAM-matched precision racing workflow presets.
 - **Upcoming / 后续规划**:
   - Dedicated one-command `--harness` installer presets for additional MCP hosts on demand via [`harness_request.yml`](https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml).
   - Colab API / runtime telemetry refinements as Google updates runtime endpoints.

@@ -5,6 +5,40 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 本项目遵循语义化版本（SemVer）规范，记录各正式版本的新增功能、架构变更、安全加固与缺陷修复。
 
+## [1.3.7] - 2026-12-22
+
+### English Summary
+
+#### Added & Changed
+- **Collision-Free 1-IP-Per-Account Proxy Affinity (`src/server/net/proxy-pool.ts`, `index.ts`, `loopback-server.ts`, `dashboard.ts`, `app-tools.ts`, `racer.ts`)**:
+  - Replaced raw `fnv1a32(accountId) % nodeCount` modulo hashing (which could collide multiple active accounts onto the same proxy exit even with spare nodes available) with deterministic, load-balanced linear probing over the active unfrozen account roster (`setAffinityAccounts` / `getAccountAffinityMap`), guaranteeing strict 1-IP-per-account isolation whenever enabled nodes ≥ active accounts.
+  - Upgraded `per_account` failover to prefer healthy non-cooling spare nodes not already claimed as another active account's primary IP, releasing slots immediately when accounts are frozen or removed and rebalancing automatically when the proxy pool expands.
+- **Anti-Risk-Control GPU Racing Engine (`src/server/colab/racer.ts`)**:
+  - Lowered default per-account request aggressiveness to match stricter Google Colab anti-abuse throttling (`workersPerSpec = 1`, `maxPerAccountConcurrency = 2`, `noCapacityDelayRangeMs = [1200, 2200]`, `launchStaggerMaxMs = 400`, `account429BreatherMs = 2500`).
+  - Added fast-reject soft risk-control detection on `NO_CAPACITY` responses (`< 2500ms`): stops AIMD re-acceleration on fast rejects or active backoff levels, steps per-account concurrency down to `1`, applies stepped backoff (`2.2s → 4s → 6.5s → 10s`) plus account breathers (`8s+`), and surfaces soft risk-control backoff & cooldown guidance in `statusMessage`.
+  - Replaced `maxAccounts` preflight slice truncation with progressive preflight backfill: skips 0-CU, non-entitled, or failed-baseline accounts, releases their locks immediately, and backfills from remaining idle accounts without blocking sibling sessions.
+- **Frozen Account Visibility & Anti-Risk-Control Agent Workflow (`src/server/tools/agent-tools.ts`, `skills/colab-agent-workflow/SKILL.md`)**:
+  - Completely excluded frozen accounts from model-visible `colab_status` output (both text summary and `structuredContent`, while keeping frozen account management intact in app-only UI tools) and surfaced `eligible=...` GPU families and `[412-cooldown]` flags on active account lines.
+  - Upgraded `colab-agent-workflow` (`SKILL.md`) and `colab_race_start` descriptions with a VRAM-matched precision `specs` table, default full-pool 1-IP-per-account dispersion for single-session races (reserving `maxAccounts: 1` / `accountId` for multi-session isolation), anti-premature-stop rules during backoff waves, and a zero-card cooldown/fallback protocol.
+- **Regression Tests (`tests/proxy-pool.test.mjs`, `tests/racer.test.mjs`, `tests/reliability.test.mjs`)**:
+  - Added automated coverage for collision-free 1-IP-per-account affinity & spare-node failover, fast-reject soft risk-control throttling & breather behavior, `maxAccounts` progressive preflight backfill, and frozen-account hiding in `colab_status`.
+
+### 中文摘要
+
+#### 新增与优化
+- **无碰撞「1 IP 1 账号」代理亲和与备用节点故障转移（`proxy-pool.ts`、`index.ts`、`loopback-server.ts`、`dashboard.ts`、`app-tools.ts`、`racer.ts`）**：
+  - 将原先简单的 `fnv1a32(accountId) % nodeCount` 取模映射（节点充裕时仍可能因哈希碰撞让多个活跃账号挤在同一出口 IP）升级为基于未冻结活跃账号名册的确定性负载均衡线性探测（`setAffinityAccounts` / `getAccountAffinityMap`），只要启用节点数 ≥ 活跃账号数即严格保证一账号一独立 IP。
+  - `per_account` 故障转移优先选择未被其他活跃账号占用的空闲健康备用节点；冻结或移除账号时立即释放槽位，代理池扩容时自动重新分散。
+- **抢卡引擎反风控升级（`src/server/colab/racer.ts`）**：
+  - 降低默认单账号初始并发与请求频率以适配更严格的 Google Colab 风控（默认 `workersPerSpec = 1`、`maxPerAccountConcurrency = 2`、`noCapacityDelayRangeMs = [1200, 2200]`、`launchStaggerMaxMs = 400`、`account429BreatherMs = 2500`）。
+  - 区分正常排队与快速拒绝（`< 2500ms` 的高频 `NO_CAPACITY`，疑似 Colab 软风控）：快拒或处于退避档位时禁止 AIMD 提速恢复，自动将单账号并发收敛至 `1`，触发阶梯退避（`2.2s → 4s → 6.5s → 10s`）与账号级冷却喘息（`8s` 起步逐级放大），并在运行态及 0 卡超时文案中清晰提示风控退避与冷却建议。
+  - 将 `maxAccounts` 预检截断升级为渐进式预检递补：自动跳过 0 CU、无卡型资格或基线预检失败的账号并立即释放其锁，从剩余空闲账号中顺延补齐，同时不影响并行会话隔离。
+- **冻结账号对 Agent 隐藏与反风控工作流升级（`agent-tools.ts`、`skills/colab-agent-workflow/SKILL.md`）**：
+  - `colab_status` 文本与 `structuredContent` 均彻底过滤冻结账号（UI 面板专属工具仍保留完整冻结/解冻管理），并在未冻结账号行补充展示 `eligible=...` 可用卡型与 `[412-cooldown]` 冷却标记。
+  - 更新 `colab-agent-workflow`（`SKILL.md`）与 `colab_race_start` 参数说明：新增按显存精准匹配的卡型预设表、明确单会话默认走全空闲账号 1-IP 亲和分散抢卡（仅多会话隔离时传 `maxAccounts: 1` / `accountId`）、禁止因正常退避提示提前停跑，以及 0 卡超时后的冷却与分流兜底策略。
+- **自动化回归测试（`tests/proxy-pool.test.mjs`、`tests/racer.test.mjs`、`tests/reliability.test.mjs`）**：
+  - 新增 1-IP-1-账号无碰撞隔离与备用节点故障转移、快拒软风控阶梯退避与并发收敛、`maxAccounts` 渐进预检递补、以及 `colab_status` 隐藏冻结账号的自动化验证。
+
 ## [1.3.6] - 2026-12-13
 
 ### English Summary

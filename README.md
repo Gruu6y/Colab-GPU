@@ -12,7 +12,7 @@
 
 <p>
   <a href="https://github.com/Gruu6y/Colab-GPU/releases"><img src="https://img.shields.io/github/v/release/Gruu6y/Colab-GPU?style=flat-square&color=3186ff&label=Release" alt="Latest Release" /></a>
-  <img src="https://img.shields.io/badge/Version-1.3.6-0f172a?style=flat-square" alt="Version 1.3.6" />
+  <img src="https://img.shields.io/badge/Version-1.3.7-0f172a?style=flat-square" alt="Version 1.3.7" />
   <img src="https://img.shields.io/badge/Grab%20Speed-Sub--Second%20API%20Race-ef4444?style=flat-square" alt="Sub-Second API Race" />
   <img src="https://img.shields.io/badge/Protocol-Colab%20API%20%2B%20OAuth2%20PKCE-f59e0b?style=flat-square" alt="Colab API + OAuth2 PKCE" />
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-1e293b?style=flat-square" alt="Platform" />
@@ -25,7 +25,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-dark.png" />
   <source media="(prefers-color-scheme: light)" srcset="docs/images/hero-light.png" />
-  <img src="docs/images/hero-dark.png" width="100%" alt="Colab GPU v1.3.6 Bilingual Sidecar Console" />
+  <img src="docs/images/hero-dark.png" width="100%" alt="Colab GPU v1.3.7 Bilingual Sidecar Console" />
 </picture>
 
 <sub>Real dark &amp; light screenshots from the compiled <code>dist/ui/index.html</code> bundle using fictional <code>@example.com</code> accounts — zero real credentials or workspaces. Switch <code>EN / 中文</code> live from the top-right toggle.</sub>
@@ -40,30 +40,30 @@
 
 `colab-cli` and browser/cookie scripts fail in real multi-GPU AI-Agent workflows: slow serial retries miss scarce `G4 96G` / `H100` / `A100 80G` windows, silent `A100 80G → 40G` downgrades waste Compute Units, and idle runtimes quietly burn balance. **Colab GPU (`agy-colab`)** talks directly to Google Colab's REST + Jupyter WebSocket APIs over `undici` with zero browser overhead.
 
-| Dimension | `colab-cli` / Browser Scripts | Colab GPU (`v1.3.6`) |
+| Dimension | `colab-cli` / Browser Scripts | Colab GPU (`v1.3.7`) |
 | :--- | :--- | :--- |
-| **Grabbing Speed** | Serial CLI retries or fragile DOM polling | **450–900 ms parallel multi-account API racing** + 2-worker fan-out + `AIMD 429` |
+| **Grabbing Speed** | Serial CLI retries or fragile DOM polling | **Anti-risk-control multi-account API racing** + soft-throttle stepped backoff + `AIMD 429` |
 | **VRAM & Excess Guard** | Silently accepts `A100 40G` downgrades; leaves orphan VMs | **Real VRAM probe** rejects stealth downgrades + baseline-diff `stopAndVerify` |
-| **Auth & Proxy Pool** | Fragile cookies or single global proxy | **Isolated PKCE OAuth** (freeze/safe delete) + **`per_account` / `fastest` / `round_robin`** breaker |
+| **Auth & Proxy Pool** | Fragile cookies or single global proxy | **Isolated PKCE OAuth** (freeze/safe delete) + **collision-free 1-IP-per-account `per_account`** / `fastest` / `round_robin` breaker |
 | **Keep-Alive & Watchdog** | Dies when IDE closes; zero idle-burn protection | **Detached Keep-Alive Daemon** + idle-guarded kernel pulse + **multi-signal watchdog** |
 | **Exec, Drive & Weights** | External CLI wrappers; manual `HF_TOKEN` leaks in chat | **Native `colab_exec` / `colab-run.mjs`**, **silent Google Drive mount**, **0600 `🤗 Model Hub`** |
 | **Agent Orchestration** | High-token timer polling & manual ETA guesses | **Long-poll `autoClaim`**, **2–4 GPU sharding**, **0-token Auto-ETA** (`tqdm` / steps / history) |
 
 ---
 
-## Core Capabilities (`v1.3.6`)
+## Core Capabilities (`v1.3.7`)
 
 <p align="center">
-  <img src="docs/images/features-bento.png" width="100%" alt="Colab GPU v1.3.6 six core feature pillars" />
+  <img src="docs/images/features-bento.png" width="100%" alt="Colab GPU v1.3.7 six core feature pillars" />
 </p>
 
 | Pillar | What You Get |
 | :--- | :--- |
-| **⚡ Concurrent GPU Racer** | Parallel multi-account, multi-spec grabbing (`G4 96G > H100 > A100 80G > 40G > L4 > T4`), server-side `waitSec` long-polling + `autoClaim`, 120s auto-renewed owner reservations, and `maxAccounts` isolation. |
+| **⚡ Anti-Risk-Control GPU Racer** | Parallel multi-account, multi-spec grabbing (`G4 96G > H100 > A100 80G > 40G > L4 > T4`) with fast-reject soft risk-control stepped backoff + account breathers, progressive `maxAccounts` preflight backfill, server-side `waitSec` long-polling + `autoClaim`, and 120s auto-renewed owner reservations. |
 | **🖥️ Native Exec & Google Drive** | Direct Jupyter WebSocket/HTTP execution (`colab_exec`, `colab_exec_logs`, `colab_files`, `colab_kernel`) + zero-token `colab-run.mjs` CLI, plus native `/content/drive` mounting (`colab_mount_drive`, per-account silent auto-mount, `login_hint` safety). |
 | **🤗 Zero-Leak Model Hub** | Dedicated **`🤗 Model Hub`** tab storing multiple named HuggingFace tokens in `hub-secrets.json` (`0600`) with online `whoami-v2` verification, `hf_transfer`, silent runtime injection, and full secret scrubbing. |
 | **🛡️ Persistent Daemon, Watchdog & Idle-Quiet Refresh** | Detached `colab-run keepalive --daemon` keeps TFE heartbeats & `proxyToken` renewals alive after IDE/MCP close, paired with idle-guarded companion kernel pulses (`paused_idle` 5m backoff), Ghost GPU radar, persistent Snooze, and idle-quiet polling (5m UI idle-sleep, empty-pool quiet mode, `localOnly` overlays, 5m idle CCU TTL, 6h updater cache). |
-| **🌐 Multi-Exit Proxy & Auth** | `direct` / `single` / multi-node `pool` (`per_account`, `fastest`, `round_robin`) with exponential circuit breaker & credential redaction, isolated PKCE OAuth, in-place credential **Freeze / Unfreeze**, safe delete, and 90-day FIFO CU ledger. |
+| **🌐 Multi-Exit Proxy & Auth** | `direct` / `single` / multi-node `pool` (**collision-free 1-IP-per-account `per_account`** with spare-node failover, `fastest`, `round_robin`), exponential circuit breaker & credential redaction, isolated PKCE OAuth, in-place **Freeze / Unfreeze** (hidden from Agent `colab_status`), safe delete, and 90-day FIFO CU ledger. |
 | **[📋 Multi-Card Leases & Auto-ETA](#task-pool)** | Cross-process OS `file-lock`, atomic `1..4` GPU sharding, zero-token `task-ping.mjs` updates, and local **0-LLM-token Auto-ETA** calibrated from `tqdm` / Keras / `AGY_PROGRESS` logs, step durations, progress rate, and per-agent history. |
 
 <details>
@@ -105,7 +105,7 @@ Instead of leaving multi-hour Colab jobs running blind in a terminal—or burnin
 ## Architecture
 
 <p align="center">
-  <img src="docs/images/architecture.png" width="100%" alt="Colab GPU v1.3.6 Dual-Visibility MCP Architecture" />
+  <img src="docs/images/architecture.png" width="100%" alt="Colab GPU v1.3.7 Dual-Visibility MCP Architecture" />
 </p>
 
 **Strict Dual-Visibility Boundary (`18` Agent Tools vs. `33` App-Only UI Tools)**:
@@ -132,7 +132,7 @@ Instead of leaving multi-hour Colab jobs running blind in a terminal—or burnin
 
 ### Option A: Portable Release Bundle (Recommended · Zero `npm install`)
 
-1. Download **`agy-colab-v1.3.6.zip`** (Windows) or **`agy-colab-v1.3.6.tar.gz`** (macOS / Linux) from [**GitHub Releases**](https://github.com/Gruu6y/Colab-GPU/releases/latest).
+1. Download **`agy-colab-v1.3.7.zip`** (Windows) or **`agy-colab-v1.3.7.tar.gz`** (macOS / Linux) from [**GitHub Releases**](https://github.com/Gruu6y/Colab-GPU/releases/latest).
 2. Extract and run inside the `agy-colab/` folder:
    ```bash
    node install-portable.mjs
@@ -201,7 +201,7 @@ Zero code changes are required — after installing the canonical bundle (`node 
 
 The bundled [`skills/colab-agent-workflow/SKILL.md`](./skills/colab-agent-workflow/SKILL.md) enforces a zero-waste protocol:
 
-0. **Pre-Flight Version Alignment & Incremental Iteration (`#32`)**: Read the SSOT-locked installed `agy-colab` version directly from `SKILL.md` (zero server/`colab_status` plumbing; plugin updates remain strictly manual user actions) and check it against the workspace's `# agy-colab-workflow: v1.3.6` baseline stamp & Version Capability Evolution Matrix — strictly preserving the user's established tech stack and confirming minimal incremental workflow upgrades before iterating.
+0. **Pre-Flight Version Alignment & Incremental Iteration (`#32`)**: Read the SSOT-locked installed `agy-colab` version directly from `SKILL.md` (zero server/`colab_status` plumbing; plugin updates remain strictly manual user actions) and check it against the workspace's `# agy-colab-workflow: v1.3.7` baseline stamp & Version Capability Evolution Matrix — strictly preserving the user's established tech stack and confirming minimal incremental workflow upgrades before iterating.
 1. **Inspect & Claim**: Call `colab_status` → claim matching `[READY]` cards directly via `colab_claim_card` (`1..4` cards in one atomic call).
 2. **Long-Poll Race (If Needed)**: Confirm GPU specs, CU cost, and Drive needs with the user in one turn → `colab_race_start` (`owner`, `userConfirmed: true`, `waitSec: 45`, `autoClaim: true`). No timer/sleep polling.
 3. **Register & Execute**: Create a Task Pool card (`colab_task_create` with positive ETA) → run Python/shell/files via `colab_exec` / `colab_files` / `colab_mount_drive` or zero-token `dist/colab-run.mjs` (`exec`, `logs --follow --task-id`, `upload --tar`, `hf-pull`, `drive-mount`, `keepalive`).
@@ -274,7 +274,7 @@ Colab-GPU/
   author  = {Gruu6y},
   title   = {{Colab GPU (agy-colab): Direct Google Colab GPU Orchestrator, Multi-Exit Proxy Pool & Agent Task Cockpit}},
   year    = {2026},
-  version = {1.3.6},
+  version = {1.3.7},
   license = {GPL-3.0-only},
   url     = {https://github.com/Gruu6y/Colab-GPU}
 }

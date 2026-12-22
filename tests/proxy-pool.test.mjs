@@ -618,3 +618,97 @@ test('httpRequest performs automatic single failover onto healthy alternate node
   assert.equal(authResp.status, 200);
   assert.notEqual(authResp.proxyNodeId, authPrefId);
 });
+
+test('ProxyPoolManager per_account affinity guarantees collision-free 1-IP-per-account isolation and non-colliding failover', () => {
+  const { ProxyPoolManager } = poolMod;
+  let now = Date.parse('2026-12-22T10:00:00.000Z');
+  const { factory } = createFakeAgentFactory();
+
+  const sevenNodes = Array.from({ length: 7 }, (_, i) => ({
+    id: `node-${i}`,
+    name: `Proxy ${i}`,
+    url: `http://127.0.0.1:${9600 + i}`,
+    enabled: true,
+  }));
+  const cfg7 = {
+    proxyEnabled: true,
+    proxyUrl: '',
+    proxyPoolStrategy: 'per_account',
+    proxyPool: sevenNodes,
+  };
+
+  // Colliding fictional account IDs (under plain FNV-1a % 7: acct-demo-1 & acct-demo-6 both -> 6,
+  // acct-demo-9 & acct-demo-13 both -> 4). Must all receive 4 distinct IPs!
+  const collidingAccounts = ['acct-demo-1', 'acct-demo-6', 'acct-demo-9', 'acct-demo-13'];
+
+  const mgrA = new ProxyPoolManager({ now: () => now, agentFactory: factory });
+  mgrA.setAffinityAccounts(collidingAccounts);
+  const picksA = collidingAccounts.map((id) => mgrA.selectNode(cfg7, { accountId: id }));
+  const nodeIdsA = picksA.map((p) => p.node.id);
+  assert.equal(new Set(nodeIdsA).size, 4, `Expected 4 unique IPs for 4 accounts, got ${JSON.stringify(nodeIdsA)}`);
+  assert.ok(picksA.every((p) => p.isFallback === false));
+
+  // Deterministic across restarts / fresh manager instances with same roster
+  const mgrB = new ProxyPoolManager({ now: () => now, agentFactory: factory });
+  mgrB.setAffinityAccounts([...collidingAccounts].reverse());
+  const nodeIdsB = collidingAccounts.map((id) => mgrB.selectNode(cfg7, { accountId: id }).node.id);
+  assert.deepEqual(nodeIdsB, nodeIdsA, 'Roster-synced per_account assignments must be deterministic regardless of input order');
+
+  // Failover prefers one of the 3 unclaimed spare nodes rather than stealing another active account's IP
+  const assignedSet = new Set(nodeIdsA);
+  const targetAcct = collidingAccounts[0];
+  const targetPrimary = nodeIdsA[0];
+  const failoverSel = mgrA.selectNode(cfg7, {
+    accountId: targetAcct,
+    excludeNodeIds: new Set([targetPrimary]),
+  });
+  assert.equal(failoverSel.isFallback, true);
+  assert.notEqual(failoverSel.node.id, targetPrimary);
+  assert.equal(
+    assignedSet.has(failoverSel.node.id),
+    false,
+    `Failover should pick an unclaimed spare node instead of colliding with another account's IP (${failoverSel.node.id})`
+  );
+
+  // Removing/freezing an account via setAffinityAccounts releases its slot without shuffling remaining accounts
+  const keptBefore = collidingAccounts.slice(1).map((id) => mgrA.selectNode(cfg7, { accountId: id }).node.id);
+  mgrA.setAffinityAccounts(collidingAccounts.slice(1));
+  const keptAfter = collidingAccounts.slice(1).map((id) => mgrA.selectNode(cfg7, { accountId: id }).node.id);
+  assert.deepEqual(keptAfter, keptBefore);
+  assert.equal(mgrA.getAccountAffinityMap(cfg7)[targetAcct], undefined);
+
+  // Dynamic mode (without setAffinityAccounts) also avoids collisions and keeps existing accounts sticky
+  const dynMgr = new ProxyPoolManager({ now: () => now, agentFactory: factory });
+  const dynFirst = collidingAccounts.map((id) => dynMgr.selectNode(cfg7, { accountId: id }).node.id);
+  assert.equal(new Set(dynFirst).size, 4, `Dynamic mode must assign 4 distinct IPs, got ${JSON.stringify(dynFirst)}`);
+  const dynRepeat = collidingAccounts.map((id) => dynMgr.selectNode(cfg7, { accountId: id }).node.id);
+  assert.deepEqual(dynRepeat, dynFirst);
+
+  // When accounts > nodes (5 accounts on 3 nodes), load balances evenly (max 2 per node),
+  // and expanding pool to 5 nodes immediately relieves collisions to 5 unique IPs
+  const fiveAccounts = ['a1', 'a2', 'a3', 'a4', 'a5'];
+  const scaleMgr = new ProxyPoolManager({ now: () => now, agentFactory: factory });
+  scaleMgr.setAffinityAccounts(fiveAccounts);
+  const cfg3 = {
+    proxyEnabled: true,
+    proxyUrl: '',
+    proxyPoolStrategy: 'per_account',
+    proxyPool: sevenNodes.slice(0, 3),
+  };
+  const loads3 = new Map();
+  for (const id of fiveAccounts) {
+    const nid = scaleMgr.selectNode(cfg3, { accountId: id }).node.id;
+    loads3.set(nid, (loads3.get(nid) ?? 0) + 1);
+  }
+  assert.equal(loads3.size, 3);
+  assert.ok(Math.max(...loads3.values()) <= 2, `Expected balanced <=2 accounts/node, got ${JSON.stringify([...loads3])}`);
+
+  const cfg5 = {
+    proxyEnabled: true,
+    proxyUrl: '',
+    proxyPoolStrategy: 'per_account',
+    proxyPool: sevenNodes.slice(0, 5),
+  };
+  const picks5 = fiveAccounts.map((id) => scaleMgr.selectNode(cfg5, { accountId: id }).node.id);
+  assert.equal(new Set(picks5).size, 5, `Expanding pool to 5 nodes must restore 5 unique IPs, got ${JSON.stringify(picks5)}`);
+});

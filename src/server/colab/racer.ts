@@ -6,7 +6,7 @@ import type { KeepAliveManager } from './keepalive.js';
 import type { RaceNotifier } from './notifier.js';
 import { fetchRuntimeResources } from './runtime.js';
 import type { DashboardCache } from '../state/dashboard-cache.js';
-import { scrubProxyCredentialsFromText } from '../net/proxy-pool.js';
+import { globalProxyPool, scrubProxyCredentialsFromText } from '../net/proxy-pool.js';
 import { isPidAlive } from '../state/file-lock.js';
 import { readLegacySessionMap, upsertLegacySessionAsync } from '../state/legacy-sync.js';
 import type { AccountMeta, PluginConfig, PluginStore } from '../state/store.js';
@@ -125,7 +125,13 @@ export interface RaceManagerOptions {
   verifyPollIntervalMs?: number;
   cleanupSecondPassDelayMs?: number;
   maxPerAccountConcurrency?: number;
+  workersPerSpec?: number;
   aimdRecoveryStreak?: number;
+  fastRejectThresholdMs?: number;
+  fastRejectStreakThreshold?: number;
+  noCapacityStreakStep?: number;
+  noCapacityBackoffStepsMs?: number[];
+  softRiskBreatherMs?: number;
   launchStaggerMaxMs?: number;
   maxDurationMs?: number;
   keepAlive?: KeepAliveManager;
@@ -315,6 +321,9 @@ interface PreparedAccount {
 interface AccountPacer {
   paceMultiplier: number;
   cleanStreak: number;
+  noCapacityStreak: number;
+  fastRejectStreak: number;
+  softBackoffLevel: number;
   maxLimit: number;
   epoch: number;
 }
@@ -419,7 +428,13 @@ export class RaceManager {
   private readonly verifyPollIntervalMs: number;
   private readonly cleanupSecondPassDelayMs: number;
   private readonly maxPerAccountConcurrency: number;
+  private readonly workersPerSpec: number;
   private readonly aimdRecoveryStreak: number;
+  private readonly fastRejectThresholdMs: number;
+  private readonly fastRejectStreakThreshold: number;
+  private readonly noCapacityStreakStep: number;
+  private readonly noCapacityBackoffStepsMs: number[];
+  private readonly softRiskBreatherMs: number;
   private readonly launchStaggerMaxMs: number;
   private readonly maxDurationMs: number;
   private readonly keepAlive?: KeepAliveManager;
@@ -462,18 +477,41 @@ export class RaceManager {
     this.randomFn = options.randomFn ?? Math.random;
     this.nowFn = options.nowFn ?? (() => Date.now());
     this.isPidAliveFn = options.isPidAliveFn ?? isPidAlive;
-    this.noCapacityDelayRangeMs = options.noCapacityDelayRangeMs ?? [450, 900];
+    this.noCapacityDelayRangeMs = options.noCapacityDelayRangeMs ?? [1200, 2200];
     this.networkErrorDelayRangeMs = options.networkErrorDelayRangeMs ?? [2000, 4000];
     this.rateLimitCooldownsMs = options.rateLimitCooldownsMs ?? [6000, 14000, 28000];
     this.rateLimitWaveWindowMs = Math.max(0, options.rateLimitWaveWindowMs ?? 1500);
     this.rateLimited412TtlMs = Math.max(1000, options.rateLimited412TtlMs ?? 10 * 60 * 1000);
-    this.account429BreatherMs = options.account429BreatherMs ?? 2000;
+    this.account429BreatherMs = options.account429BreatherMs ?? 2500;
     this.downgradeCooldownMs = options.downgradeCooldownMs ?? 15000;
     this.verifyPollIntervalMs = options.verifyPollIntervalMs ?? 1200;
     this.cleanupSecondPassDelayMs = options.cleanupSecondPassDelayMs ?? 1500;
-    this.maxPerAccountConcurrency = Math.max(1, options.maxPerAccountConcurrency ?? 4);
+    this.maxPerAccountConcurrency = Math.max(1, options.maxPerAccountConcurrency ?? 2);
+    this.workersPerSpec = Math.max(1, Math.round(options.workersPerSpec ?? 1));
     this.aimdRecoveryStreak = Math.max(2, options.aimdRecoveryStreak ?? 12);
-    this.launchStaggerMaxMs = Math.max(0, options.launchStaggerMaxMs ?? 180);
+    this.fastRejectThresholdMs = Math.max(0, options.fastRejectThresholdMs ?? 2500);
+    this.fastRejectStreakThreshold = Math.max(1, Math.round(options.fastRejectStreakThreshold ?? 4));
+    this.noCapacityStreakStep = Math.max(1, Math.round(options.noCapacityStreakStep ?? 6));
+    const customNoCapRange = Boolean(options.noCapacityDelayRangeMs);
+    const baseNoCapMax = Math.max(1, this.noCapacityDelayRangeMs[1]);
+    this.noCapacityBackoffStepsMs =
+      options.noCapacityBackoffStepsMs && options.noCapacityBackoffStepsMs.length > 0
+        ? options.noCapacityBackoffStepsMs.map((ms) => Math.max(0, Math.round(ms)))
+        : customNoCapRange
+          ? [
+              Math.round(baseNoCapMax * 1.5),
+              Math.round(baseNoCapMax * 2.5),
+              Math.round(baseNoCapMax * 4),
+              Math.round(baseNoCapMax * 6),
+            ]
+          : [2200, 4000, 6500, 10000];
+    this.softRiskBreatherMs =
+      options.softRiskBreatherMs !== undefined
+        ? Math.max(0, options.softRiskBreatherMs)
+        : customNoCapRange
+          ? Math.min(8000, Math.round(baseNoCapMax * 4))
+          : 8000;
+    this.launchStaggerMaxMs = Math.max(0, options.launchStaggerMaxMs ?? 400);
     this.maxDurationMs = options.maxDurationMs ?? 15 * 60 * 1000;
     this.keepAlive = options.keepAlive;
     this.autoMountDriveFn = options.autoMountDriveFn;
@@ -1091,6 +1129,7 @@ export class RaceManager {
       this.store.getConfig(),
       this.store.listAccounts(),
     ]);
+    globalProxyPool.setAffinityAccounts(allAccounts.filter((a) => !a.frozen).map((a) => a.id));
 
     const matchedAccounts = input.accountId
       ? allAccounts.filter((a) => a.id === input.accountId)
@@ -1278,68 +1317,151 @@ export class RaceManager {
       const preparedAll: PreparedAccount[] = [];
       const preflightWarnings: string[] = [...(initialSnapshot.cleanupWarnings ?? [])];
       let preflightFailureCount = 0;
+      const triedAccountIds = new Set<string>(reservedCandidates.map((a) => a.id));
+      let totalCheckedCount = reservedCandidates.length;
 
-      await Promise.all(
-        reservedCandidates.map(async (meta) => {
-          const [ccuSettled, assignmentsSettled] = await Promise.allSettled([
-            this.api.getCcuInfo(meta.id),
-            this.api.listAssignments(meta.id),
-          ]);
+      const preflightBatch = async (batch: AccountMeta[]): Promise<void> => {
+        await Promise.all(
+          batch.map(async (meta) => {
+            const [ccuSettled, assignmentsSettled] = await Promise.allSettled([
+              this.api.getCcuInfo(meta.id),
+              this.api.listAssignments(meta.id),
+            ]);
 
-          // P0-1: Never fall back to an empty baseline when listAssignments fails;
-          // doing so would allow cleanup to unassign existing production GPUs.
-          if (assignmentsSettled.status === 'rejected') {
-            preflightFailureCount += 1;
-            const errMsg =
-              assignmentsSettled.reason instanceof Error
-                ? assignmentsSettled.reason.message
-                : String(assignmentsSettled.reason || '未知错误');
-            preflightWarnings.push(
-              `跳过账号 ${meta.label}：预检活跃显卡基线失败（${errMsg}），为保护已有 GPU 已排除`
-            );
+            // P0-1: Never fall back to an empty baseline when listAssignments fails;
+            // doing so would allow cleanup to unassign existing production GPUs.
+            if (assignmentsSettled.status === 'rejected') {
+              preflightFailureCount += 1;
+              const errMsg =
+                assignmentsSettled.reason instanceof Error
+                  ? assignmentsSettled.reason.message
+                  : String(assignmentsSettled.reason || '未知错误');
+              preflightWarnings.push(
+                `跳过账号 ${meta.label}：预检活跃显卡基线失败（${errMsg}），为保护已有 GPU 已排除`
+              );
+              return;
+            }
+
+            const ccu = ccuSettled.status === 'fulfilled' ? ccuSettled.value : null;
+            const assignments = assignmentsSettled.value;
+            const baselineEndpoints = new Set(assignments.map((a) => a.endpoint));
+
+            const eligibleUpper =
+              ccu?.eligibleGpus && ccu.eligibleGpus.length > 0
+                ? new Set(ccu.eligibleGpus.map((g) => g.toUpperCase()))
+                : null;
+
+            const allowedSpecs = new Set<RaceGpuSpecId>();
+            for (const spec of selection.specs) {
+              if (!eligibleUpper || eligibleUpper.has(spec.accelerator.toUpperCase())) {
+                allowedSpecs.add(spec.id);
+              }
+            }
+
+            if (allowedSpecs.size === 0) {
+              return;
+            }
+
+            const activeCount = ccu
+              ? Math.max(assignments.length, ccu.assignmentsCount)
+              : assignments.length;
+            const balanceKnown =
+              ccu !== null &&
+              ccu.balanceKnown !== false &&
+              typeof ccu.currentBalance === 'number' &&
+              Number.isFinite(ccu.currentBalance);
+            const balance = balanceKnown ? ccu!.currentBalance : 0;
+
+            preparedAll.push({
+              meta,
+              baselineEndpoints,
+              allowedSpecs,
+              balance,
+              balanceKnown,
+              activeCount,
+            });
+          })
+        );
+      };
+
+      const isUsablePrepared = (p: PreparedAccount): boolean => !p.balanceKnown || p.balance > 0;
+
+      await preflightBatch(reservedCandidates);
+
+      // Progressive preflight backfill when maxAccounts sliced before balance/entitlement checks:
+      // if any initially reserved accounts turned out to be 0-CU, non-entitled, or failed preflight,
+      // release their locks immediately and reserve replacements from remaining free accounts.
+      while (!localJob.userStopped && maxAccounts !== undefined && !input.accountId) {
+        const usablePrepared = preparedAll.filter(isUsablePrepared);
+        if (usablePrepared.length >= maxAccounts) {
+          break;
+        }
+        const needed = maxAccounts - usablePrepared.length;
+        const usableIds = usablePrepared.map((p) => p.meta.id);
+        let nextBatch: AccountMeta[] = [];
+
+        await this.mutateRaceState((state, nowMs) => {
+          const rec = state.activeJobs[jobId];
+          if (rec?.stopRequestedAt) {
+            localJob.userStopped = true;
             return;
           }
 
-          const ccu = ccuSettled.status === 'fulfilled' ? ccuSettled.value : null;
-          const assignments = assignmentsSettled.value;
-          const baselineEndpoints = new Set(assignments.map((a) => a.endpoint));
-
-          const eligibleUpper =
-            ccu?.eligibleGpus && ccu.eligibleGpus.length > 0
-              ? new Set(ccu.eligibleGpus.map((g) => g.toUpperCase()))
-              : null;
-
-          const allowedSpecs = new Set<RaceGpuSpecId>();
-          for (const spec of selection.specs) {
-            if (!eligibleUpper || eligibleUpper.has(spec.accelerator.toUpperCase())) {
-              allowedSpecs.add(spec.id);
+          const busyByOthers = new Set<string>();
+          for (const [otherId, otherRec] of Object.entries(state.activeJobs)) {
+            if (otherId === jobId) continue;
+            for (const acctId of otherRec.lockedAccountIds) {
+              busyByOthers.add(acctId);
+            }
+          }
+          for (const [otherId, runningLocal] of this.localJobs.entries()) {
+            if (otherId === jobId) continue;
+            for (const acctId of runningLocal.lockedAccountIds) {
+              busyByOthers.add(acctId);
             }
           }
 
-          if (allowedSpecs.size === 0) {
-            return;
+          const untriedFree = candidateAccounts.filter(
+            (a) => !triedAccountIds.has(a.id) && !busyByOthers.has(a.id)
+          );
+          if (untriedFree.length > 0) {
+            const rankedNext = untriedFree
+              .map((acct, origIndex) => {
+                const rateLimitUntil = state.rateLimited412Until?.[acct.id] ?? 0;
+                const isRateLimited412 = rateLimitUntil > nowMs ? 1 : 0;
+                const activeLeases = activeLeaseCountByAccount.get(acct.id) ?? 0;
+                return { acct, isRateLimited412, activeLeases, origIndex };
+              })
+              .sort((a, b) => {
+                if (a.isRateLimited412 !== b.isRateLimited412) {
+                  return a.isRateLimited412 - b.isRateLimited412;
+                }
+                if (a.activeLeases !== b.activeLeases) {
+                  return a.activeLeases - b.activeLeases;
+                }
+                return a.origIndex - b.origIndex;
+              });
+            nextBatch = rankedNext.slice(0, needed).map((item) => item.acct);
           }
 
-          const activeCount = ccu
-            ? Math.max(assignments.length, ccu.assignmentsCount)
-            : assignments.length;
-          const balanceKnown =
-            ccu !== null &&
-            ccu.balanceKnown !== false &&
-            typeof ccu.currentBalance === 'number' &&
-            Number.isFinite(ccu.currentBalance);
-          const balance = balanceKnown ? ccu!.currentBalance : 0;
+          const nextLockedIds = [...usableIds, ...nextBatch.map((a) => a.id)];
+          localJob.lockedAccountIds = nextLockedIds;
+          if (rec) {
+            rec.lockedAccountIds = [...nextLockedIds];
+            rec.heartbeatAt = new Date(nowMs).toISOString();
+            rec.leaseExpiresAt = new Date(nowMs + this.leaseTtlMs).toISOString();
+          }
+        });
 
-          preparedAll.push({
-            meta,
-            baselineEndpoints,
-            allowedSpecs,
-            balance,
-            balanceKnown,
-            activeCount,
-          });
-        })
-      );
+        if (nextBatch.length === 0 || localJob.userStopped) {
+          break;
+        }
+        for (const meta of nextBatch) {
+          triedAccountIds.add(meta.id);
+        }
+        totalCheckedCount += nextBatch.length;
+        await preflightBatch(nextBatch);
+      }
 
       if (localJob.userStopped) {
         const stoppedIso = new Date(this.nowFn()).toISOString();
@@ -1365,15 +1487,19 @@ export class RaceManager {
 
       const funded = preparedAll.filter((p) => p.balanceKnown && p.balance > 0);
       const unknownBalance = preparedAll.filter((p) => !p.balanceKnown);
-      const activeAccounts = (funded.length > 0 ? funded : unknownBalance).sort((a, b) => {
+      const sortedQualified = (funded.length > 0 ? funded : unknownBalance).sort((a, b) => {
         if (a.activeCount !== b.activeCount) return a.activeCount - b.activeCount;
         return b.balance - a.balance;
       });
+      const activeAccounts =
+        maxAccounts !== undefined && !input.accountId && sortedQualified.length > maxAccounts
+          ? sortedQualified.slice(0, maxAccounts)
+          : sortedQualified;
 
       if (activeAccounts.length === 0) {
         const failedIso = new Date(this.nowFn()).toISOString();
         const reason =
-          preflightFailureCount === reservedCandidates.length
+          preflightFailureCount === totalCheckedCount
             ? '所选账号预检或授权检查失败，请检查代理或账号登录状态'
             : preflightFailureCount > 0
               ? `当前没有支持 ${selection.label} 且可用的账号（另有 ${preflightFailureCount} 个账号基线预检失败已跳过）`
@@ -1410,8 +1536,8 @@ export class RaceManager {
         accountLabels: activeAccounts.map((a) => a.meta.label),
         statusMessage:
           skippedCount > 0
-            ? `正全速并发抢 ${selection.label}（保留 ${targetCount} 张，已跳过 ${skippedCount} 个基线异常账号）…`
-            : `正全速并发抢 ${selection.label}（保留 ${targetCount} 张）…`,
+            ? `正在并发抢 ${selection.label}（保留 ${targetCount} 张，已跳过 ${skippedCount} 个基线异常账号）…`
+            : `正在并发抢 ${selection.label}（保留 ${targetCount} 张）…`,
         cleanupWarnings: [...preflightWarnings],
       };
 
@@ -1660,13 +1786,15 @@ export class RaceManager {
 
     for (const acct of accounts) {
       const allowedCount = selection.specs.filter((s) => acct.allowedSpecs.has(s.id)).length;
-      const workersPerSpec = allowedCount <= 2 ? 2 : 1;
-      const totalWorkers = Math.max(1, allowedCount * workersPerSpec);
+      const totalWorkers = Math.max(1, allowedCount * this.workersPerSpec);
       const initialLimit = Math.min(this.maxPerAccountConcurrency, totalWorkers);
       semaphores.set(acct.meta.id, new AdaptiveSemaphore(initialLimit));
       pacers.set(acct.meta.id, {
         paceMultiplier: 1.0,
         cleanStreak: 0,
+        noCapacityStreak: 0,
+        fastRejectStreak: 0,
+        softBackoffLevel: 0,
         maxLimit: initialLimit,
         epoch: 0,
       });
@@ -1698,6 +1826,7 @@ export class RaceManager {
     let networkErrorCount = 0;
     let upstreamTimeoutCount = 0;
     let rateLimited429Count = 0;
+    let softRiskBackoffCount = 0;
     let cleanupListFailedCount = 0;
     const allAccountsHaveActiveGpu = accounts.every((a) => a.activeCount > 0);
     let persistChain: Promise<void> = Promise.resolve();
@@ -1856,6 +1985,7 @@ export class RaceManager {
 
         let result;
         let attemptEpoch = pacer.epoch;
+        let attemptElapsedMs = 0;
         try {
           if (retiredAccounts.has(accountId) || disabledLanes.has(laneKey) || signal.aborted) {
             break;
@@ -1863,12 +1993,14 @@ export class RaceManager {
           attemptEpoch = pacer.epoch;
           touchedAccounts.add(accountId);
           job.snapshot.totalAttempts += 1;
+          const attemptStartMs = this.nowFn();
           result = await this.api.assignGpu(accountId, {
             accelerator: spec.accelerator,
             highMem: spec.highMem,
             ...(pendingNotebookHash ? { notebookHash: pendingNotebookHash } : {}),
             signal,
           });
+          attemptElapsedMs = Math.max(0, this.nowFn() - attemptStartMs);
         } finally {
           sem.release();
         }
@@ -1968,7 +2100,7 @@ export class RaceManager {
             const existingBreather = accountBreatherUntil.get(accountId) ?? 0;
             accountBreatherUntil.set(accountId, Math.max(existingBreather, ts + this.account429BreatherMs));
             if (!signal.aborted) {
-              job.snapshot.statusMessage = '部分通道触发限流，已自动调速并保持高强度重抢…';
+              job.snapshot.statusMessage = '部分通道触发 429 限流，已自动降速退避等待…';
             }
             continue;
           }
@@ -2015,15 +2147,100 @@ export class RaceManager {
             continue;
           }
 
-          // NO_CAPACITY (503)
+          // NO_CAPACITY (503 / empty outcome): distinguish normal queueing vs fast-reject soft risk-control
           lane429Streak.set(laneKey, 0);
           laneLast429At.delete(laneKey);
-          recordCleanOutcome(accountId, attemptEpoch);
+
+          const isFastReject =
+            this.fastRejectThresholdMs > 0 && attemptElapsedMs < this.fastRejectThresholdMs;
+          pacer.noCapacityStreak += 1;
+
+          if (isFastReject) {
+            pacer.fastRejectStreak += 1;
+            pacer.cleanStreak = 0;
+          } else {
+            pacer.fastRejectStreak = Math.max(0, pacer.fastRejectStreak - 1);
+          }
+
+          const fastLevel = isFastReject
+            ? Math.floor(pacer.fastRejectStreak / this.fastRejectStreakThreshold)
+            : 0;
+          const slowLevel = Math.floor(pacer.noCapacityStreak / this.noCapacityStreakStep);
+          const maxStepLevel = Math.max(1, this.noCapacityBackoffStepsMs.length);
+          const targetBackoffLevel = Math.min(maxStepLevel, Math.max(fastLevel, slowLevel));
+          const hitFastRejectMilestone =
+            isFastReject &&
+            pacer.fastRejectStreak >= this.fastRejectStreakThreshold &&
+            pacer.fastRejectStreak % this.fastRejectStreakThreshold === 0;
+
+          if (targetBackoffLevel > pacer.softBackoffLevel) {
+            pacer.softBackoffLevel = targetBackoffLevel;
+            pacer.cleanStreak = 0;
+            if (sem.getLimit() > 1) {
+              const nextLimit = isFastReject ? 1 : Math.max(1, Math.floor(sem.getLimit() / 2));
+              sem.setLimit(nextLimit);
+            }
+            const steppedMultiplier = Math.min(
+              4.0,
+              Number((1.0 + targetBackoffLevel * 0.65).toFixed(2))
+            );
+            pacer.paceMultiplier = Math.max(pacer.paceMultiplier, steppedMultiplier);
+            pacer.epoch += 1;
+
+            if (!isFastReject && !signal.aborted && job.snapshot.wonCount === 0 && targetBackoffLevel >= 2) {
+              job.snapshot.statusMessage =
+                `连续尝试暂未释放 ${selection.label} 库存，已平滑降频继续等待…`;
+            }
+          } else if (isFastReject && pacer.fastRejectStreak >= 2) {
+            pacer.paceMultiplier = Math.max(pacer.paceMultiplier, 1.3);
+          } else if (!isFastReject && pacer.softBackoffLevel === 0) {
+            recordCleanOutcome(accountId, attemptEpoch);
+          }
+
+          if (hitFastRejectMilestone) {
+            softRiskBackoffCount += 1;
+            if (sem.getLimit() > 1) {
+              sem.setLimit(1);
+            }
+            if (this.softRiskBreatherMs > 0) {
+              const ts = this.nowFn();
+              const breatherLevel = Math.max(1, pacer.softBackoffLevel, fastLevel);
+              const breatherBase = Math.min(
+                this.softRiskBreatherMs * 3,
+                Math.round(this.softRiskBreatherMs * (1 + (breatherLevel - 1) * 0.5))
+              );
+              const breatherMs = this.jittered(
+                Math.round(breatherBase * 0.8),
+                Math.round(breatherBase * 1.2)
+              );
+              const existingBreather = accountBreatherUntil.get(accountId) ?? 0;
+              accountBreatherUntil.set(accountId, Math.max(existingBreather, ts + breatherMs));
+            }
+            if (!signal.aborted && job.snapshot.wonCount === 0) {
+              job.snapshot.statusMessage =
+                '检测到高频快速无卡（疑似 Colab 软风控），已自动降速退避等待…';
+            }
+            if (this.softRiskBreatherMs > 0) {
+              continue;
+            }
+          }
+
           const [minDelay, maxDelay] = this.noCapacityDelayRangeMs;
-          const delay = this.jittered(
+          const stepFloorMs =
+            pacer.softBackoffLevel > 0
+              ? this.noCapacityBackoffStepsMs[
+                  Math.min(pacer.softBackoffLevel - 1, this.noCapacityBackoffStepsMs.length - 1)
+                ] ?? 0
+              : 0;
+          const delayMin = Math.max(
             Math.round(minDelay * pacer.paceMultiplier),
-            Math.round(maxDelay * pacer.paceMultiplier)
+            Math.round(stepFloorMs * 0.85)
           );
+          const delayMax = Math.max(
+            delayMin,
+            Math.max(Math.round(maxDelay * pacer.paceMultiplier), Math.round(stepFloorMs * 1.15))
+          );
+          const delay = this.jittered(delayMin, delayMax);
           await this.sleepFn(delay, signal);
           continue;
         }
@@ -2033,6 +2250,9 @@ export class RaceManager {
         this.rateLimited412Until.delete(accountId);
         lane429Streak.set(laneKey, 0);
         laneLast429At.delete(laneKey);
+        pacer.noCapacityStreak = 0;
+        pacer.fastRejectStreak = 0;
+        pacer.softBackoffLevel = 0;
         recordCleanOutcome(accountId, attemptEpoch);
 
         if (signal.aborted || claimedCount >= targetCount) {
@@ -2251,9 +2471,8 @@ export class RaceManager {
 
       for (const acct of accounts) {
         const allowedList = selection.specs.filter((s) => acct.allowedSpecs.has(s.id));
-        const workersPerSpec = allowedList.length <= 2 ? 2 : 1;
         for (const spec of allowedList) {
-          for (let w = 0; w < workersPerSpec; w += 1) {
+          for (let w = 0; w < this.workersPerSpec; w += 1) {
             workerPromises.push(runLane(acct, spec, w));
           }
         }
@@ -2402,6 +2621,9 @@ export class RaceManager {
         networkErrorCount >= Math.max(1, job.snapshot.totalAttempts * 0.5)
       ) {
         job.snapshot.statusMessage = '等待超时（期间持续出现网络异常，请检查代理连接）';
+      } else if (softRiskBackoffCount > 0) {
+        job.snapshot.statusMessage =
+          '等待超时暂未有卡（期间检测到高频快速无卡/疑似 Colab 软风控，已自动降速退避，建议冷却几分钟后再试）';
       } else {
         job.snapshot.statusMessage = '等待超时暂未有卡，请稍后再试';
       }
