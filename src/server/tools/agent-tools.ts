@@ -804,16 +804,18 @@ export function registerAgentTools(
           m.legacySessionsPath ? path.dirname(m.legacySessionsPath) : null,
         ])
       );
+      const activeAccounts = data.accounts.filter((a) => !a.frozen);
+      const activeAccountIds = new Set(activeAccounts.map((a) => a.id));
       const filterAccountId = args.accountId?.trim() || undefined;
       const filteredAccounts = filterAccountId
-        ? data.accounts.filter((a) => a.id === filterAccountId)
-        : data.accounts;
+        ? activeAccounts.filter((a) => a.id === filterAccountId)
+        : activeAccounts;
       const filteredRuntimes = filterAccountId
-        ? data.runtimes.filter((r) => r.accountId === filterAccountId)
-        : data.runtimes;
+        ? data.runtimes.filter((r) => r.accountId === filterAccountId && activeAccountIds.has(r.accountId))
+        : data.runtimes.filter((r) => activeAccountIds.has(r.accountId));
       const filteredAlerts = filterAccountId
-        ? data.alerts.filter((al) => al.accountId === filterAccountId)
-        : data.alerts;
+        ? data.alerts.filter((al) => al.accountId === filterAccountId && activeAccountIds.has(al.accountId))
+        : data.alerts.filter((al) => !al.accountId || activeAccountIds.has(al.accountId));
 
       let totals = data.totals;
       if (filterAccountId) {
@@ -854,21 +856,27 @@ export function registerAgentTools(
       const lines: string[] = [];
       if (filteredAccounts.length === 0) {
         lines.push(
-          filterAccountId && data.accounts.length > 0
+          filterAccountId && activeAccounts.length > 0
             ? `Account "${filterAccountId}" not found.`
-            : 'No Colab accounts configured yet. Open Colab GPU panel to sign in or import ~/.colab-accounts.'
+            : filterAccountId && data.accounts.length > 0
+              ? `Account "${filterAccountId}" is not available.`
+              : data.accounts.length > 0
+                ? 'No active Colab accounts currently available. Ask the user to enable or sign in to an account in the Colab GPU panel.'
+                : 'No Colab accounts configured yet. Open Colab GPU panel to sign in or import ~/.colab-accounts.'
         );
       } else {
         for (const a of filteredAccounts) {
+          const eligibleList = a.eligibleGpus ?? a.ccu?.eligibleGpus;
+          const eligiblePart =
+            eligibleList && eligibleList.length > 0 ? ` | eligible=${eligibleList.join('/')}` : '';
+          const rateLimitPart = a.rateLimited412 ? ' [412-cooldown]' : '';
           const autoDrivePart = a.autoMountDrive ? ' | autoDrive=ON' : '';
-          if (a.frozen) {
-            lines.push(`- [${a.label}] (${a.email}): [FROZEN/已冻结]`);
-          } else if (a.ccu) {
+          if (a.ccu) {
             lines.push(
-              `- [${a.label}] (${a.email}): ${a.ccu.currentBalance.toFixed(2)} CU | ${a.ccu.consumptionRateHourly.toFixed(2)} CU/hr | active=${a.ccu.assignmentsCount}${autoDrivePart}`
+              `- [${a.label}] (${a.email}): ${a.ccu.currentBalance.toFixed(2)} CU | ${a.ccu.consumptionRateHourly.toFixed(2)} CU/hr | active=${a.ccu.assignmentsCount}${eligiblePart}${rateLimitPart}${autoDrivePart}`
             );
           } else {
-            lines.push(`- [${a.label}] (${a.email}): ERROR ${a.error || 'unknown'}${autoDrivePart}`);
+            lines.push(`- [${a.label}] (${a.email}): ERROR ${a.error || 'unknown'}${rateLimitPart}${autoDrivePart}`);
           }
         }
       }
@@ -1341,7 +1349,9 @@ export function registerAgentTools(
           .string()
           .min(1)
           .optional()
-          .describe('Optional specific account ID; omit to race across available non-busy funded accounts.'),
+          .describe(
+            'Optional specific account ID; omit in single-session races to disperse across all idle active accounts with 1-IP-per-account affinity.'
+          ),
         maxAccounts: z
           .number()
           .int()
@@ -1349,7 +1359,7 @@ export function registerAgentTools(
           .max(16)
           .optional()
           .describe(
-            'Optional maximum number of free accounts to lock for this race (ignored when accountId is provided). Pass maxAccounts=1 when sibling sessions also need to race concurrently on other accounts.'
+            'Optional maximum number of free accounts to lock (ignored when accountId is provided). Omit in single-session races for best anti-risk-control hit rate; pass maxAccounts=1 only when sibling sessions must race concurrently on separate accounts.'
           ),
         maxDurationSec: z
           .number()

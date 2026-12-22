@@ -3,7 +3,7 @@ name: colab-agent-workflow
 description: "Use this skill whenever an Agent works with Google Colab GPUs via the agy-colab MCP plugin — aligning the installed agy-colab version against existing workspace Colab workflows/tech stacks for minimal incremental upgrades without silent rewrites, checking CU balances and READY runtimes in minimal turns, racing GPUs with server-side long-polling (waitSec + autoClaim) instead of timer polling, updating the Colab Task Pool via event-driven transitions and the zero-token task-ping.mjs CLI (no 5-8m LLM heartbeats), relying on background proxyToken auto-renewal, and releasing GPUs cleanly when finished."
 ---
 
-# Colab GPU Zero-Waste Agent Workflow (`agy-colab` v1.3.6)
+# Colab GPU Zero-Waste Agent Workflow (`agy-colab` v1.3.7)
 
 Follow this protocol whenever using `agy-colab` MCP tools (`colab_*`). Every step is designed to minimize LLM turns and token waste while keeping CU accounting, Task Pool tracking, and multi-session isolation strict.
 
@@ -17,12 +17,12 @@ Follow this protocol whenever using `agy-colab` MCP tools (`colab_*`). Every ste
 
 1. **Installed Version Source (Zero Server Plumbing / Manual User Updates Only)**:
    - Plugin updates are strictly manual user actions notified in the Sidecar UI panel or executed via `update-plugin.mjs`. **Never** query remote GitHub releases or prompt the user to update `agy-colab`.
-   - The heading version above (`agy-colab` v1.3.6 — locked to `package.json` and `plugin.json` by `npm run version:check`, and shared via single-source links across Antigravity, Codex, and DeepSeek Harness) **is** the currently installed version. Fallback if needed: read `<pluginRoot>/plugin.json` beside `dist/colab-run.mjs`.
+   - The heading version above (`agy-colab` v1.3.7 — locked to `package.json` and `plugin.json` by `npm run version:check`, and shared via single-source links across Antigravity, Codex, and DeepSeek Harness) **is** the currently installed version. Fallback if needed: read `<pluginRoot>/plugin.json` beside `dist/colab-run.mjs`.
 2. **Check Existing Workspace Workflow Baseline**:
    - When the user's workspace already contains Colab scripts, launchers, configs, or project instructions (e.g., training/eval scripts, `Makefile`, Colab sections in `AGENTS.md` / `CLAUDE.md`), check for the baseline stamp `# agy-colab-workflow: v<X.Y.Z>` (or `<!-- agy-colab-workflow: v<X.Y.Z> -->` in Markdown). If unstamped, classify the workspace against the Version Capability Evolution Matrix below.
    - **Baseline == installed version** (and no legacy shims remain): run directly with zero migration chatter.
    - **Installed version > baseline** (or legacy patterns are detected): **never** rebuild from scratch or silently rewrite user files. Preserve the established tech stack (framework versions, Python/Conda/uv environment, directory layout, dataset/checkpoint paths, entrypoints, and business logic). Briefly summarize what changed between the project baseline and the installed `agy-colab` version, propose minimal incremental glue/workflow upgrades, and **confirm with the user before editing**.
-   - Whenever creating or upgrading workspace Colab workflow files or docs, record the current baseline stamp `# agy-colab-workflow: v1.3.6` (or `<!-- agy-colab-workflow: v1.3.6 -->` in Markdown).
+   - Whenever creating or upgrading workspace Colab workflow files or docs, record the current baseline stamp `# agy-colab-workflow: v1.3.7` (or `<!-- agy-colab-workflow: v1.3.7 -->` in Markdown).
 3. **Version Capability Evolution Matrix**:
 
 | Workspace Baseline / Legacy Pattern | Upgraded `agy-colab` Capability |
@@ -32,28 +32,42 @@ Follow this protocol whenever using `agy-colab` MCP tools (`colab_*`). Every ste
 | `< v1.3.4` — IDE-bound foreground keep-alive, timer-polled LLM ETA turns | `v1.3.4+` — detached `colab-run.mjs keepalive --daemon` + idle-guarded companion shell heartbeat, 4-tier 0-token `autoEta` via `logs --follow --task-id` / tqdm / Keras / `AGY_PROGRESS` |
 | `< v1.3.5` — single-harness custom glue, `<45s` assign retry wrappers, no headless UI entry | `v1.3.5+` — single-source `--harness codex\|dsh\|all`, capability-gated 18 `colab_*` tools, `127.0.0.1` Web Console via `colab_open_panel` / `colab-run.mjs ui`, 45s assign reconnect + desktop toast/chime |
 | `< v1.3.6` — unstamped workspace workflows, aggressive idle polling | `v1.3.6+` — idle-quiet zero-outbound refresh optimization (`#31`: 5m UI idle-sleep, empty-pool quiet polling, `localOnly` overlays, 5m idle CCU TTL, `paused_idle` backoff, 6h updater cache) + SSOT-locked `# agy-colab-workflow: v<ver>` incremental workflow iteration (`#32`) |
+| `< v1.3.7` — single-account hammering, unaligned proxy affinity, broad VRAM scans | `v1.3.7+` — collision-free 1-IP-per-account `per_account` proxy affinity + spare-node failover, fast-reject soft risk-control stepped backoff & account breathers, progressive `maxAccounts` backfill, frozen-account hiding in `colab_status`, and VRAM-matched multi-account racing presets |
 
 ## 1. Check Status & Claim Directly (1–2 Calls Max)
 
 1. Call `colab_status()` (never call `colab_open_panel` unless the user asks to open the UI).
-2. Inspect the accounts and `Active runtimes` list:
-   - Account lines show `autoDrive=ON` when account-level silent Google Drive auto-mount is enabled; runtime lines show `[Drive:/content/drive]`, `[Drive:mounting]`, or `[Drive:auth_required]` when Drive state is known.
+2. Inspect the active accounts and `Active runtimes` list:
+   - `colab_status` returns only active (unfrozen) accounts. Account lines include `eligible=...` (supported GPU families), `[412-cooldown]` (when an account recently hit 412 quota/concurrency limits), and `autoDrive=ON` (silent Google Drive auto-mount); runtime lines show `[Drive:/content/drive]`, `[Drive:mounting]`, or `[Drive:auth_required]` when Drive state is known.
    - If sufficient `[READY/待用]` cards match your VRAM/spec needs, **skip `colab_discover_ready_cards`** and call `colab_claim_card({ endpoints, owner, note })` (or `{ count, minVramGb, owner }`) directly.
    - If reusing a READY card for a task that relies on datasets, checkpoints, private weights, or batch inference outputs and `[Drive:...]` is not already mounted, confirm concisely whether the user wants Google Drive mounted before starting execution.
    - Both `colab_status` (for READY cards) and `colab_claim_card` return `COLAB_CLI_CONFIG_DIR` (`legacyConfigDir`) directly.
    - Pass `colab_discover_ready_cards` only if you specifically need filtered re-probing across accounts without claiming yet.
 
-## 2. Race & Auto-Claim Without Timer Polling
+## 2. Race & Auto-Claim Without Timer Polling (Anti-Risk-Control)
 
 If you need new GPUs:
 
-1. **Confirm cost & Drive persistence in one turn**:
-   - Explain target specs, card count (`1`–`4`), and Colab CU burn rate, and get explicit user approval before passing `userConfirmed: true`.
-   - **On-demand Google Drive mount prompt (0 extra turns)**: Whenever the task involves datasets, training checkpoint resume, private weights, or batch inference outputs that should persist beyond ephemeral `/content`, ask in this **same confirmation turn** whether to mount Google Drive (`/content/drive`) after the GPU comes up (mentioning if the target account already has `autoDrive=ON`). Skip asking for pure one-off scripts or quick checks that do not need Drive persistence.
-2. **Start + long-poll + auto-claim in one call**:
+1. **Match `specs` precisely to actual VRAM needs (avoid broad high-burn scans or overly narrow 1-spec locks)**:
+   - Use the `eligible=...` list from `colab_status()` and pick a focused 2–3 spec combination matched to the real workload instead of blindly expanding `minVramGb` across high-burn tiers:
+
+| Workload VRAM Need | Recommended `specs` | Rationale |
+| --- | --- | --- |
+| `≤ 16 GB` (light eval / small scripts) | `["L4", "T4"]` or `["T4"]` | High availability, low CU burn |
+| `~24 GB` (video/image inference, 7B–14B) | `["A100_40", "L4"]` | Balances 24G supply with 40G headroom; avoids scarce 80G+ high-burn tiers |
+| `~40 GB` (mid-scale training / 30B quant) | `["A100_40", "A100_80"]` | Focused 2-spec pool without triggering broad-scan throttling |
+| `≥ 80 GB` (large training / 70B+) | `["A100_80", "H100", "G4"]` | High-VRAM pool; confirm higher CU burn rate with the user first |
+
+2. **Confirm cost & Drive persistence in one turn**:
+   - Explain target `specs`, card count (`1`–`4`), and Colab CU burn rate, and get explicit user approval before passing `userConfirmed: true`.
+   - **On-demand Google Drive mount prompt (0 extra turns)**: Whenever the task involves datasets, training checkpoint resume, private weights, or batch inference outputs that should persist beyond ephemeral `/content`, ask in this **same confirmation turn** whether to mount Google Drive (`/content/drive`) after the GPU comes up (mentioning if active accounts already have `autoDrive=ON`). Skip asking for pure one-off scripts or quick checks that do not need Drive persistence.
+3. **Use all idle active accounts by default (1-IP-per-account dispersion)**:
+   - For single-session races, **omit `accountId` and `maxAccounts`** so the engine disperses low-frequency probes across all idle active accounts concurrently with collision-free 1-IP-per-account proxy affinity. Hammering a single account lowers success rate and accelerates Colab soft risk-control.
+   - Reserve `maxAccounts: 1` or an explicit `accountId` **strictly** for true multi-session concurrent racing where sibling sessions need separate accounts.
+4. **Start + long-poll + auto-claim in one call**:
    ```json
    {
-     "specs": ["A100_80", "H100"],
+     "specs": ["A100_40", "L4"],
      "count": 1,
      "owner": "<unique-agent-id>",
      "waitSec": 45,
@@ -61,14 +75,20 @@ If you need new GPUs:
      "userConfirmed": true
    }
    ```
-   - `colab_race_start` blocks up to `45s` on the server until the first card wins or the race finishes, and claims any won READY card atomically.
-3. **Continue long-polling only if still active** (`active: true`):
+   - `colab_race_start` blocks up to `45s` on the server until the first card wins or the race finishes, and claims any won READY card atomically. Default race timeout is `300s` (configurable up to `900s`).
+5. **Continue long-polling only if still active** (`active: true`):
    - Call `colab_race_status({ raceId, waitSec: 45, knownWonCount, autoClaim: true, owner })` directly in sequence (no `schedule` timers, no filler replies between waits).
-4. **Mount Google Drive only if requested & not already mounted**:
+   - **Do not prematurely call `colab_race_stop`** just because the first 45s wait returns `0` cards or `statusMessage` reports anti-risk-control stepped backoff (`已自动降速退避`) — letting the engine pace calmly through Colab throttling waves is expected.
+6. **Risk-control / zero-card failure fallback**:
+   - If a race round ends or times out with `0` cards won:
+     - Report `totalAttempts`, active account count, and any backoff / `412` / `429` / timeout `statusMessage`.
+     - **Never launch an immediate back-to-back retry race** (continuous hammering deepens soft risk-control). Advise cooling down a few minutes first.
+     - Present clear next-step options: (a) cool down a few minutes and retry, (b) adjust/broaden the target `specs` tier, (c) let the user adjust available accounts in the panel, or (d) hand off to manual racing in the Sidecar panel (`colab_open_panel` if requested).
+7. **Mount Google Drive only if requested & not already mounted**:
    - Check the claimed card's `driveMounted` / `driveAutoMountStatus` (`| Drive=/content/drive`, `| Drive=mounting`, `| Drive=auth_required`) returned by `colab_claim_card` or `colab_status`.
    - If `driveMounted: true`, skip calling `colab_mount_drive` (already mounted via auto-mount or prior mount).
    - If the user requested Drive (or `driveAutoMountStatus === "auth_required"` on an `autoDrive=ON` account), call `colab_mount_drive({ endpoint })` — already-authorized accounts mount silently, and first-time accounts return `authUrl` + `accountEmail` for one-time browser approval.
-5. **Concurrent sessions**: Pass `maxAccounts: 1` (or an explicit `accountId`) when sibling sessions also need accounts. Stop only your own race with `colab_race_stop({ raceId, owner })`.
+8. **Stop isolation**: Stop only your own race with `colab_race_stop({ raceId, owner })`.
 
 ## 3. Task Pool & Zero-Token Progress (`task-ping.mjs`)
 

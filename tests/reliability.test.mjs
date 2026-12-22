@@ -1411,8 +1411,29 @@ test('Credential freeze & delete lifecycle: AuthManager guard, buildLiveDashboar
     registerAppOnlyTools(mockServer, 'ui://agy-colab/panel.html', store, auth, mockApi, cache, mockRacer, 'build-freeze-test');
 
     const statusRes = await tools.get('colab_status').handler({});
-    assert.match(statusRes.content[0].text, /\[Frozen Acct\] \(frozen@example\.com\): \[FROZEN\/已冻结\]/);
-    assert.doesNotMatch(statusRes.content[0].text, /Frozen Acct.*ERROR/);
+    assert.doesNotMatch(statusRes.content[0].text, /Frozen Acct|frozen@example\.com|FROZEN/);
+    assert.equal(
+      statusRes.structuredContent.accounts.some((a) => a.id === 'acct-frozen'),
+      false,
+      'colab_status must hide frozen accounts from Agent structuredContent'
+    );
+    assert.equal(statusRes.structuredContent.accounts.length, 1);
+    assert.equal(statusRes.structuredContent.accounts[0].id, 'acct-active');
+    assert.match(statusRes.content[0].text, /eligible=G4\/L4/);
+    assert.match(statusRes.content[0].text, /\[412-cooldown\]/);
+
+    // Explicit query for a frozen accountId must not expose frozen account details to Agent
+    const frozenFilterRes = await tools.get('colab_status').handler({ accountId: 'acct-frozen' });
+    assert.equal(frozenFilterRes.structuredContent.accounts.length, 0);
+    assert.doesNotMatch(frozenFilterRes.content[0].text, /Frozen Acct|frozen@example\.com|FROZEN/);
+
+    // UI-only app_get_dashboard still exposes frozen accounts for user management
+    const uiDashRes = await tools.get('app_get_dashboard').handler({ localOnly: true });
+    assert.equal(
+      uiDashRes.structuredContent.accounts.some((a) => a.id === 'acct-frozen' && a.frozen === true),
+      true,
+      'UI dashboard must continue showing frozen accounts'
+    );
 
     // colab_refresh_card_token rejects explicit frozen account and skips frozen account in scan
     const refreshTok = tools.get('colab_refresh_card_token').handler;

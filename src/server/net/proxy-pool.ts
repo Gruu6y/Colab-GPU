@@ -151,15 +151,20 @@ interface MemoizedActiveResolution {
   proxyUrl: string;
   pool: MemoizedPoolNodes | null;
   activeNodes: ProxyNodeConfig[];
+  nodeIdsSignature: string;
+  nodeIndexById: Map<string, number>;
   errorMsg: string | null;
 }
 
 const EMPTY_PROXY_NODES: ProxyNodeConfig[] = [];
+const EMPTY_NODE_INDEX_MAP = new Map<string, number>();
 const DISABLED_ACTIVE_RESOLUTION: MemoizedActiveResolution = {
   proxyEnabled: false,
   proxyUrl: '',
   pool: null,
   activeNodes: EMPTY_PROXY_NODES,
+  nodeIdsSignature: '',
+  nodeIndexById: EMPTY_NODE_INDEX_MAP,
   errorMsg: null,
 };
 
@@ -664,6 +669,10 @@ export class ProxyPoolManager {
   private lastEnabledNodeCount = 0;
   private memoizedPool: MemoizedPoolNodes | null = null;
   private memoizedActive: MemoizedActiveResolution | null = null;
+  private affinityPoolSignature: string | null = null;
+  private affinityRoster: string[] = [];
+  private affinityRosterBound = false;
+  private readonly accountSlotBindings = new Map<string, string>();
 
   constructor(options?: ProxyPoolManagerOptions) {
     this.now = options?.now ?? (() => Date.now());
@@ -812,15 +821,167 @@ export class ProxyPoolManager {
       }
     }
 
+    const nodeIndexById = new Map<string, number>();
+    for (let i = 0; i < activeNodes.length; i += 1) {
+      nodeIndexById.set(activeNodes[i].id, i);
+    }
+    const nodeIdsSignature = activeNodes.map((n) => n.id).join('\0');
+
     const next: MemoizedActiveResolution = {
       proxyEnabled: true,
       proxyUrl: rawProxyUrl,
       pool,
       activeNodes,
+      nodeIdsSignature,
+      nodeIndexById,
       errorMsg,
     };
     this.memoizedActive = next;
     return next;
+  }
+
+  /**
+   * Sync the active (unfrozen) account roster used by `per_account` affinity so accounts
+   * receive deterministic, collision-free 1-IP-per-account bindings whenever enabled nodes
+   * >= active accounts, and frozen/removed accounts immediately release their IP slots.
+   */
+  public setAffinityAccounts(accountIds: Iterable<string>): void {
+    const unique = new Set<string>();
+    for (const raw of accountIds) {
+      const id = typeof raw === 'string' ? raw.trim() : '';
+      if (id) unique.add(id);
+    }
+    const nextRoster = Array.from(unique).sort();
+    if (
+      nextRoster.length === this.affinityRoster.length &&
+      nextRoster.every((id, i) => id === this.affinityRoster[i])
+    ) {
+      return;
+    }
+    this.affinityRoster = nextRoster;
+    this.affinityRosterBound = false;
+    const allowed = new Set(nextRoster);
+    for (const boundId of Array.from(this.accountSlotBindings.keys())) {
+      if (!allowed.has(boundId)) {
+        this.accountSlotBindings.delete(boundId);
+      }
+    }
+  }
+
+  public getAccountAffinityMap(config: ProxyRoutingConfig): Record<string, string> {
+    const resolved = this.getMemoizedActive(config);
+    if (resolved.errorMsg !== null || resolved.activeNodes.length === 0) {
+      return {};
+    }
+    if (this.affinityRoster.length > 0) {
+      this.resolvePerAccountPreferredIndex(resolved, this.affinityRoster[0]);
+    } else if (this.accountSlotBindings.size > 0) {
+      const firstBound = this.accountSlotBindings.keys().next().value;
+      if (firstBound !== undefined) {
+        this.resolvePerAccountPreferredIndex(resolved, firstBound);
+      }
+    }
+    const result: Record<string, string> = {};
+    for (const [acctId, nodeId] of this.accountSlotBindings.entries()) {
+      if (resolved.nodeIndexById.has(nodeId)) {
+        result[acctId] = nodeId;
+      }
+    }
+    return result;
+  }
+
+  private resolvePerAccountPreferredIndex(
+    resolved: MemoizedActiveResolution,
+    accountId: string
+  ): number {
+    const activeNodes = resolved.activeNodes;
+    const nodeCount = activeNodes.length;
+    if (nodeCount <= 1) {
+      return 0;
+    }
+
+    const signature = resolved.nodeIdsSignature;
+    const nodeIndexById = resolved.nodeIndexById;
+
+    // O(1) zero-allocation steady-state fast path
+    if (signature === this.affinityPoolSignature && this.affinityRosterBound) {
+      const existingNodeId = this.accountSlotBindings.get(accountId);
+      if (existingNodeId !== undefined) {
+        const existingIdx = nodeIndexById.get(existingNodeId);
+        if (existingIdx !== undefined) {
+          return existingIdx;
+        }
+      }
+    }
+
+    if (signature !== this.affinityPoolSignature) {
+      this.affinityPoolSignature = signature;
+      this.affinityRosterBound = false;
+      for (const [acctId, boundNodeId] of Array.from(this.accountSlotBindings.entries())) {
+        if (!nodeIndexById.has(boundNodeId)) {
+          this.accountSlotBindings.delete(acctId);
+        }
+      }
+      // If pool grew or changed so an existing node is now over-subscribed vs ideal balance,
+      // evict excess bindings from overloaded nodes to immediately restore 1-IP-per-account isolation.
+      const totalKnown = Math.max(this.accountSlotBindings.size, this.affinityRoster.length);
+      const maxIdealLoad = Math.max(1, Math.ceil(totalKnown / nodeCount));
+      const seenPerNode = new Map<string, number>();
+      for (const acctId of Array.from(this.accountSlotBindings.keys()).sort()) {
+        const boundNodeId = this.accountSlotBindings.get(acctId)!;
+        const count = (seenPerNode.get(boundNodeId) ?? 0) + 1;
+        if (count > maxIdealLoad) {
+          this.accountSlotBindings.delete(acctId);
+        } else {
+          seenPerNode.set(boundNodeId, count);
+        }
+      }
+    }
+
+    const loads = new Array<number>(nodeCount).fill(0);
+    for (const boundNodeId of this.accountSlotBindings.values()) {
+      const idx = nodeIndexById.get(boundNodeId);
+      if (idx !== undefined) {
+        loads[idx] += 1;
+      }
+    }
+
+    const assignAccount = (targetId: string): number => {
+      const existingNodeId = this.accountSlotBindings.get(targetId);
+      if (existingNodeId !== undefined) {
+        const existingIdx = nodeIndexById.get(existingNodeId);
+        if (existingIdx !== undefined) {
+          return existingIdx;
+        }
+      }
+      let minLoad = loads[0];
+      for (let i = 1; i < nodeCount; i += 1) {
+        if (loads[i] < minLoad) minLoad = loads[i];
+      }
+      const startIdx = fnv1a32(targetId) % nodeCount;
+      let chosenIdx = startIdx;
+      for (let offset = 0; offset < nodeCount; offset += 1) {
+        const idx = (startIdx + offset) % nodeCount;
+        if (loads[idx] === minLoad) {
+          chosenIdx = idx;
+          break;
+        }
+      }
+      this.accountSlotBindings.set(targetId, activeNodes[chosenIdx].id);
+      loads[chosenIdx] += 1;
+      return chosenIdx;
+    };
+
+    if (!this.affinityRosterBound) {
+      for (const rosterId of this.affinityRoster) {
+        if (!this.accountSlotBindings.has(rosterId)) {
+          assignAccount(rosterId);
+        }
+      }
+      this.affinityRosterBound = true;
+    }
+
+    return assignAccount(accountId);
   }
 
   /**
@@ -918,8 +1079,7 @@ export class ProxyPoolManager {
     let isFallback = false;
 
     if (strategy === 'per_account' && options?.accountId) {
-      const hash = fnv1a32(options.accountId);
-      const preferredIdx = hash % activeNodes.length;
+      const preferredIdx = this.resolvePerAccountPreferredIndex(resolved, options.accountId);
       const preferred = activeNodes[preferredIdx];
       const preferredState = this.ensureState(preferred.id, preferred.url);
       const preferredExcluded = Boolean(exclude?.has(preferred.id));
@@ -929,8 +1089,24 @@ export class ProxyPoolManager {
         chosen = preferred;
         isFallback = !preferredState.healthy;
       } else if (healthyNonCooling.length > 0) {
-        // Consistent-ring failover starting immediately after preferredIdx
-        chosen = this.pickFromRing(activeNodes, preferredIdx, new Set(healthyNonCooling.map((n) => n.id)));
+        // Consistent-ring failover: prefer unclaimed spare nodes not bound to another active account
+        const claimedByOthers = new Set<string>();
+        for (const [acctId, nodeId] of this.accountSlotBindings.entries()) {
+          if (acctId !== options.accountId) {
+            claimedByOthers.add(nodeId);
+          }
+        }
+        const unclaimedHealthyIds = new Set<string>();
+        for (const n of healthyNonCooling) {
+          if (!claimedByOthers.has(n.id)) {
+            unclaimedHealthyIds.add(n.id);
+          }
+        }
+        const failoverIds =
+          unclaimedHealthyIds.size > 0
+            ? unclaimedHealthyIds
+            : new Set(healthyNonCooling.map((n) => n.id));
+        chosen = this.pickFromRing(activeNodes, preferredIdx, failoverIds);
         isFallback = true;
       } else if (nonCooling.length > 0) {
         chosen = this.pickFromRing(activeNodes, preferredIdx, new Set(nonCooling.map((n) => n.id)));

@@ -101,6 +101,11 @@ export function registerAppOnlyTools(
     },
   };
 
+  const syncProxyAffinityAccounts = async (): Promise<void> => {
+    const accounts = await store.listAccounts().catch(() => []);
+    globalProxyPool.setAffinityAccounts(accounts.filter((a) => !a.frozen).map((a) => a.id));
+  };
+
   registerAppTool(
     server,
     'app_get_dashboard',
@@ -382,6 +387,7 @@ export function registerAppOnlyTools(
     },
     async (args) => {
       const account = await auth.completeOAuthLogin(args);
+      await syncProxyAffinityAccounts();
       cache?.invalidateAccount(account.id);
       const ccu = await api.getCcuInfo(account.id).catch(() => null);
       return {
@@ -425,6 +431,7 @@ export function registerAppOnlyTools(
     },
     async (args) => {
       const account = await importLegacyAccount(store, auth, args);
+      await syncProxyAffinityAccounts();
       cache?.invalidateAccount(account.id);
       const ccu = await api.getCcuInfo(account.id).catch(() => null);
       return {
@@ -522,6 +529,7 @@ export function registerAppOnlyTools(
           throw new Error(`账号不存在: ${args.accountId}`);
         }
         await store.pruneMissingLeases(args.accountId, new Set());
+        await syncProxyAffinityAccounts();
         keepAlive?.untrackAccount(args.accountId);
         auth.invalidateToken(args.accountId);
         cache?.invalidateAccount(args.accountId);
@@ -536,6 +544,7 @@ export function registerAppOnlyTools(
       if (!account) {
         throw new Error(`账号不存在: ${args.accountId}`);
       }
+      await syncProxyAffinityAccounts();
       cache?.invalidateAccount(args.accountId);
       return {
         content: [{ type: 'text', text: `Unfrozen ${account.label}` }],
@@ -593,6 +602,7 @@ export function registerAppOnlyTools(
       }
 
       const removed = await store.removeAccount(args.accountId);
+      await syncProxyAffinityAccounts();
       keepAlive?.untrackAccount(args.accountId);
       auth.invalidateToken(args.accountId);
       cache?.invalidateAccount(args.accountId);

@@ -238,7 +238,7 @@ test('RaceManager multi-select concurrent race keeps exact target count across m
   }
 });
 
-test('RaceManager single-card selection fans out 2 concurrent workers for max intensity', async () => {
+test('RaceManager single-card selection defaults to 1 worker per spec for anti-risk-control and respects explicit workersPerSpec override', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-single-fanout-'));
   const dataDir = path.join(tmpDir, 'data');
 
@@ -305,7 +305,27 @@ test('RaceManager single-card selection fans out 2 concurrent workers for max in
     }
 
     assert.equal(manager.getSnapshot()?.status, 'completed');
-    assert.equal(maxInFlight, 2, 'Single card selection must run 2 parallel workers');
+    assert.equal(maxInFlight, 1, 'Single card selection must default to 1 worker per spec to avoid risk-control hammering');
+
+    // Explicit workersPerSpec: 2 still fans out 2 parallel workers when configured
+    inFlight = 0;
+    maxInFlight = 0;
+    calls = 0;
+    const fanoutMgr = new racerMod.RaceManager(store, fakeApi, undefined, {
+      sleepFn: fastSleep,
+      randomFn: () => 0.5,
+      workersPerSpec: 2,
+      launchStaggerMaxMs: 20,
+      noCapacityDelayRangeMs: [2, 4],
+      cleanupSecondPassDelayMs: 5,
+    });
+    await fanoutMgr.start({ specs: ['G4'], count: 1 });
+    for (let i = 0; i < 80; i++) {
+      if (fanoutMgr.getSnapshot()?.status === 'completed') break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(fanoutMgr.getSnapshot()?.status, 'completed');
+    assert.equal(maxInFlight, 2, 'Explicit workersPerSpec: 2 should allow 2 parallel workers');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -413,6 +433,8 @@ test('RaceManager adaptive AIMD halves concurrency on 429, honors retryAfterMs, 
       launchStaggerMaxMs: 0,
       maxPerAccountConcurrency: 4,
       aimdRecoveryStreak: 6,
+      fastRejectThresholdMs: 0,
+      noCapacityStreakStep: 100,
       noCapacityDelayRangeMs: [2, 4],
       account429BreatherMs: 25,
       cleanupSecondPassDelayMs: 5,
@@ -940,12 +962,12 @@ test('RaceManager surfaces cleanupWarnings and statusMessage warning when stopAn
     const allocated = [];
     const fakeApi = {
       async getCcuInfo() {
-        return { currentBalance: 50, balanceKnown: true, consumptionRateHourly: 1, assignmentsCount: 0, eligibleGpus: ['G4'] };
+        return { currentBalance: 50, balanceKnown: true, consumptionRateHourly: 1, assignmentsCount: 0, eligibleGpus: ['G4', 'H100'] };
       },
       async listAssignments() {
         return allocated.map((ep) => ({ endpoint: ep, accelerator: 'G4', variant: 'GPU', machineShape: 'STANDARD' }));
       },
-      async assignGpu() {
+      async assignGpu(_accountId, opts) {
         seq += 1;
         await new Promise((r) => setTimeout(r, 10));
         const ep = `m-s-cw-${seq}`;
@@ -953,7 +975,7 @@ test('RaceManager surfaces cleanupWarnings and statusMessage warning when stopAn
         return {
           ok: true,
           endpoint: ep,
-          accelerator: 'G4',
+          accelerator: opts.accelerator || 'G4',
           machineShape: 'Standard',
           runtimeProxyInfo: { token: 'tok', url: `https://${ep}.colab.example.com`, tokenExpiresInSeconds: 3600 },
         };
@@ -971,7 +993,7 @@ test('RaceManager surfaces cleanupWarnings and statusMessage warning when stopAn
       cleanupSecondPassDelayMs: 5,
     });
 
-    await manager.start({ specs: ['G4'], count: 1 });
+    await manager.start({ specs: ['G4', 'H100'], count: 1 });
     for (let i = 0; i < 80; i++) {
       if (manager.getSnapshot()?.status === 'completed') break;
       await new Promise((r) => setTimeout(r, 15));
@@ -3671,6 +3693,223 @@ test('RaceManager triggers debounced/immediate notifications, updates backendSou
     assert.equal(snap5?.status, 'failed');
     assert.equal(snap5?.wonCount, 0);
     assert.equal(notifyCalls.length, 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('RaceManager anti-risk-control: fast-reject NO_CAPACITY steps down concurrency to 1, applies stepped backoff + breather, never accelerates AIMD, and reports soft risk-control status', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-soft-risk-'));
+  const dataDir = path.join(tmpDir, 'data');
+
+  try {
+    const { store: storeMod, racer: racerMod } = mods;
+    const store = new storeMod.PluginStore(dataDir);
+    await store.ensureInitialized();
+    await store.saveAccount(
+      {
+        id: 'acct-risk',
+        label: 'RiskAcct',
+        email: 'risk@example.com',
+        source: 'oauth',
+        createdAt: new Date().toISOString(),
+      },
+      makeCreds('risk')
+    );
+
+    let fakeNow = Date.parse('2026-12-22T12:00:00.000Z');
+    const observedSleeps = [];
+    let calls = 0;
+    let inFlight = 0;
+    let peakInitial = 0;
+    let peakAfterBackoff = 0;
+    let sawRunningSoftRiskStatus = false;
+
+    const fakeApi = {
+      async getCcuInfo() {
+        return {
+          currentBalance: 100,
+          balanceKnown: true,
+          consumptionRateHourly: 0,
+          assignmentsCount: 0,
+          eligibleGpus: ['A100', 'L4'],
+        };
+      },
+      async listAssignments() {
+        return [];
+      },
+      async assignGpu() {
+        inFlight += 1;
+        calls += 1;
+        const myCall = calls;
+        const reqStart = fakeNow;
+        if (myCall <= 2) {
+          peakInitial = Math.max(peakInitial, inFlight);
+        } else if (myCall >= 5) {
+          peakAfterBackoff = Math.max(peakAfterBackoff, inFlight);
+        }
+        await new Promise((r) => setTimeout(r, 3));
+        // Simulate fast 300ms rejection (< fastRejectThresholdMs=2500ms)
+        fakeNow = Math.max(fakeNow, reqStart + 300);
+        inFlight -= 1;
+        return { ok: false, code: 'NO_CAPACITY', status: 503, message: 'fast reject' };
+      },
+      async stopAndVerify() {
+        return { stopped: true, remainingCount: 0, remainingEndpoints: [] };
+      },
+    };
+
+    const manager = new racerMod.RaceManager(store, fakeApi, undefined, {
+      nowFn: () => fakeNow,
+      sleepFn: async (ms, signal) => {
+        observedSleeps.push(ms);
+        const target = fakeNow + ms;
+        const snap = manager.getSnapshot();
+        if (snap && snap.status === 'running' && snap.statusMessage.includes('软风控')) {
+          sawRunningSoftRiskStatus = true;
+        }
+        if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+        await new Promise((r) => setTimeout(r, Math.max(2, Math.round(ms / 400))));
+        if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+        fakeNow = Math.max(fakeNow, target);
+      },
+      randomFn: () => 0.5,
+      launchStaggerMaxMs: 0,
+      cleanupSecondPassDelayMs: 0,
+      aimdRecoveryStreak: 3, // Even with low recovery streak, fast-rejects must NEVER recover concurrency
+    });
+
+    // Run briefly until wallTimer aborts after ~12+ fast-reject calls
+    await manager.start({ specs: ['A100_40', 'L4'], count: 1, maxDurationMs: 280 });
+    for (let i = 0; i < 150; i += 1) {
+      const s = manager.getSnapshot();
+      if (s && s.status !== 'running' && s.status !== 'cleaning') break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    const finalSnap = manager.getSnapshot();
+    assert.equal(finalSnap?.status, 'failed');
+    assert.ok(calls >= 8, `Expected >=8 attempts to exercise stepped backoff, got ${calls}`);
+    assert.equal(peakInitial, 2, 'Initial 2-spec race should allow up to default maxPerAccountConcurrency=2');
+    assert.equal(
+      peakAfterBackoff,
+      1,
+      `Fast-reject soft risk-control must tighten per-account concurrency to 1 without AIMD re-acceleration, got ${peakAfterBackoff}`
+    );
+    assert.equal(sawRunningSoftRiskStatus, true, 'Running statusMessage must report soft risk-control backoff');
+    assert.ok(
+      observedSleeps.some((ms) => ms >= 6400),
+      `Expected soft-risk account breather >= 6400ms, got ${JSON.stringify(observedSleeps)}`
+    );
+    assert.ok(
+      observedSleeps.some((ms) => ms >= 4000 && ms < 6400),
+      `Expected stepped NO_CAPACITY backoff >= 4000ms, got ${JSON.stringify(observedSleeps)}`
+    );
+    assert.match(finalSnap.statusMessage, /软风控.*冷却/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('RaceManager maxAccounts progressive preflight backfill skips 0-CU, non-entitled, and failed-baseline accounts and releases skipped locks', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-backfill-'));
+  const dataDir = path.join(tmpDir, 'data');
+
+  try {
+    const { store: storeMod, racer: racerMod } = mods;
+    const store = new storeMod.PluginStore(dataDir);
+    await store.ensureInitialized();
+
+    const createdAt = new Date().toISOString();
+    for (const [id, label] of [
+      ['acct-zero', 'ZeroCU'],
+      ['acct-t4only', 'T4Only'],
+      ['acct-broken', 'BrokenList'],
+      ['acct-good', 'FundedA100'],
+    ]) {
+      await store.saveAccount(
+        { id, label, email: `${id}@example.com`, source: 'oauth', createdAt },
+        makeCreds(id)
+      );
+    }
+
+    const assignTouched = [];
+    let allowWin = false;
+    const api = {
+      async getCcuInfo(accountId) {
+        if (accountId === 'acct-zero') {
+          return { currentBalance: 0, balanceKnown: true, consumptionRateHourly: 0, assignmentsCount: 0, eligibleGpus: ['A100', 'L4'] };
+        }
+        if (accountId === 'acct-t4only') {
+          return { currentBalance: 120, balanceKnown: true, consumptionRateHourly: 0, assignmentsCount: 0, eligibleGpus: ['T4'] };
+        }
+        return { currentBalance: 150, balanceKnown: true, consumptionRateHourly: 0, assignmentsCount: 0, eligibleGpus: ['A100', 'L4', 'T4'] };
+      },
+      async listAssignments(accountId) {
+        if (accountId === 'acct-broken') {
+          throw new Error('503 preflight list failure');
+        }
+        return [];
+      },
+      async assignGpu(accountId, opts) {
+        assignTouched.push(accountId);
+        if (!allowWin) {
+          await new Promise((r) => setTimeout(r, 20));
+          return { ok: false, code: 'NO_CAPACITY', status: 503, message: 'busy' };
+        }
+        return {
+          ok: true,
+          endpoint: `m-s-${accountId}-${opts.accelerator}`,
+          accelerator: opts.accelerator,
+          machineShape: 'Standard',
+          runtimeProxyInfo: { token: 'tok', url: `https://${accountId}.colab.example.com`, tokenExpiresInSeconds: 3600 },
+        };
+      },
+      async stopAndVerify() {
+        return { stopped: true, remainingCount: 0, remainingEndpoints: [] };
+      },
+    };
+
+    const manager = new racerMod.RaceManager(store, api, undefined, fastRaceOpts());
+
+    // maxAccounts: 1 must backfill past acct-zero (0 CU), acct-t4only (not entitled to A100_40),
+    // and acct-broken (listAssignments failed) to select acct-good!
+    const snapA = await manager.start({
+      specs: ['A100_40'],
+      count: 1,
+      maxAccounts: 1,
+      owner: 'session-a100',
+    });
+    assert.deepEqual(snapA.accountIds, ['acct-good']);
+    assert.equal(snapA.activeAccountCount, 1);
+
+    // Persisted lock must ONLY hold acct-good (skipped accounts immediately released!)
+    const persisted = store.readRaceStateSync();
+    assert.deepEqual(persisted.activeJobs[snapA.id].lockedAccountIds, ['acct-good']);
+
+    // Sibling session requesting T4 with maxAccounts: 1 can concurrently lock acct-t4only!
+    const snapB = await manager.start({
+      specs: ['T4'],
+      count: 1,
+      maxAccounts: 1,
+      owner: 'session-t4',
+    });
+    assert.deepEqual(snapB.accountIds, ['acct-t4only']);
+
+    allowWin = true;
+    const deadline = Date.now() + 4000;
+    while (manager.isRunning() && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    const doneA = manager.getSnapshot(snapA.id);
+    const doneB = manager.getSnapshot(snapB.id);
+    assert.equal(doneA?.status, 'completed');
+    assert.equal(doneA?.wonCards[0]?.accountId, 'acct-good');
+    assert.equal(doneB?.status, 'completed');
+    assert.equal(doneB?.wonCards[0]?.accountId, 'acct-t4only');
+    assert.equal(assignTouched.includes('acct-zero'), false);
+    assert.equal(assignTouched.includes('acct-broken'), false);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

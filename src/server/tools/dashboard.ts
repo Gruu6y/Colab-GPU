@@ -403,6 +403,7 @@ async function overlayLocalDashboardState(params: {
     store.getHubPublicState(),
     store.listRuntimeSessions().catch(() => ({} as Record<string, RuntimeSessionRecord>)),
   ]);
+  globalProxyPool.setAffinityAccounts(accountMetas.filter((m) => !m.frozen).map((m) => m.id));
 
   const expiringBatches = await Promise.all(
     accountMetas.map((m) => store.getAccountExpiringBatch(m.id))
@@ -649,6 +650,7 @@ export async function buildLiveDashboard(
         store.listTasks('running'),
         store.listRuntimeSessions().catch(() => ({} as Record<string, RuntimeSessionRecord>)),
       ]);
+      globalProxyPool.setAffinityAccounts(accountMetas.filter((m) => !m.frozen).map((m) => m.id));
 
       const rateLimitedIds = racer?.getRateLimitedAccounts();
       const hasLegacyStoreByAccountId = new Map<string, boolean>(
