@@ -472,6 +472,7 @@ export class ColabApiClient {
       {
         method: 'POST',
         headers: { 'X-Goog-Colab-Token': getResp.token },
+        body: '{}',
       }
     );
   }
@@ -592,6 +593,7 @@ export class ColabApiClient {
       const postRes = await this.requestAssignRaw(accountId, assignPath, {
         method: 'POST',
         headers: { 'X-Goog-Colab-Token': xsrfToken },
+        body: '{}',
         timeoutMs: ASSIGN_POST_TIMEOUT_MS,
         allowFailover: false,
         recordTimeoutAsNodeFailure: false,

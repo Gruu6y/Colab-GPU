@@ -21,12 +21,17 @@ import {
 import type { DashboardCache } from '../state/dashboard-cache.js';
 import {
   importLegacyAccount,
-  readLegacySessionMap,
   removeLegacySessionByEndpointAsync,
   scanLegacyAccounts,
 } from '../state/legacy-sync.js';
 import type { HfTokenPublicView, PluginConfig, PluginStore } from '../state/store.js';
 import type { PluginUpdater } from '../updater/updater.js';
+import {
+  buildAdoptedSessionName,
+  findLiveAssignmentForEndpoint,
+  isGenericSessionName,
+  persistAdoptedRuntimeSession,
+} from './adopt.js';
 import { buildLiveDashboard } from './dashboard.js';
 
 const proxyNodeInputSchema = z.object({
@@ -717,53 +722,56 @@ export function registerAppOnlyTools(
 
       if (args.state === 'ready') {
         let lease = await store.releaseCardToReady(cleanEndpoint, fallbackMeta);
+        let adopted = false;
+        let sessionPersisted = false;
+        let adoptedTokenExpiresInSeconds = 0;
+
         if (!lease) {
-          let resolvedAccountId = fallbackMeta.accountId;
-          let resolvedSessionName = fallbackMeta.sessionName;
-          let resolvedAccelerator = fallbackMeta.accelerator;
-          let resolvedShape = fallbackMeta.machineShape;
+          adopted = true;
+          const live = await findLiveAssignmentForEndpoint(
+            store,
+            api,
+            cleanEndpoint,
+            fallbackMeta.accountId
+          );
 
-          if (!resolvedAccountId || !resolvedAccelerator) {
-            const metas = await store.listAccounts();
-            for (const m of metas) {
-              if (m.frozen) continue;
-              const active = await api.listAssignments(m.id).catch(() => []);
-              const liveAssignment = active.find((a) => a.endpoint === cleanEndpoint);
-              if (!liveAssignment) continue;
-
-              const legacyMap = readLegacySessionMap(m.legacySessionsPath);
-              const legacy = legacyMap[cleanEndpoint];
-              const rawShape = String(liveAssignment.machineShape ?? '').toUpperCase();
-              const shapeFromLive: 'High-RAM' | 'Standard' =
-                liveAssignment.machineShape === 1 ||
-                rawShape === '1' ||
-                rawShape.includes('HM') ||
-                rawShape.includes('HIGH')
-                  ? 'High-RAM'
-                  : 'Standard';
-
-              resolvedAccountId = resolvedAccountId || m.id;
-              resolvedSessionName = resolvedSessionName || legacy?.name || cleanEndpoint;
-              resolvedAccelerator =
-                resolvedAccelerator || String(liveAssignment.accelerator || legacy?.accelerator || 'GPU');
-              resolvedShape = resolvedShape || shapeFromLive;
-              break;
-            }
-          }
-
+          const resolvedAccountId = fallbackMeta.accountId || live?.account.id;
           if (!resolvedAccountId) {
             throw new Error('无法确定显卡所属账号，请刷新面板后重试');
           }
 
+          const resolvedAccelerator =
+            fallbackMeta.accelerator || live?.accelerator || 'GPU';
+          const resolvedShape = fallbackMeta.machineShape || live?.machineShape || 'Standard';
+          const resolvedSessionName = !isGenericSessionName(fallbackMeta.sessionName, cleanEndpoint)
+            ? fallbackMeta.sessionName!.trim()
+            : live?.legacy?.name || buildAdoptedSessionName(resolvedAccelerator, cleanEndpoint);
+
           lease = await store.registerReadyCard({
             endpoint: cleanEndpoint,
-            sessionName: resolvedSessionName || cleanEndpoint,
+            sessionName: resolvedSessionName,
             accountId: resolvedAccountId,
-            accelerator: resolvedAccelerator || 'GPU',
-            machineShape: resolvedShape || 'Standard',
+            accelerator: resolvedAccelerator,
+            machineShape: resolvedShape,
             vramGb: fallbackMeta.vramGb ?? null,
-            note: args.note?.trim() || '面板手动设为待用',
+            note: args.note?.trim() || (live ? '网页/外部显卡接管待用' : '面板手动设为待用'),
           });
+
+          if (live && live.proxyUrl && live.proxyToken) {
+            const persisted = await persistAdoptedRuntimeSession(store, {
+              endpoint: cleanEndpoint,
+              account: live.account,
+              accountId: resolvedAccountId,
+              sessionName: resolvedSessionName,
+              accelerator: resolvedAccelerator,
+              machineShape: resolvedShape,
+              proxyUrl: live.proxyUrl,
+              proxyToken: live.proxyToken,
+              tokenExpiresInSeconds: live.tokenExpiresInSeconds,
+            });
+            sessionPersisted = persisted.sessionPersisted;
+            adoptedTokenExpiresInSeconds = live.tokenExpiresInSeconds;
+          }
         }
 
         if (lease.accountId) {
@@ -774,18 +782,84 @@ export function registerAppOnlyTools(
               isGhost: false,
               leaseState: 'ready',
               leaseKeepAlive: lease.keepAliveEnabled,
+              ...(adoptedTokenExpiresInSeconds > 0
+                ? { tokenExpiresInSeconds: adoptedTokenExpiresInSeconds }
+                : {}),
             })
             .catch(() => {});
         }
         const leases = await store.getLeases();
         return {
-          content: [{ type: 'text', text: `Lease set to READY for ${cleanEndpoint}` }],
-          structuredContent: { leases, lease } as unknown as Record<string, unknown>,
+          content: [
+            {
+              type: 'text',
+              text: adopted
+                ? `Adopted external GPU ${cleanEndpoint} into READY pool`
+                : `Lease set to READY for ${cleanEndpoint}`,
+            },
+          ],
+          structuredContent: {
+            leases,
+            lease,
+            adopted,
+            sessionPersisted,
+          } as unknown as Record<string, unknown>,
         };
       }
 
-      const leases = await store.updateLease(cleanEndpoint, args.owner, args.note || '', fallbackMeta);
+      const existingBeforeUpdate = await store.getLeases();
+      const hadExistingLease = Boolean(existingBeforeUpdate[cleanEndpoint]);
+      let adoptedTokenExpiresInSeconds = 0;
+      let sessionPersisted = false;
+      const effectiveMeta = { ...fallbackMeta };
+      let liveForOwnerAdopt: Awaited<ReturnType<typeof findLiveAssignmentForEndpoint>> = null;
+
+      if (!hadExistingLease && args.owner.trim()) {
+        liveForOwnerAdopt = await findLiveAssignmentForEndpoint(
+          store,
+          api,
+          cleanEndpoint,
+          fallbackMeta.accountId
+        );
+        if (liveForOwnerAdopt) {
+          effectiveMeta.accountId = effectiveMeta.accountId || liveForOwnerAdopt.account.id;
+          effectiveMeta.accelerator = effectiveMeta.accelerator || liveForOwnerAdopt.accelerator;
+          effectiveMeta.machineShape = effectiveMeta.machineShape || liveForOwnerAdopt.machineShape;
+          if (isGenericSessionName(effectiveMeta.sessionName, cleanEndpoint)) {
+            effectiveMeta.sessionName =
+              liveForOwnerAdopt.legacy?.name ||
+              buildAdoptedSessionName(liveForOwnerAdopt.accelerator, cleanEndpoint);
+          }
+        }
+      }
+
+      const leases = await store.updateLease(cleanEndpoint, args.owner, args.note || '', effectiveMeta);
       const updatedLease = leases[cleanEndpoint] ?? null;
+
+      if (
+        !hadExistingLease &&
+        liveForOwnerAdopt &&
+        liveForOwnerAdopt.proxyUrl &&
+        liveForOwnerAdopt.proxyToken &&
+        updatedLease?.accountId
+      ) {
+        const persisted = await persistAdoptedRuntimeSession(store, {
+          endpoint: cleanEndpoint,
+          account: liveForOwnerAdopt.account,
+          accountId: updatedLease.accountId,
+          sessionName:
+            updatedLease.sessionName ||
+            buildAdoptedSessionName(liveForOwnerAdopt.accelerator, cleanEndpoint),
+          accelerator: updatedLease.accelerator || liveForOwnerAdopt.accelerator,
+          machineShape: updatedLease.machineShape || liveForOwnerAdopt.machineShape,
+          proxyUrl: liveForOwnerAdopt.proxyUrl,
+          proxyToken: liveForOwnerAdopt.proxyToken,
+          tokenExpiresInSeconds: liveForOwnerAdopt.tokenExpiresInSeconds,
+        });
+        sessionPersisted = persisted.sessionPersisted;
+        adoptedTokenExpiresInSeconds = liveForOwnerAdopt.tokenExpiresInSeconds;
+      }
+
       if (updatedLease?.accountId) {
         await keepAlive
           ?.onLeaseUpdated({
@@ -794,12 +868,20 @@ export function registerAppOnlyTools(
             isGhost: false,
             leaseState: updatedLease.state === 'ready' ? 'ready' : 'in_use',
             leaseKeepAlive: updatedLease.keepAliveEnabled,
+            ...(adoptedTokenExpiresInSeconds > 0
+              ? { tokenExpiresInSeconds: adoptedTokenExpiresInSeconds }
+              : {}),
           })
           .catch(() => {});
       }
       return {
         content: [{ type: 'text', text: `Lease updated for ${cleanEndpoint}` }],
-        structuredContent: { leases, lease: updatedLease } as unknown as Record<string, unknown>,
+        structuredContent: {
+          leases,
+          lease: updatedLease,
+          adopted: !hadExistingLease && Boolean(args.owner.trim()),
+          sessionPersisted,
+        } as unknown as Record<string, unknown>,
       };
     }
   );
