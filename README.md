@@ -4,7 +4,7 @@
 
 # Colab GPU
 
-**Sub-Second Direct-API Colab GPU Racer, Native Runtime Executor & Zero-Token Agent Task Pool**
+**Direct Colab Public API (`v1beta`) GPU Racer, Zero-`gcloud` PKCE Auth, Native Runtime Executor & Zero-Token Agent Task Pool**
 
 **English (Current)** | [简体中文](./docs/README.zh-CN.md)
 
@@ -14,7 +14,8 @@
   <a href="https://github.com/Gruu6y/Colab-GPU/releases"><img src="https://img.shields.io/github/v/release/Gruu6y/Colab-GPU?style=flat-square&color=3186ff&label=Release" alt="Latest Release" /></a>
   <img src="https://img.shields.io/badge/Version-1.3.8-0f172a?style=flat-square" alt="Version 1.3.8" />
   <img src="https://img.shields.io/badge/Grab%20Speed-Sub--Second%20API%20Race-ef4444?style=flat-square" alt="Sub-Second API Race" />
-  <img src="https://img.shields.io/badge/Protocol-Colab%20API%20%2B%20OAuth2%20PKCE-f59e0b?style=flat-square" alt="Colab API + OAuth2 PKCE" />
+  <img src="https://img.shields.io/badge/Protocol-Colab%20Public%20API%20(v1beta)%20%2B%20OAuth2%20PKCE-f59e0b?style=flat-square" alt="Colab Public API (v1beta) + OAuth2 PKCE" />
+  <img src="https://img.shields.io/badge/GCP%20Quota-Zero--gcloud%20Free%20Bootstrap-0ea5e9?style=flat-square" alt="Zero-gcloud Free GCP Quota Bootstrap" />
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-1e293b?style=flat-square" alt="Platform" />
   <img src="https://img.shields.io/badge/Node-%3E%3D22.0.0-16a34a?style=flat-square" alt="Node >= 22" />
   <a href="https://github.com/Gruu6y/Colab-GPU/actions"><img src="https://img.shields.io/github/actions/workflow/status/Gruu6y/Colab-GPU/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" /></a>
@@ -28,26 +29,26 @@
   <img src="docs/images/hero-dark.png" width="100%" alt="Colab GPU v1.3.8 Bilingual Sidecar Console" />
 </picture>
 
-<sub>Real dark &amp; light screenshots from the compiled <code>dist/ui/index.html</code> bundle using fictional <code>@example.com</code> accounts — zero real credentials or workspaces. Switch <code>EN / 中文</code> live from the top-right toggle.</sub>
+<sub>Real dark &amp; light screenshots from the compiled <code>dist/ui/index.html</code> bundle using fictional <code>@example.com</code> accounts (zero real credentials or workspaces) — showcasing auto-detected <code>Pro+ / Pro</code> subscription tier badges (<code>/v1beta/subscription</code>), <code>(accelerator, shape)</code> eligibility filtering, and <code>v1beta/runtimes</code> racing. Switch <code>EN / 中文</code> live from the top-right toggle.</sub>
 
 </div>
 
 > **Scope & Non-Affiliation**: Independent open-source project (`GPL-3.0-only`), **not affiliated with or endorsed by Google LLC**. Supports **Google Antigravity** natively (`ui://` Sidecar), one-command single-source `--harness` registration for **Codex** and **DeepSeek Harness**, and **zero-code-change compatibility with any standard MCP client** (Claude Code, Cursor, Windsurf, Gemini CLI, Cline, Zed, etc.) — want a dedicated one-command `--harness` installer preset? **[Request a Harness Preset](https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml)**.
 
-> **`v1.3.8` Public API Preview (Paving the Way for `v1.4.0`)**: Migrates the GPU runtime lifecycle (`assign`, `list`, `refresh`, `delete`, `runtimespecs`, `subscription`) from legacy `/tun/m/assign` to the official Google Colab Public API (`colaboratory.googleapis.com/v1beta/runtimes`) with `200s` LRO `:wait` polling (resolving 30s `A100 80G` 503 timeouts), zero-`gcloud` free GCP Quota Project auto-bootstrap (never touching custom/paid projects), detached LRO orphan reaping, 43-minute single-card token renewal, and anti-false-kill keep-alive verification.
+> **`v1.3.8` Public API Preview (Paving the Way for `v1.4.0`)**: Migrates the GPU runtime lifecycle (`assign`, `list`, `refresh`, `delete`, `runtimespecs`, `subscription`) from legacy `/tun/m/assign` to the official Google Colab Public API (`colaboratory.googleapis.com/v1beta/runtimes`) with `200s` LRO `:wait` polling (resolving 30s `A100 80G` 503 timeouts), zero-`gcloud` free GCP Quota Project auto-bootstrap (never touching custom/paid projects), `(accelerator, shape)` preflight eligibility via `/v1beta/runtimespecs`, auto-detected `Pro+ / Pro / Free` tier badges via `/v1beta/subscription`, detached LRO orphan reaping, 43-minute single-card `GET /v1beta/{runtimeName}` fast token renewal, and anti-false-kill keep-alive verification.
 
 ---
 
 ## Why Colab GPU?
 
-`colab-cli` and browser/cookie scripts fail in real multi-GPU AI-Agent workflows: slow serial retries miss scarce `G4 96G` / `H100` / `A100 80G` windows, silent `A100 80G → 40G` downgrades waste Compute Units, and idle runtimes quietly burn balance. **Colab GPU (`agy-colab`)** talks directly to Google Colab's REST + Jupyter WebSocket APIs over `undici` with zero browser overhead.
+`colab-cli` and browser/cookie scripts fail in real multi-GPU AI-Agent workflows: slow serial retries miss scarce `G4 96G` / `H100` / `A100 80G` windows, silent `A100 80G → 40G` downgrades waste Compute Units, and idle runtimes quietly burn balance. **Colab GPU (`agy-colab`)** talks directly to Google Colab's official Public API (`v1beta`) + Jupyter WebSocket endpoints over `undici` with zero browser overhead.
 
 | Dimension | `colab-cli` / Browser Scripts | Colab GPU (`v1.3.8`) |
 | :--- | :--- | :--- |
-| **Grabbing Speed** | Serial CLI retries or fragile DOM polling | **Official Colab Public API (`v1beta/runtimes`)** `200s` LRO `:wait` racing + soft-throttle stepped backoff + `AIMD 429` |
-| **VRAM & Excess Guard** | Silently accepts `A100 40G` downgrades; leaves orphan VMs | **Real VRAM probe** rejects stealth downgrades + **detached LRO orphan reaper** + baseline-diff `stopAndVerify` |
-| **Auth & Proxy Pool** | Fragile cookies or single global proxy | **Isolated PKCE OAuth** + **zero-`gcloud` free GCP Quota Project bootstrap** + **collision-free 1-IP-per-account `per_account`** breaker |
-| **Keep-Alive & Watchdog** | Dies when IDE closes; zero idle-burn protection | **Detached Keep-Alive Daemon** + **anti-false-kill `v1beta` + `/api/kernels` fallback** + **multi-signal watchdog** |
+| **Grabbing Speed** | Serial CLI retries or fragile DOM polling | **Official Colab Public API (`v1beta/runtimes`)** `200s` LRO `:wait` racing + `(accelerator, shape)` `/v1beta/runtimespecs` preflight + soft-throttle stepped backoff + `AIMD 429` |
+| **VRAM & Excess Guard** | Silently accepts `A100 40G` downgrades; leaves orphan VMs | **Real VRAM probe** rejects stealth downgrades + **detached LRO orphan reaper** + crash-safe `pendingOperations` + baseline-diff `stopAndVerify` |
+| **Auth & Proxy Pool** | Fragile cookies or single global proxy | **Isolated PKCE OAuth** + **zero-`gcloud` free GCP Quota Project bootstrap** + **auto `Pro+ / Pro / Free` tier detection** + **collision-free 1-IP-per-account `per_account`** breaker |
+| **Keep-Alive & Watchdog** | Dies when IDE closes; zero idle-burn protection | **Detached Keep-Alive Daemon** + **43m single-card `GET /v1beta/{runtimeName}` renewal** + **anti-false-kill `v1beta` + `/api/kernels` fallback** + **multi-signal watchdog** |
 | **Exec, Drive & Weights** | External CLI wrappers; manual `HF_TOKEN` leaks in chat | **Native `colab_exec` / `colab-run.mjs`**, **silent Google Drive mount**, **0600 `🤗 Model Hub`** |
 | **Agent Orchestration** | High-token timer polling & manual ETA guesses | **Long-poll `autoClaim`**, **2–4 GPU sharding**, **0-token Auto-ETA** (`tqdm` / steps / history) |
 
@@ -61,18 +62,18 @@
 
 | Pillar | What You Get |
 | :--- | :--- |
-| **⚡ Public API (`v1beta`) Anti-Risk-Control Racer** | Parallel multi-account, multi-spec grabbing (`G4 96G > H100 > A100 80G > 40G > L4 > T4`) directly over official `colaboratory.googleapis.com/v1beta/runtimes` with `200s` LRO `:wait` polling, detached LRO orphan reaper + crash-safe `pendingOperations`, soft risk-control stepped backoff, `waitSec` long-polling + `autoClaim`, and 120s auto-renewed owner reservations. |
+| **⚡ Public API (`v1beta`) Anti-Risk-Control Racer** | Parallel multi-account, multi-spec grabbing (`G4 96G > H100 > A100 80G > 40G > L4 > T4`) directly over official `colaboratory.googleapis.com/v1beta/runtimes` with `200s` LRO `:wait` polling, 30m-cached `/v1beta/runtimespecs` `(accelerator, shape)` preflight eligibility filtering, detached LRO orphan reaper + crash-safe `pendingOperations`, soft risk-control stepped backoff, `waitSec` long-polling + `autoClaim`, and 120s auto-renewed owner reservations. |
 | **🖥️ Native Exec & Google Drive** | Direct Jupyter WebSocket/HTTP execution (`colab_exec`, `colab_exec_logs`, `colab_files`, `colab_kernel`) + zero-token `colab-run.mjs` CLI, plus native `/content/drive` mounting (`colab_mount_drive`, per-account silent auto-mount, `login_hint` safety). |
 | **🤗 Zero-Leak Model Hub** | Dedicated **`🤗 Model Hub`** tab storing multiple named HuggingFace tokens in `hub-secrets.json` (`0600`) with online `whoami-v2` verification, `hf_transfer`, silent runtime injection, and full secret scrubbing. |
-| **🛡️ Persistent Daemon, Watchdog & Idle-Quiet Refresh** | Detached `colab-run keepalive --daemon` keeps TFE heartbeats & `proxyToken` renewals alive after IDE/MCP close, paired with idle-guarded companion kernel pulses (`paused_idle` 5m backoff), Ghost GPU radar, persistent Snooze, and idle-quiet polling (5m UI idle-sleep, empty-pool quiet mode, `localOnly` overlays, 5m idle CCU TTL, 6h updater cache). |
-| **🌐 Multi-Exit Proxy & Auth** | `direct` / `single` / multi-node `pool` (**collision-free 1-IP-per-account `per_account`** with spare-node failover, `fastest`, `round_robin`), exponential circuit breaker & credential redaction, isolated PKCE OAuth, in-place **Freeze / Unfreeze** (hidden from Agent `colab_status`), safe delete, and 90-day FIFO CU ledger. |
-| **[📋 Multi-Card Leases & Auto-ETA](#task-pool)** | Cross-process OS `file-lock`, atomic `1..4` GPU sharding, zero-token `task-ping.mjs` updates, and local **0-LLM-token Auto-ETA** calibrated from `tqdm` / Keras / `AGY_PROGRESS` logs, step durations, progress rate, and per-agent history. |
+| **🛡️ Persistent Daemon, Watchdog & Idle-Quiet Refresh** | Detached `colab-run keepalive --daemon` survives IDE/MCP close with **43-minute single-card `GET /v1beta/{runtimeName}` fast token renewal** and **`sendKeepAlive` anti-false-kill `v1beta` + `/api/kernels` fallback**, paired with idle-guarded companion kernel pulses (`paused_idle` 5m backoff), Ghost GPU radar, persistent Snooze, and idle-quiet polling (5m UI idle-sleep, empty-pool quiet mode, `localOnly` overlays, 5m idle CCU TTL, 6h updater cache). |
+| **🌐 Multi-Exit Proxy & Auth** | `direct` / `single` / multi-node `pool` (**collision-free 1-IP-per-account `per_account`** with spare-node failover, `fastest`, `round_robin`), `v1beta/runtimes` proxy probe, exponential circuit breaker & credential redaction, isolated PKCE OAuth + **zero-`gcloud` free GCP Quota Project bootstrap**, automatic **`Pro+ / Pro / Free` tier detection via `/v1beta/subscription`**, in-place **Freeze / Unfreeze** (hidden from Agent `colab_status`), safe delete, and 90-day FIFO CU ledger. |
+| **[📋 Multi-Card Leases & Auto-ETA](#task-pool)** | Cross-process OS `file-lock` with dual-ID (`endpoint` + `runtimeName`) persistence, atomic `1..4` GPU sharding, zero-token `task-ping.mjs` updates, and local **0-LLM-token Auto-ETA** calibrated from `tqdm` / Keras / `AGY_PROGRESS` logs, step durations, progress rate, and per-agent history. |
 
 <details>
 <summary><strong>📸 Real UI Preview: 🤗 Zero-Leak HuggingFace Model Hub</strong></summary>
 
 <p align="center">
-  <img src="docs/images/hub-dark.png" width="100%" alt="Colab GPU Zero-Leak HuggingFace Model Hub" />
+  <img src="docs/images/hub-dark.png" width="100%" alt="Colab GPU v1.3.8 Zero-Leak HuggingFace Model Hub" />
 </p>
 
 </details>
@@ -90,7 +91,7 @@ Instead of leaving multi-hour Colab jobs running blind in a terminal—or burnin
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/tasks-dark.png" />
   <source media="(prefers-color-scheme: light)" srcset="docs/images/tasks-light.png" />
-  <img src="docs/images/tasks-dark.png" width="100%" alt="Colab GPU Task Pool: Multi-Agent 2-GPU Sharding and Zero-Token Auto-ETA" />
+  <img src="docs/images/tasks-dark.png" width="100%" alt="Colab GPU v1.3.8 Task Pool: Multi-Agent 2-GPU Sharding and Zero-Token Auto-ETA" />
 </picture>
 
 <sub>Live Task Pool view (auto-adapts to dark/light mode): <code>agent-trainer</code> shards Qwen2.5-14B LoRA + vLLM eval across <code>G4 96G</code> &amp; <code>H100 80G</code> (<code>tqdm</code>-calibrated at 0 LLM tokens), <code>agent-vision</code> runs detached SDXL distillation on <code>L4</code> (step-calibrated ETA), and completed runs record calibration baselines.</sub>
@@ -115,10 +116,11 @@ Instead of leaving multi-hour Colab jobs running blind in a terminal—or burnin
 - **App-Only UI (`app_*`, 33 tools, `visibility: ['app']`)**: Hidden from LLM context via `visibility: ['app']` on MCP-App hosts and capability-negotiated pre-connect disabling on standard MCP hosts — covers OAuth, credential freeze/delete, proxy pool probes, balance batches, keep-alive toggles, Drive OAuth UI, `🤗 Model Hub` vault (`app_hub_*`), and SHA-256 verified self-updates (`app_check_update` / `app_apply_update`).
 
 <details>
-<summary><strong>Technical Deep Dive (Concurrency, Daemon Keep-Alive, Idle-Quiet Refresh, Auto-ETA, Security)</strong></summary>
+<summary><strong>Technical Deep Dive (Public API v1beta, Concurrency, Daemon Keep-Alive, Idle-Quiet Refresh, Auto-ETA, Security)</strong></summary>
 
-- **Cross-Process State Safety**: `leases`, `tasks`, `config`, `accounts`, `ledger`, `race-state`, `runtime-sessions`, `keepalive-state`, and `hub-secrets` serialize through domain-locked async mutexes + OS file locks (`src/server/state/file-lock.ts`).
-- **Persistent Keep-Alive Daemon (`keepalive-daemon.ts`, `keepalive.ts`)**: Auto-spawns a singleton detached `colab-run keepalive --daemon` worker when eligible runtimes exist; deduplicates pings with in-process `KeepAliveManager`, refreshes expiring `proxyToken`s (~15m before expiry), sends 3-minute idle-guarded companion `shell`-kernel pulses (auto-pausing after 3 idle probes with `paused_idle` 5-minute recheck backoff and zero cooldown telemetry GETs), scopes `5m` daemon assignment sync to active/leased/tracked accounts, stops cleanly before self-updates, and auto-exits when 0 runtimes remain.
+- **Official Colab Public API (`v1beta/runtimes`) & Zero-`gcloud` Quota Bootstrap (`quota-project.ts`, `api.ts`)**: Discovers or creates a safe free GCP Quota Project via REST in strict priority order (`agy-colab-api-*` → `colab-cli-public-api-*` → `Default Gemini Project` + `gen-lang-client-*`, auto-creating `agy-colab-api-<8hex>` if none exist while strictly skipping custom/paid GCP projects and frozen accounts) with single-flight deduplication, `0600` credential persistence, and automatic `403 SERVICE_DISABLED` / `USER_PROJECT_DENIED` re-bootstrap retry. Enforces strict `x-goog-user-project` boundary isolation (attached only to `colaboratory.googleapis.com`, never sent to CRM/ServiceUsage, with zero `?authuser=0` leakage). Drives `POST /v1beta/runtimes` with `200s` LRO `:wait` polling (`40s` per wait), 30m-cached `/v1beta/runtimespecs` `(accelerator, shape)` eligibility & `/v1beta/subscription` tier detection, detached background LRO orphan reaping (`DELETE /v1beta/{runtimeName}?allowMissing=true` so `colab_race_stop` returns immediately) + crash-safe `pendingOperations` reconciliation, and cross-process dual-ID (`endpoint` + `runtimeName`) persistence across all 4 process types (MCP stdio server `dist/server.mjs`, `127.0.0.1` loopback Web Console, detached `keepalive --daemon`, and zero-token CLIs `colab-run.mjs` / `task-ping.mjs`).
+- **Cross-Process State Safety**: `leases`, `tasks`, `config`, `accounts`, `ledger`, `race-state`, `runtime-sessions`, `keepalive-state`, and `hub-secrets` serialize through domain-locked async mutexes + OS file locks (`src/server/state/file-lock.ts`), preserving dual-ID (`endpoint` + `runtimeName`) records across `leases.json` and `runtime-sessions.json` without clobbering `runtimeName` on subsequent kernel/HF/Drive updates.
+- **Persistent Keep-Alive Daemon (`keepalive-daemon.ts`, `keepalive.ts`)**: Auto-spawns a singleton detached `colab-run keepalive --daemon` worker when eligible runtimes exist; deduplicates pings with in-process `KeepAliveManager`, performs **43-minute single-card `GET /v1beta/{runtimeName}` fast `proxyToken` renewals** (~15m before expiry, 40m fallback), verifies `sendKeepAlive` `404`/`410`/`5xx` via `GET /v1beta/{runtimeName}` + `/api/kernels` fallback so healthy runtimes are never falsely dropped, sends 3-minute idle-guarded companion `shell`-kernel pulses (auto-pausing after 3 idle probes with `paused_idle` 5-minute recheck backoff and zero cooldown telemetry GETs), scopes `5m` daemon assignment sync to active/leased/tracked accounts, stops cleanly before self-updates, and auto-exits when 0 runtimes remain.
 - **Idle-Quiet Outbound Refresh (`#31`, `idle-policy.ts`, `dashboard-cache.ts`, `loopback-server.ts`, `updater.ts`)**: Pauses UI polling after 5 minutes of inactivity (`idle_sleep`) or when the GPU/task pool is empty (`idle_empty`) with staleness-gated wake sync (`15s` active / `60s` empty-pool focus), uses `localOnly` dashboard overlays to avoid redundant upstream Colab calls on local UI mutations, caches zero-assignment account CCU for 5 minutes (`IDLE_ACCOUNT_CCU_CACHE_MS`, mutation-epoch guarded), excludes passive background polls from resetting `127.0.0.1` loopback idle shutdown timers, and caches GitHub release checks for `6h`.
 - **Zero-Token Automatic ETA (`task-eta.ts`, `progress-signal.ts`)**: Recomputed locally inside the `tasks` lock with priority `tqdm`/`log` (`AGY_PROGRESS`) → finished `steps` calibration → smoothed `progress` rate → per-agent `history` median (`eta-calibration.json`); explicit Agent revisions win until fresh evidence arrives.
 - **Native Drive & Data-Plane Exec (`runtime-exec.ts`, `api.ts`)**: Dual-kernel isolation (`kernelId` Python + `shellKernelId` companion bash), detached `/tmp/agy_jobs/<jobId>/`, automatic `401`/`403` token refresh retry, and Colab `credentials-propagation` + `dfs_ephemeral` WebSocket interception with `login_hint` multi-account protection.
@@ -217,11 +219,11 @@ The bundled [`skills/colab-agent-workflow/SKILL.md`](./skills/colab-agent-workfl
 - **Can the LLM ever read my HuggingFace tokens or proxy passwords?**
   No. HF tokens stay in `${PLUGIN_DATA}/hub-secrets.json` (`0600`) behind app-only `app_hub_*` tools, and all secrets/proxy credentials are scrubbed from every MCP and CLI output.
 - **Do I need `gcloud` or my own Google Cloud OAuth project?**
-  No — Google's public installed desktop PKCE OAuth works out of the box (optional `AGY_COLAB_OAUTH_CLIENT_ID` / `_SECRET` env overrides supported), and `v1.3.8` automatically discovers or creates a free GCP Quota Project (`Default Gemini Project` / `agy-colab-api-*`) and enables `colaboratory.googleapis.com` via REST without ever touching custom/paid GCP projects.
+  No — Google's public installed desktop PKCE OAuth works out of the box (optional `AGY_COLAB_OAUTH_CLIENT_ID` / `_SECRET` env overrides supported), and `v1.3.8` automatically discovers or creates a free GCP Quota Project (`agy-colab-api-*` → `colab-cli-public-api-*` → `Default Gemini Project` + `gen-lang-client-*`) and enables `colaboratory.googleapis.com` via REST without ever touching custom/paid GCP projects or frozen accounts.
 - **Will updating the plugin wipe my accounts, leases, or tasks?**
   No — all state lives in Antigravity's separate `${PLUGIN_DATA}` directory, untouched by upgrades.
 - **Does keep-alive stop if I close Antigravity or restart MCP?**
-  No — when `persistentKeepAlive` is enabled (default), the singleton detached `colab-run keepalive --daemon` continues heartbeats and token renewals and exits automatically once no active runtimes remain.
+  No — when `persistentKeepAlive` is enabled (default), the singleton detached `colab-run keepalive --daemon` continues heartbeats, 43-minute single-card `v1beta` token renewals, and anti-false-kill verification, exiting automatically once no active runtimes remain.
 
 <details>
 <summary><strong>CLI Commands &amp; Repository Layout</strong></summary>
@@ -231,7 +233,7 @@ npm run version:check    # Verify single SemVer SSOT across manifests, code, SKI
 npm run typecheck        # Typecheck React UI & MCP Server
 npm run build            # Build dist/ui/index.html, server.mjs, task-ping.mjs & colab-run.mjs
 npm run test:gates       # Run architecture, XSS/secret hygiene, zero-demo & asset gates
-npm test                 # Run all 18 unit & MCP stdio integration test suites
+npm test                 # Run all 19 unit & MCP stdio integration test suites
 npm run install:plugin   # Deploy to ~/.gemini/config/plugins/agy-colab (-- --copy-deps)
 npm run update:plugin    # Check/apply SHA-256 verified GitHub Release updates (-- --check)
 npm run package:release  # Build portable .zip / .tar.gz bundles + SHA256SUMS.txt
@@ -249,15 +251,15 @@ Colab-GPU/
 ├── src/
 │   ├── server/
 │   │   ├── index.ts                      # MCP stdio entry, capability bridge & ui:// resource host
-│   │   ├── colab/                        # auth, quota-project, api, racer, keepalive, keepalive-daemon, progress-signal, runtime, runtime-exec, hub
+│   │   ├── colab/                        # auth, quota-project, api, racer, keepalive, keepalive-daemon, notifier, progress-signal, runtime, runtime-exec, hub
 │   │   ├── cli/                          # task-ping.ts & colab-run.ts (zero-token CLIs)
 │   │   ├── net/                          # http.ts & proxy-pool.ts
 │   │   ├── state/                        # file-lock, store, task-eta, balance-ledger, dashboard-cache, legacy-sync
 │   │   ├── ui/                           # loopback-server.ts & loopback-client.ts (127.0.0.1 web console)
 │   │   ├── updater/                      # SHA-256 verified GitHub Release updater
-│   │   └── tools/                        # agent-tools.ts (18 colab_*), app-tools.ts (33 app_*), dashboard.ts
+│   │   └── tools/                        # agent-tools.ts (18 colab_*), app-tools.ts (33 app_*), dashboard.ts, adopt.ts
 │   └── ui/                               # React 19 single-file MCP App console
-└── tests/                                # 18 domain & architectural gate suites (node:test)
+└── tests/                                # 19 domain & architectural gate suites (node:test)
 ```
 
 </details>
