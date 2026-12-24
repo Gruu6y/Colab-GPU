@@ -85,10 +85,10 @@ async function startMockServer(handler) {
         res.writeHead(status, headers);
         res.end(typeof result.body === 'string' ? result.body : JSON.stringify(result.body ?? {}));
       }
-    } catch (err) {
+    } catch {
       if (!res.writableEnded) {
         res.writeHead(500, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: { message: String(err) } }));
+        res.end(JSON.stringify({ error: { message: 'mock server error' } }));
       }
     }
   });
@@ -487,7 +487,7 @@ test('Single-flight deduplication runs 1 bootstrap for parallel calls, persists 
   t.after(() => crmServer.close());
 
   const suServer = await startMockServer((req) => {
-    if (req.method === 'GET' && req.url.includes('/projects/agy-colab-api-11223344/services/colaboratory.googleapis.com')) {
+    if (req.method === 'GET' && req.url === '/v1/projects/agy-colab-api-11223344/services/colaboratory.googleapis.com') {
       return { status: 200, body: { state: 'ENABLED' } };
     }
     return { status: 404, body: {} };

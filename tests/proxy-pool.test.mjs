@@ -729,9 +729,14 @@ test('PROXY_PROBE_TARGETS keeps [0]/[1] indices intact and appends Colab Public 
   const fakeFetch = async (url) => {
     const s = String(url);
     seenUrls.push(s);
-    if (s.includes('oauth2')) return makeFakeResponse(200, '{}');
-    if (s.includes('colab.research.google.com')) return makeFakeResponse(401, 'unauthorized');
-    if (s.includes('colaboratory.googleapis.com/v1beta/runtimes')) {
+    const parsed = new URL(s);
+    if (parsed.hostname === 'www.googleapis.com' && parsed.pathname.startsWith('/oauth2/')) {
+      return makeFakeResponse(200, '{}');
+    }
+    if (parsed.hostname === 'colab.research.google.com') {
+      return makeFakeResponse(401, 'unauthorized');
+    }
+    if (parsed.hostname === 'colaboratory.googleapis.com' && parsed.pathname === '/v1beta/runtimes') {
       return makeFakeResponse(v1betaStatus, v1betaStatus >= 500 ? 'service unavailable' : 'unauthenticated');
     }
     return makeFakeResponse(200, 'ok');
@@ -766,5 +771,5 @@ test('PROXY_PROBE_TARGETS keeps [0]/[1] indices intact and appends Colab Public 
   assert.equal(nodeProbe503.ok, false);
   assert.equal(nodeProbe503.oauthStatus, 200);
   assert.equal(nodeProbe503.colabStatus, 401);
-  assert.ok(seenUrls.some((u) => u.includes('colaboratory.googleapis.com/v1beta/runtimes')));
+  assert.ok(seenUrls.includes('https://colaboratory.googleapis.com/v1beta/runtimes'));
 });

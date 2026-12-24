@@ -109,10 +109,10 @@ async function startPublicApiMock(handler) {
         res.writeHead(status, headers);
         res.end(typeof result.body === 'string' ? result.body : JSON.stringify(result.body ?? {}));
       }
-    } catch (err) {
+    } catch {
       if (!res.writableEnded) {
         res.writeHead(500, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: { message: String(err) } }));
+        res.end(JSON.stringify({ error: { message: 'mock server error' } }));
       }
     }
   });
