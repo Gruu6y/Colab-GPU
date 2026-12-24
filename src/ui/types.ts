@@ -407,6 +407,10 @@ export interface UpdateCheckResult {
   autoUpdateBlockedReason: string | null;
   appliedVersion: string | null;
   restartRequired: boolean;
+  serverBuildId?: string;
+  diskVersion?: string | null;
+  diskBuildId?: string | null;
+  hotReloadSupported?: boolean;
   checkedAt: string;
   fromCache?: boolean;
   error?: string | null;
@@ -423,7 +427,20 @@ export interface UpdateApplyResult {
   installDir: string;
   previousInstallMode: PluginInstallMode;
   restartRequired: boolean;
+  hotReloadSupported?: boolean;
+  hotReloadScheduled?: boolean;
   appliedAt: string;
+  message: string;
+}
+
+export interface ReloadServerResult {
+  reloading: boolean;
+  supervised: boolean;
+  previousVersion: string;
+  diskVersion: string;
+  previousBuildId: string;
+  diskBuildId: string;
+  pid?: number;
   message: string;
 }
 

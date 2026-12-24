@@ -477,12 +477,53 @@ test('PluginUpdater end-to-end: check caching, junction-safe apply, fail-closed 
       'CRITICAL: replacing junction node_modules must NEVER delete external target files!'
     );
 
-    // Subsequent check reports restartRequired & updateAvailable=false
+    // Subsequent check reports restartRequired, diskVersion & updateAvailable=false
     const postCheck = await updater.checkForUpdate({ force: true });
     assert.equal(postCheck.appliedVersion, '1.2.0');
+    assert.equal(postCheck.diskVersion, '1.2.0');
+    assert.equal(typeof postCheck.diskBuildId, 'string');
+    assert.equal(postCheck.hotReloadSupported, false);
+    assert.equal(postCheck.pid, process.pid);
     assert.equal(postCheck.restartRequired, true);
     assert.equal(postCheck.updateAvailable, false);
     assert.equal(postCheck.installMode, 'portable');
+
+    // 8b. External CLI disk-drift detection (version drift & portable build-id drift)
+    const driftDir = path.join(workDir, 'drift-installed-agy-colab');
+    writeFakePluginTree(driftDir, '1.2.0', 'drift-initial');
+    const initialDriftBuildId = fs.statSync(path.join(driftDir, 'dist', 'server.mjs')).mtimeMs.toString(36);
+    const driftUpdater = new PluginUpdater({
+      pluginRoot: driftDir,
+      currentVersion: '1.2.0',
+      serverBuildId: initialDriftBuildId,
+      hotReloadSupported: true,
+      apiBaseUrl,
+      nowFn: () => fakeNow,
+    });
+    const driftClean = await driftUpdater.checkForUpdate({ force: true });
+    assert.equal(driftClean.restartRequired, false);
+    assert.equal(driftClean.diskVersion, '1.2.0');
+    assert.equal(driftClean.diskBuildId, initialDriftBuildId);
+    assert.equal(driftClean.hotReloadSupported, true);
+
+    // Touching dist/server.mjs in portable mode triggers build-id drift even without plugin.json change
+    const futureBuildDate = new Date(Date.now() + 10_000);
+    fs.utimesSync(path.join(driftDir, 'dist', 'server.mjs'), futureBuildDate, futureBuildDate);
+    const driftBuildCheck = await driftUpdater.checkForUpdate({ force: false });
+    assert.equal(driftBuildCheck.restartRequired, true);
+    assert.notEqual(driftBuildCheck.diskBuildId, initialDriftBuildId);
+
+    // Updating plugin.json version on disk surfaces diskVersion & appliedVersion immediately
+    const driftManifest = JSON.parse(fs.readFileSync(path.join(driftDir, 'plugin.json'), 'utf8'));
+    fs.writeFileSync(
+      path.join(driftDir, 'plugin.json'),
+      JSON.stringify({ ...driftManifest, version: '1.2.1' }, null, 2),
+      'utf8'
+    );
+    const driftVersionCheck = await driftUpdater.checkForUpdate({ force: false });
+    assert.equal(driftVersionCheck.restartRequired, true);
+    assert.equal(driftVersionCheck.diskVersion, '1.2.1');
+    assert.equal(driftVersionCheck.appliedVersion, '1.2.1');
 
     // 9. Zip-Slip protection test (cross-platform pure-JS ZIP with ../escape.txt)
     const evilZipPath = path.join(workDir, 'evil-slip.zip');
