@@ -771,5 +771,5 @@ test('PROXY_PROBE_TARGETS keeps [0]/[1] indices intact and appends Colab Public 
   assert.equal(nodeProbe503.ok, false);
   assert.equal(nodeProbe503.oauthStatus, 200);
   assert.equal(nodeProbe503.colabStatus, 401);
-  assert.ok(seenUrls.includes('https://colaboratory.googleapis.com/v1beta/runtimes'));
+  assert.ok(seenUrls.some((u) => u === 'https://colaboratory.googleapis.com/v1beta/runtimes'));
 });
