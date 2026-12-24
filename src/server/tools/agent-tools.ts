@@ -12,7 +12,6 @@ import type { RuntimeExecutor } from '../colab/runtime-exec.js';
 import { scrubProxyCredentialsFromText, scrubSecretsFromText } from '../net/proxy-pool.js';
 import type { DashboardCache } from '../state/dashboard-cache.js';
 import {
-  readLegacySessionMap,
   refreshLegacySessionTokenAsync,
   removeLegacySessionByEndpointAsync,
   upsertLegacySessionAsync,
@@ -27,6 +26,11 @@ import {
   type TaskAutoEta,
 } from '../state/store.js';
 import type { PluginUpdater } from '../updater/updater.js';
+import {
+  buildAdoptedSessionName,
+  findLiveAssignmentForEndpoint,
+  persistAdoptedRuntimeSession,
+} from './adopt.js';
 import { buildLiveDashboard } from './dashboard.js';
 
 export const AGENT_RACE_MAX_COUNT = 4;
@@ -915,6 +919,12 @@ export function registerAgentTools(
             `Ready (待用) cards: ${readyCount} available — claim directly via colab_claim_card (no extra discover call needed).`
           );
         }
+        const ghostCount = filteredRuntimes.filter((r) => r.isGhost).length;
+        if (ghostCount > 0) {
+          lines.push(
+            `Unregistered [GHOST] / Web-UI cards: ${ghostCount} detected — adopt into READY pool (enables keep-alive & proxy session) via colab_release_card({ endpoint, action: "ready" }), or stop via action: "stop".`
+          );
+        }
       }
 
       const activeRaces = getActiveRacesSafe(racer)
@@ -1205,16 +1215,16 @@ export function registerAgentTools(
   server.registerTool(
     'colab_release_card',
     {
-      title: 'Release or Stop Colab GPU',
+      title: 'Release, Adopt, or Stop Colab GPU',
       description:
-        'Release a claimed Colab GPU card either back to READY (待用) standby pool for another Agent or stop/unassign it completely.',
+        'Release a claimed Colab GPU back to READY (待用) standby pool, adopt an unregistered [GHOST] / Web-UI GPU into READY (syncing proxy session & enabling keep-alive), or stop/unassign it completely.',
       inputSchema: {
         endpoint: z.string(),
         action: z
           .enum(['ready', 'release_to_ready', 'stop'])
           .optional()
           .describe(
-            'Use "ready" (default; return card to READY standby pool) or "stop" (stop/unassign billing). "release_to_ready" is accepted as a legacy alias for "ready".'
+            'Use "ready" (default; return card or adopt an unregistered Web-UI GPU into READY standby pool) or "stop" (stop/unassign billing). "release_to_ready" is accepted as a legacy alias for "ready".'
           ),
       },
     },
@@ -1222,33 +1232,41 @@ export function registerAgentTools(
       const action = args.action ?? 'ready';
       if (action === 'ready' || action === 'release_to_ready') {
         let updated = await store.releaseCardToReady(args.endpoint);
+        let adopted = false;
+        let sessionPersisted = false;
+        let adoptedTokenExpiresInSeconds = 0;
+        let adoptedSummaryTag = '';
+
         if (!updated) {
-          const metas = await store.listAccounts();
-          for (const m of metas) {
-            if (m.frozen) continue;
-            const active = await api.listAssignments(m.id).catch(() => []);
-            const liveAssignment = active.find((a) => a.endpoint === args.endpoint);
-            if (!liveAssignment) continue;
-
-            const legacyMap = readLegacySessionMap(m.legacySessionsPath);
-            const legacy = legacyMap[args.endpoint];
-            const rawShape = String(liveAssignment.machineShape ?? '').toUpperCase();
-            const machineShape: 'High-RAM' | 'Standard' =
-              liveAssignment.machineShape === 1 || rawShape === '1' || rawShape.includes('HM') || rawShape.includes('HIGH')
-                ? 'High-RAM'
-                : 'Standard';
-            const accelerator = String(liveAssignment.accelerator || legacy?.accelerator || 'GPU');
-            const sessionName = legacy?.name || args.endpoint;
-
+          const live = await findLiveAssignmentForEndpoint(store, api, args.endpoint);
+          if (live) {
+            adopted = true;
+            const sessionName =
+              live.legacy?.name || buildAdoptedSessionName(live.accelerator, args.endpoint);
             updated = await store.registerReadyCard({
               endpoint: args.endpoint,
               sessionName,
-              accountId: m.id,
-              accelerator,
-              machineShape,
-              note: '手动归还待用池',
+              accountId: live.account.id,
+              accelerator: live.accelerator,
+              machineShape: live.machineShape,
+              note: '接管网页/外部显卡进入待用池',
             });
-            break;
+            if (live.proxyUrl && live.proxyToken) {
+              const persisted = await persistAdoptedRuntimeSession(store, {
+                endpoint: args.endpoint,
+                account: live.account,
+                accountId: live.account.id,
+                sessionName,
+                accelerator: live.accelerator,
+                machineShape: live.machineShape,
+                proxyUrl: live.proxyUrl,
+                proxyToken: live.proxyToken,
+                tokenExpiresInSeconds: live.tokenExpiresInSeconds,
+              });
+              sessionPersisted = persisted.sessionPersisted;
+              adoptedTokenExpiresInSeconds = live.tokenExpiresInSeconds;
+            }
+            adoptedSummaryTag = `${live.accelerator} · ${live.account.label}`;
           }
         }
         cache?.invalidateAll();
@@ -1256,17 +1274,34 @@ export function registerAgentTools(
           throw new Error(`未找到该显卡租约记录，且未在任何活跃账号下检测到运行中的显卡: ${args.endpoint}`);
         }
         if (updated.accountId) {
-          void keepAlive?.onLeaseUpdated({
-            endpoint: args.endpoint,
-            accountId: updated.accountId,
-            isGhost: false,
-            leaseState: 'ready',
-            leaseKeepAlive: updated.keepAliveEnabled,
-          });
+          await keepAlive
+            ?.onLeaseUpdated({
+              endpoint: args.endpoint,
+              accountId: updated.accountId,
+              isGhost: false,
+              leaseState: 'ready',
+              leaseKeepAlive: updated.keepAliveEnabled,
+              ...(adoptedTokenExpiresInSeconds > 0
+                ? { tokenExpiresInSeconds: adoptedTokenExpiresInSeconds }
+                : {}),
+            })
+            .catch(() => {});
         }
         return {
-          content: [{ type: 'text', text: `已将 ${args.endpoint} 放回 READY（待用）池` }],
-          structuredContent: { endpoint: args.endpoint, lease: updated } as unknown as Record<string, unknown>,
+          content: [
+            {
+              type: 'text',
+              text: adopted
+                ? `已接管网页/外部显卡 ${args.endpoint}${adoptedSummaryTag ? ` (${adoptedSummaryTag})` : ''} 放入 READY（待用）池（会话 ${updated.sessionName}${sessionPersisted ? '，已同步代理凭据并启用后台保活' : '，已启用后台保活'}）`
+                : `已将 ${args.endpoint} 放回 READY（待用）池`,
+            },
+          ],
+          structuredContent: {
+            endpoint: args.endpoint,
+            lease: updated,
+            adopted,
+            sessionPersisted,
+          } as unknown as Record<string, unknown>,
         };
       }
 

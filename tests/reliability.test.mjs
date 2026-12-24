@@ -2694,3 +2694,199 @@ test('Idle 0-GPU account getCcuInfo 5-minute TTL cache skips CCU on idle polls, 
     fs.rmSync(tmpData, { recursive: true, force: true });
   }
 });
+
+test('Web-UI / external GPU adoption via app_update_lease and colab_release_card persists proxy session, syncs legacy sessions.json, arms keep-alive with token TTL, and clears GHOST_GPU on localOnly', async () => {
+  const { cacheMod, storeMod, appToolsMod, agentToolsMod } = await loadModules();
+  const { DashboardCache } = cacheMod;
+  const { PluginStore } = storeMod;
+  const { registerAppOnlyTools } = appToolsMod;
+  const { registerAgentTools } = agentToolsMod;
+
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-web-adopt-'));
+  const sessionsPath = path.join(tmpData, 'legacy-sessions.json');
+  fs.writeFileSync(sessionsPath, JSON.stringify({}), 'utf8');
+
+  try {
+    const store = new PluginStore(tmpData);
+    await store.ensureInitialized();
+    await store.updateConfig({
+      proxyEnabled: false,
+      proxyUrl: '',
+      proxyPool: [],
+      defaultKeepAlive: true,
+    });
+    await store.saveAccount(
+      {
+        id: 'acct-web',
+        label: 'WebAcct',
+        email: 'webacct@example.com',
+        source: 'imported',
+        legacySessionsPath: sessionsPath,
+        createdAt: new Date().toISOString(),
+      },
+      { refreshToken: 'rt-web', clientId: 'cid', clientSecret: 'csec' }
+    );
+
+    const epUiAdopt = 'gpu-t4-s-usc1b0-abcdef123456';
+    const epAgentAdopt = 'gpu-l4-s-usw1a0-fedcba654321';
+    const liveAssignments = [
+      {
+        endpoint: epUiAdopt,
+        accelerator: 'T4',
+        machineShape: 0,
+        runtimeProxyInfo: {
+          url: 'https://8080-m-s-ui-adopt.us-central1.prod.r.colab.dev',
+          token: 'proxy-tok-ui-adopt',
+          tokenExpiresInSeconds: 3600,
+        },
+      },
+      {
+        endpoint: epAgentAdopt,
+        accelerator: 'L4',
+        machineShape: 1,
+        runtimeProxyInfo: {
+          url: 'https://8080-m-s-agent-adopt.us-west1.prod.r.colab.dev',
+          token: 'proxy-tok-agent-adopt',
+          tokenExpiresInSeconds: 3500,
+        },
+      },
+    ];
+
+    const mockApi = {
+      async getCcuInfo() {
+        return {
+          currentBalance: 400,
+          consumptionRateHourly: 3.5,
+          assignmentsCount: liveAssignments.length,
+          eligibleGpus: ['T4', 'L4', 'A100'],
+        };
+      },
+      async listAssignments(accountId) {
+        return accountId === 'acct-web' ? liveAssignments : [];
+      },
+    };
+
+    const keepAliveUpdates = [];
+    const mockKeepAlive = {
+      syncAccountRuntimes() {},
+      untrackAccount() {},
+      untrackEndpoint() {},
+      getStatus() {
+        return null;
+      },
+      async onLeaseUpdated(info) {
+        keepAliveUpdates.push(info);
+      },
+    };
+
+    const cache = new DashboardCache();
+    const tools = new Map();
+    const mockServer = {
+      registerTool(name, cfg, handler) {
+        tools.set(name, { cfg, handler });
+      },
+    };
+    registerAppOnlyTools(
+      mockServer,
+      'ui://agy-colab/panel.html',
+      store,
+      { invalidateToken() {} },
+      mockApi,
+      cache,
+      undefined,
+      'build-adopt-test',
+      undefined,
+      mockKeepAlive
+    );
+    registerAgentTools(
+      mockServer,
+      'ui://agy-colab/panel.html',
+      store,
+      { invalidateToken() {} },
+      mockApi,
+      cache,
+      undefined,
+      'build-adopt-test',
+      undefined,
+      mockKeepAlive
+    );
+
+    // 1. Initial status sees both Web-UI cards as [GHOST] and hints adoption via colab_release_card
+    const statusBefore = await tools.get('colab_status').handler({});
+    const statusText = statusBefore.content[0].text;
+    assert.ok(statusText.includes('[GHOST]'), 'Unregistered Web-UI GPUs should initially be flagged [GHOST]');
+    assert.ok(
+      statusText.includes('colab_release_card({ endpoint, action: "ready" })'),
+      'colab_status must guide Agent to adopt [GHOST]/Web-UI cards via colab_release_card'
+    );
+    assert.equal(statusBefore.structuredContent.totals.ghostCount, 2);
+
+    // 2. UI one-click adoption via app_update_lease({ state: 'ready' })
+    const uiAdoptRes = await tools.get('app_update_lease').handler({
+      endpoint: epUiAdopt,
+      owner: '',
+      state: 'ready',
+      accountId: 'acct-web',
+      accelerator: 'T4',
+      machineShape: 'Standard',
+    });
+    assert.equal(uiAdoptRes.structuredContent.adopted, true);
+    assert.equal(uiAdoptRes.structuredContent.sessionPersisted, true);
+    assert.equal(uiAdoptRes.structuredContent.lease.state, 'ready');
+    assert.equal(uiAdoptRes.structuredContent.lease.sessionName, 'web-t4-123456');
+
+    const uiSession = await store.getRuntimeSession(epUiAdopt);
+    assert.ok(uiSession, 'UI adoption must persist runtime-sessions.json entry');
+    assert.equal(uiSession.proxyUrl, 'https://8080-m-s-ui-adopt.us-central1.prod.r.colab.dev');
+    assert.equal(uiSession.proxyToken, 'proxy-tok-ui-adopt');
+    assert.ok(uiSession.tokenExpiresAt, 'UI adoption must persist tokenExpiresAt');
+    assert.equal(uiSession.sessionName, 'web-t4-123456');
+
+    const kaUi = keepAliveUpdates.find((k) => k.endpoint === epUiAdopt);
+    assert.ok(kaUi, 'UI adoption must notify KeepAliveManager');
+    assert.equal(kaUi.isGhost, false);
+    assert.equal(kaUi.leaseState, 'ready');
+    assert.equal(kaUi.tokenExpiresInSeconds, 3600);
+
+    // Local-only dashboard overlay immediately clears GHOST_GPU alert for the adopted card
+    const localAfterUi = (await tools.get('app_get_dashboard').handler({ localOnly: true })).structuredContent;
+    const uiRt = localAfterUi.runtimes.find((r) => r.endpoint === epUiAdopt);
+    assert.equal(uiRt.isGhost, false);
+    assert.equal(uiRt.leaseState, 'ready');
+    assert.equal(uiRt.sessionName, 'web-t4-123456');
+    assert.equal(uiRt.keepAliveEnabled, true);
+    assert.equal(localAfterUi.alerts.some((a) => a.code === 'GHOST_GPU' && a.endpoint === epUiAdopt), false);
+    assert.equal(localAfterUi.totals.ghostCount, 1);
+    assert.equal(localAfterUi.totals.readyCount, 1);
+
+    // 3. Agent adoption via colab_release_card({ endpoint, action: 'ready' })
+    const agentAdoptRes = await tools.get('colab_release_card').handler({
+      endpoint: epAgentAdopt,
+      action: 'ready',
+    });
+    assert.equal(agentAdoptRes.structuredContent.adopted, true);
+    assert.equal(agentAdoptRes.structuredContent.sessionPersisted, true);
+    assert.equal(agentAdoptRes.structuredContent.lease.state, 'ready');
+    assert.equal(agentAdoptRes.structuredContent.lease.sessionName, 'web-l4-654321');
+    assert.equal(agentAdoptRes.structuredContent.lease.machineShape, 'High-RAM');
+    assert.ok(agentAdoptRes.content[0].text.includes('已接管网页/外部显卡'));
+
+    const agentSession = await store.getRuntimeSession(epAgentAdopt);
+    assert.ok(agentSession, 'Agent adoption must persist runtime-sessions.json entry');
+    assert.equal(agentSession.proxyUrl, 'https://8080-m-s-agent-adopt.us-west1.prod.r.colab.dev');
+    assert.equal(agentSession.proxyToken, 'proxy-tok-agent-adopt');
+    assert.ok(agentSession.tokenExpiresAt);
+
+    const legacyFile = JSON.parse(fs.readFileSync(sessionsPath, 'utf8'));
+    assert.ok(legacyFile['web-t4-123456'], 'UI adoption must sync legacy sessions.json');
+    assert.ok(legacyFile['web-l4-654321'], 'Agent adoption must sync legacy sessions.json');
+
+    const kaAgent = keepAliveUpdates.find((k) => k.endpoint === epAgentAdopt);
+    assert.ok(kaAgent, 'Agent adoption must notify KeepAliveManager');
+    assert.equal(kaAgent.isGhost, false);
+    assert.equal(kaAgent.leaseState, 'ready');
+    assert.equal(kaAgent.tokenExpiresInSeconds, 3500);
+  } finally {
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});

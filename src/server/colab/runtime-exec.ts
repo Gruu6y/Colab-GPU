@@ -718,11 +718,26 @@ export class RuntimeExecutor {
         const listResp = await this.runtimeHttpRequest(target, '/api/kernels', { timeoutMs: 10_000 });
         if (listResp.ok) {
           try {
-            const list = JSON.parse(listResp.text) as Array<{ id?: unknown }>;
+            const list = JSON.parse(listResp.text) as Array<{
+              id?: unknown;
+              execution_state?: unknown;
+              connections?: unknown;
+            }>;
             if (Array.isArray(list)) {
-              const reusable = list.find(
-                (k) => typeof k?.id === 'string' && k.id && k.id !== session?.shellKernelId
-              );
+              const reusable = list.find((k) => {
+                if (typeof k?.id !== 'string' || !k.id || k.id === session?.shellKernelId) {
+                  return false;
+                }
+                const execState =
+                  typeof k.execution_state === 'string' ? k.execution_state.toLowerCase() : '';
+                if (execState === 'busy' || execState === 'dead') {
+                  return false;
+                }
+                if (typeof k.connections === 'number' && k.connections > 0) {
+                  return false;
+                }
+                return true;
+              });
               if (reusable?.id && typeof reusable.id === 'string') {
                 await this.store.upsertRuntimeSession(cleanEndpoint, {
                   accountId: target.accountId,

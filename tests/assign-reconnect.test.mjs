@@ -212,6 +212,7 @@ test('assignGpu immediate same-nbh reconnect GET adopts GPU allocated right as P
     assert.equal(calls[0].options.timeoutMs, apiMod.ASSIGN_GET_TIMEOUT_MS);
 
     assert.equal(calls[1].options.method, 'POST');
+    assert.equal(calls[1].options.body, '{}');
     assert.equal(calls[1].options.timeoutMs, apiMod.ASSIGN_POST_TIMEOUT_MS);
     assert.equal(calls[1].options.allowFailover, false);
     assert.equal(calls[1].options.recordTimeoutAsNodeFailure, false);

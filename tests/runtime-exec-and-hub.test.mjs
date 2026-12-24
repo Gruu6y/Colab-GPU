@@ -858,3 +858,98 @@ test('RuntimeExecutor handles dual-kernel WS exec, HF injection + scrub, bg logs
     fs.rmSync(localWorkDir, { recursive: true, force: true });
   }
 });
+
+test('RuntimeExecutor.ensureKernel skips busy or browser-connected Web-UI kernels and spawns an isolated python3 kernel, while reusing idle unconnected kernels', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-web-kernel-iso-'));
+  const mockServer = createMockRuntimeServer();
+  const baseUrl = await mockServer.listen();
+
+  try {
+    const store = new storeMod.PluginStore(dataDir);
+    await store.ensureInitialized();
+    await store.updateConfig({ proxyEnabled: false, proxyUrl: '', proxyPool: [] });
+
+    const epWebBusy = 'gpu-t4-s-web-busy-01';
+    const epWebConn = 'gpu-t4-s-web-conn-02';
+    const epWebIdle = 'gpu-t4-s-web-idle-03';
+
+    for (const ep of [epWebBusy, epWebConn, epWebIdle]) {
+      await store.upsertRuntimeSession(ep, {
+        accountId: 'acct-web',
+        proxyUrl: baseUrl,
+        proxyToken: mockServer.state.validToken,
+        tokenExpiresAt: new Date(Date.now() + 3600_000).toISOString(),
+        sessionName: `web-${ep}`,
+        accelerator: 'T4',
+        machineShape: 'Standard',
+      });
+    }
+
+    const fakeApi = {
+      async refreshRuntimeProxyToken() {
+        return null;
+      },
+      async listAssignments() {
+        return [];
+      },
+    };
+    const executor = new execMod.RuntimeExecutor(store, fakeApi);
+
+    // 1. Existing kernel is busy (e.g. running a Colab Web notebook cell) -> MUST spawn a new isolated kernel
+    mockServer.state.kernels.clear();
+    mockServer.state.kernels.set('k-browser-busy', {
+      id: 'k-browser-busy',
+      name: 'python3',
+      execution_state: 'busy',
+      connections: 0,
+    });
+    const busyPicked = await executor.ensureKernel(epWebBusy, 'python');
+    assert.notEqual(busyPicked, 'k-browser-busy', 'Must not hijack a busy existing kernel');
+    assert.equal(mockServer.state.kernels.size, 2);
+
+    // 2. Existing kernel is idle BUT has connections=1 (open Colab Web browser tab) -> MUST spawn a new isolated kernel
+    mockServer.state.kernels.clear();
+    mockServer.state.kernels.set('k-browser-open', {
+      id: 'k-browser-open',
+      name: 'python3',
+      execution_state: 'idle',
+      connections: 1,
+    });
+    const connPicked = await executor.ensureKernel(epWebConn, 'python');
+    assert.notEqual(connPicked, 'k-browser-open', 'Must not hijack a browser-connected Web-UI kernel (connections > 0)');
+    assert.equal(mockServer.state.kernels.size, 2);
+
+    // Verify execution runs on the newly isolated kernel, never touching k-browser-open
+    const execRes = await executor.exec({
+      endpoint: epWebConn,
+      mode: 'python',
+      code: 'print("isolated")',
+    });
+    assert.equal(execRes.ok, true);
+    assert.equal(
+      mockServer.state.execCalls.some((c) => c.kernelId === 'k-browser-open'),
+      false,
+      'Execution must never target the browser-connected kernel'
+    );
+    assert.equal(
+      mockServer.state.execCalls.some((c) => c.kernelId === connPicked),
+      true,
+      'Execution must target the newly created isolated kernel'
+    );
+
+    // 3. Existing kernel is idle with connections=0 (browser tab closed) -> MUST reuse without spawning extra kernel
+    mockServer.state.kernels.clear();
+    mockServer.state.kernels.set('k-idle-free', {
+      id: 'k-idle-free',
+      name: 'python3',
+      execution_state: 'idle',
+      connections: 0,
+    });
+    const idlePicked = await executor.ensureKernel(epWebIdle, 'python');
+    assert.equal(idlePicked, 'k-idle-free', 'Idle unconnected kernel should be reused to save RAM/VRAM');
+    assert.equal(mockServer.state.kernels.size, 1);
+  } finally {
+    await mockServer.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
