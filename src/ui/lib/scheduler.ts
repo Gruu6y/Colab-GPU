@@ -413,7 +413,9 @@ export function normalizeDashboardSnapshot(
       rateLimited412: frozen ? false : Boolean(acct.rateLimited412),
       eligibleGpus,
       eligibleTpus,
-      detectedTier: typeof acct.detectedTier === 'string' ? acct.detectedTier : undefined,
+      ...(typeof acct.detectedTier === 'string' && acct.detectedTier
+        ? { detectedTier: acct.detectedTier }
+        : {}),
       expiringBatch: normalizeExpiringBatch(acct.expiringBatch),
       source: acct.source === 'oauth' ? 'oauth' : 'imported',
       createdAt: acct.createdAt || nowIso,
@@ -717,6 +719,7 @@ export function mergeLiveSnapshotWithGuard(
       return {
         ...acct,
         tierTag: acct.tierTag ?? prevAcct?.tierTag,
+        detectedTier: acct.detectedTier ?? prevAcct?.detectedTier,
         frozen: true,
         activeGpuCount: 0,
         rateLimited412: false,
@@ -739,6 +742,7 @@ export function mergeLiveSnapshotWithGuard(
       return {
         ...acct,
         tierTag: acct.tierTag ?? prevAcct?.tierTag,
+        detectedTier: acct.detectedTier ?? prevAcct?.detectedTier,
         status: 'ok',
         syncState: 'fresh',
         consecutiveFailures: 0,
@@ -753,6 +757,7 @@ export function mergeLiveSnapshotWithGuard(
       return {
         ...acct,
         tierTag: acct.tierTag ?? prevAcct?.tierTag,
+        detectedTier: acct.detectedTier ?? prevAcct?.detectedTier,
         status: 'ok',
         syncState: 'stale',
         consecutiveFailures: streak,
@@ -783,6 +788,7 @@ export function mergeLiveSnapshotWithGuard(
         ...acct,
         note: acct.note || prevAcct?.note || '',
         tierTag: acct.tierTag ?? prevAcct?.tierTag,
+        detectedTier: acct.detectedTier ?? prevAcct?.detectedTier,
         status: 'ok',
         syncState: 'stale',
         consecutiveFailures: streak,
@@ -804,6 +810,7 @@ export function mergeLiveSnapshotWithGuard(
       ...acct,
       note: acct.note || prevAcct?.note || '',
       tierTag: acct.tierTag ?? prevAcct?.tierTag,
+      detectedTier: acct.detectedTier ?? prevAcct?.detectedTier,
       status: 'error',
       syncState: 'error',
       consecutiveFailures: streak,

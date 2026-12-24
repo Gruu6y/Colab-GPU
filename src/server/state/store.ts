@@ -109,6 +109,7 @@ export interface AccountCredentials {
   client_secret: string;
   refresh_token: string;
   quota_project_id?: string;
+  colab_api_enabled?: boolean;
 }
 
 export type LeaseState = 'ready' | 'in_use';
@@ -122,6 +123,7 @@ export interface LeaseEntry {
   accelerator?: string;
   machineShape?: 'High-RAM' | 'Standard';
   vramGb?: number | null;
+  runtimeName?: string;
   snoozeUntil?: string | null;
   keepAliveEnabled?: boolean;
   readySince?: string;
@@ -141,6 +143,7 @@ export interface RuntimeSessionRecord {
   tokenExpiresAt?: string;
   accelerator?: string;
   machineShape?: 'High-RAM' | 'Standard';
+  runtimeName?: string;
   sessionName?: string;
   kernelId?: string;
   shellKernelId?: string;
@@ -1323,6 +1326,37 @@ export class PluginStore {
     });
   }
 
+  async updateAccountCredentials(
+    accountId: string,
+    patch: Partial<Pick<AccountCredentials, 'quota_project_id' | 'colab_api_enabled'>>
+  ): Promise<AccountCredentials | null> {
+    await this.ensureInitialized();
+    const safeId = sanitizeId(accountId);
+    return this.withDomainLock(`account:${safeId}`, async () => {
+      const credsPath = path.join(this.accountsDir, safeId, 'credentials.json');
+      const existing = readJsonStrictForMutation<AccountCredentials>(credsPath);
+      if (!existing) return null;
+      const next: AccountCredentials = { ...existing };
+      if ('quota_project_id' in patch) {
+        const normalized = normalizeOptionalString(patch.quota_project_id);
+        if (normalized) {
+          next.quota_project_id = normalized;
+        } else {
+          delete next.quota_project_id;
+        }
+      }
+      if ('colab_api_enabled' in patch) {
+        if (typeof patch.colab_api_enabled === 'boolean') {
+          next.colab_api_enabled = patch.colab_api_enabled;
+        } else {
+          delete next.colab_api_enabled;
+        }
+      }
+      writeJsonAtomic(credsPath, next, { mode: 0o600 });
+      return next;
+    });
+  }
+
   async updateAccountMeta(
     accountId: string,
     patch: Partial<Pick<AccountMeta, 'label' | 'note' | 'email' | 'tierTag' | 'autoMountDrive'>>
@@ -1469,7 +1503,9 @@ export class PluginStore {
     endpoint: string,
     owner: string,
     note = '',
-    fallbackMeta?: Partial<Pick<LeaseEntry, 'sessionName' | 'accountId' | 'accelerator' | 'machineShape' | 'vramGb'>>
+    fallbackMeta?: Partial<
+      Pick<LeaseEntry, 'sessionName' | 'accountId' | 'accelerator' | 'machineShape' | 'vramGb' | 'runtimeName'>
+    >
   ): Promise<Record<string, LeaseEntry>> {
     return this.withDomainLock('leases', async () => {
       const leases = await this.getLeasesForMutation();
@@ -1488,6 +1524,9 @@ export class PluginStore {
         if (typeof fallbackMeta?.vramGb === 'number' && Number.isFinite(fallbackMeta.vramGb)) {
           sanitizedFallback.vramGb = fallbackMeta.vramGb;
         }
+        if (fallbackMeta?.runtimeName?.trim()) sanitizedFallback.runtimeName = fallbackMeta.runtimeName.trim();
+        const resolvedRuntimeName =
+          sanitizedFallback.runtimeName ?? normalizeOptionalString(existing?.runtimeName);
         const entry: LeaseEntry = {
           ...sanitizedFallback,
           ...(existing || {}),
@@ -1496,6 +1535,7 @@ export class PluginStore {
           ...(existing?.accelerator ? {} : sanitizedFallback.accelerator ? { accelerator: sanitizedFallback.accelerator } : {}),
           ...(existing?.machineShape ? {} : sanitizedFallback.machineShape ? { machineShape: sanitizedFallback.machineShape } : {}),
           ...(existing?.vramGb !== undefined && existing.vramGb !== null ? {} : sanitizedFallback.vramGb !== undefined ? { vramGb: sanitizedFallback.vramGb } : {}),
+          ...(resolvedRuntimeName ? { runtimeName: resolvedRuntimeName } : {}),
           owner: cleanOwner || 'unassigned',
           note: cleanNote,
           state: 'in_use',
@@ -1522,6 +1562,7 @@ export class PluginStore {
     accelerator: string;
     machineShape: 'High-RAM' | 'Standard';
     vramGb?: number | null;
+    runtimeName?: string;
     note?: string;
     reservedFor?: string;
     reservedUntil?: string;
@@ -1532,6 +1573,8 @@ export class PluginStore {
       const now = new Date().toISOString();
       const cleanReservedFor = params.reservedFor?.trim();
       const hasReservation = Boolean(cleanReservedFor && params.reservedUntil);
+      const resolvedRuntimeName =
+        normalizeOptionalString(params.runtimeName) ?? normalizeOptionalString(existing?.runtimeName);
       const entry: LeaseEntry = {
         owner: hasReservation ? `待用 · 预留给 ${cleanReservedFor}` : '待用 · 等待 Agent 认领',
         note: params.note ?? '手动抢卡待用',
@@ -1541,6 +1584,7 @@ export class PluginStore {
         accelerator: params.accelerator,
         machineShape: params.machineShape,
         vramGb: params.vramGb ?? null,
+        ...(resolvedRuntimeName ? { runtimeName: resolvedRuntimeName } : {}),
         ...(existing?.keepAliveEnabled !== undefined
           ? { keepAliveEnabled: existing.keepAliveEnabled }
           : {}),
@@ -1561,22 +1605,28 @@ export class PluginStore {
     endpoint: string,
     owner: string,
     note?: string,
-    fallbackMeta?: Partial<Pick<LeaseEntry, 'sessionName' | 'accountId' | 'accelerator' | 'machineShape' | 'vramGb'>>
+    fallbackMeta?: Partial<
+      Pick<LeaseEntry, 'sessionName' | 'accountId' | 'accelerator' | 'machineShape' | 'vramGb' | 'runtimeName'>
+    >
   ): Promise<LeaseEntry> {
     return this.withDomainLock('leases', async () => {
       const leases = await this.getLeasesForMutation();
       const existing = leases[endpoint];
       const now = new Date().toISOString();
       const cleanOwner = owner.trim() || 'agent';
+      const resolvedRuntimeName =
+        normalizeOptionalString(fallbackMeta?.runtimeName) ?? normalizeOptionalString(existing?.runtimeName);
       const entry: LeaseEntry = {
         ...(fallbackMeta || {}),
         ...(existing || {}),
+        ...(resolvedRuntimeName ? { runtimeName: resolvedRuntimeName } : {}),
         owner: cleanOwner,
         note: note !== undefined ? note.trim() : existing?.note || '',
         state: 'in_use',
         createdAt: existing?.createdAt || now,
         updatedAt: now,
       };
+      if (!resolvedRuntimeName) delete entry.runtimeName;
       delete entry.snoozeUntil;
       delete entry.readySince;
       delete entry.reservedFor;
@@ -1591,7 +1641,9 @@ export class PluginStore {
     endpoint: string,
     owner: string,
     note?: string,
-    fallbackMeta?: Partial<Pick<LeaseEntry, 'sessionName' | 'accountId' | 'accelerator' | 'machineShape' | 'vramGb'>>,
+    fallbackMeta?: Partial<
+      Pick<LeaseEntry, 'sessionName' | 'accountId' | 'accelerator' | 'machineShape' | 'vramGb' | 'runtimeName'>
+    >,
     nowMs = Date.now()
   ): Promise<LeaseEntry> {
     return this.withDomainLock('leases', async () => {
@@ -1611,15 +1663,19 @@ export class PluginStore {
         }
       }
       const now = new Date(nowMs).toISOString();
+      const resolvedRuntimeName =
+        normalizeOptionalString(fallbackMeta?.runtimeName) ?? normalizeOptionalString(existing?.runtimeName);
       const entry: LeaseEntry = {
         ...(fallbackMeta || {}),
         ...(existing || {}),
+        ...(resolvedRuntimeName ? { runtimeName: resolvedRuntimeName } : {}),
         owner: cleanOwner,
         note: note !== undefined ? note.trim() : existing?.note || '',
         state: 'in_use',
         createdAt: existing?.createdAt || now,
         updatedAt: now,
       };
+      if (!resolvedRuntimeName) delete entry.runtimeName;
       delete entry.snoozeUntil;
       delete entry.readySince;
       delete entry.reservedFor;
@@ -1664,13 +1720,17 @@ export class PluginStore {
 
   async releaseCardToReady(
     endpoint: string,
-    fallbackMeta?: Partial<Pick<LeaseEntry, 'sessionName' | 'accountId' | 'accelerator' | 'machineShape' | 'vramGb'>>
+    fallbackMeta?: Partial<
+      Pick<LeaseEntry, 'sessionName' | 'accountId' | 'accelerator' | 'machineShape' | 'vramGb' | 'runtimeName'>
+    >
   ): Promise<LeaseEntry | null> {
     return this.withDomainLock('leases', async () => {
       const leases = await this.getLeasesForMutation();
       const existing = leases[endpoint];
       if (!existing) return null;
       const now = new Date().toISOString();
+      const resolvedRuntimeName =
+        normalizeOptionalString(fallbackMeta?.runtimeName) ?? normalizeOptionalString(existing.runtimeName);
       const entry: LeaseEntry = {
         ...existing,
         ...(!existing.sessionName && fallbackMeta?.sessionName?.trim()
@@ -1690,6 +1750,7 @@ export class PluginStore {
         Number.isFinite(fallbackMeta.vramGb)
           ? { vramGb: fallbackMeta.vramGb }
           : {}),
+        ...(resolvedRuntimeName ? { runtimeName: resolvedRuntimeName } : {}),
         owner: '待用 · 等待 Agent 认领',
         state: 'ready',
         readySince: now,
@@ -2260,6 +2321,8 @@ export class PluginStore {
       if (!accountId) {
         throw new Error('RuntimeSession 缺少 accountId');
       }
+      const resolvedRuntimeName =
+        normalizeOptionalString(patch.runtimeName) ?? normalizeOptionalString(existing?.runtimeName);
       const next: RuntimeSessionRecord = {
         endpoint: cleanEndpoint,
         accountId,
@@ -2286,6 +2349,7 @@ export class PluginStore {
           : existing?.machineShape
             ? { machineShape: existing.machineShape }
             : {}),
+        ...(resolvedRuntimeName ? { runtimeName: resolvedRuntimeName } : {}),
         ...(patch.sessionName !== undefined
           ? patch.sessionName
             ? { sessionName: patch.sessionName }

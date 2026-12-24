@@ -87,10 +87,18 @@ export interface PersistedActiveRaceRecord {
   stopRequestedBy?: string;
 }
 
+export interface PersistedPendingOperation {
+  accountId: string;
+  runtimeName: string;
+  operationName?: string;
+  createdAt: string;
+}
+
 export interface PersistedRaceState {
   activeJobs: Record<string, PersistedActiveRaceRecord>;
   recentJobs: RaceJobSnapshot[];
   rateLimited412Until?: Record<string, number>;
+  pendingOperations?: PersistedPendingOperation[];
 }
 
 export interface RaceStartInput {
@@ -154,6 +162,7 @@ export interface RaceManagerOptions {
   leaseTtlMs?: number;
   stopPollIntervalMs?: number;
   reservationTtlMs?: number;
+  pendingOperationGraceMs?: number;
   notifier?: RaceNotifier;
   notifyDebounceMs?: number;
 }
@@ -358,6 +367,51 @@ function defaultVramForAccelerator(accelerator: string, machineShape: 'High-RAM'
   return 16;
 }
 
+function normalizeRuntimeSpecShape(raw: unknown): 'SHAPE_HIGHMEM' | 'SHAPE_STANDARD' {
+  const upper = String(raw ?? '').trim().toUpperCase();
+  if (
+    upper === 'SHAPE_HIGHMEM' ||
+    upper.includes('HIGHMEM') ||
+    upper.includes('HIGH_MEM') ||
+    upper === 'HM' ||
+    upper === 'HIGH-RAM'
+  ) {
+    return 'SHAPE_HIGHMEM';
+  }
+  return 'SHAPE_STANDARD';
+}
+
+function parsePendingOperationHash(
+  raw: string | undefined
+): { runtimeName: string; operationName?: string } | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('{')) return null;
+  try {
+    const parsed = JSON.parse(trimmed) as {
+      runtimeId?: unknown;
+      runtimeName?: unknown;
+      operationName?: unknown;
+    };
+    if (!parsed || typeof parsed !== 'object') return null;
+    let runtimeName = '';
+    if (typeof parsed.runtimeName === 'string' && parsed.runtimeName.trim()) {
+      runtimeName = parsed.runtimeName.trim();
+    } else if (typeof parsed.runtimeId === 'string' && parsed.runtimeId.trim()) {
+      const rid = parsed.runtimeId.trim();
+      runtimeName = rid.startsWith('runtimes/') ? rid : `runtimes/${rid}`;
+    }
+    if (!runtimeName) return null;
+    const operationName =
+      typeof parsed.operationName === 'string' && parsed.operationName.trim()
+        ? parsed.operationName.trim()
+        : undefined;
+    return { runtimeName, ...(operationName ? { operationName } : {}) };
+  } catch {
+    return null;
+  }
+}
+
 function cloneSnapshot(snap: RaceJobSnapshot, remoteOverride?: boolean): RaceJobSnapshot {
   return {
     ...snap,
@@ -409,10 +463,35 @@ function normalizePersistedRaceState(raw: unknown): PersistedRaceState {
       }
     }
   }
+  const pendingOperations: PersistedPendingOperation[] = Array.isArray(obj.pendingOperations)
+    ? obj.pendingOperations
+        .filter(
+          (op): op is PersistedPendingOperation =>
+            Boolean(
+              op &&
+                typeof op === 'object' &&
+                typeof op.accountId === 'string' &&
+                op.accountId.trim() &&
+                typeof op.runtimeName === 'string' &&
+                op.runtimeName.trim() &&
+                typeof op.createdAt === 'string' &&
+                op.createdAt.trim()
+            )
+        )
+        .map((op) => ({
+          accountId: op.accountId.trim(),
+          runtimeName: op.runtimeName.trim(),
+          ...(typeof op.operationName === 'string' && op.operationName.trim()
+            ? { operationName: op.operationName.trim() }
+            : {}),
+          createdAt: op.createdAt.trim(),
+        }))
+    : [];
   return {
     activeJobs,
     recentJobs: recentJobs.slice(0, MAX_RECENT_JOBS),
     rateLimited412Until,
+    ...(pendingOperations.length > 0 ? { pendingOperations } : {}),
   };
 }
 
@@ -458,6 +537,7 @@ export class RaceManager {
   private readonly leaseTtlMs: number;
   private readonly stopPollIntervalMs: number;
   private readonly reservationTtlMs: number;
+  private readonly pendingOperationGraceMs: number;
   private readonly notifier?: RaceNotifier;
   private readonly notifyDebounceMs: number;
 
@@ -546,6 +626,7 @@ export class RaceManager {
     this.leaseTtlMs = Math.max(500, options.leaseTtlMs ?? 15000);
     this.stopPollIntervalMs = Math.max(50, options.stopPollIntervalMs ?? 500);
     this.reservationTtlMs = Math.max(1000, options.reservationTtlMs ?? 120_000);
+    this.pendingOperationGraceMs = Math.max(0, options.pendingOperationGraceMs ?? 240_000);
     this.notifier = options.notifier;
     this.notifyDebounceMs = Math.max(0, options.notifyDebounceMs ?? 3000);
   }
@@ -683,6 +764,154 @@ export class RaceManager {
       this.persistStateSync(state);
       return result;
     });
+  }
+
+  private async trackPendingOperation(
+    accountId: string,
+    runtimeName: string,
+    operationName?: string
+  ): Promise<void> {
+    const cleanAccountId = accountId.trim();
+    const cleanRuntimeName = runtimeName.trim();
+    if (!cleanAccountId || !cleanRuntimeName) return;
+    await this.mutateRaceState((state, nowMs) => {
+      const current = Array.isArray(state.pendingOperations) ? [...state.pendingOperations] : [];
+      const key = `${cleanAccountId}:${cleanRuntimeName}`;
+      const filtered = current.filter((op) => `${op.accountId}:${op.runtimeName}` !== key);
+      filtered.push({
+        accountId: cleanAccountId,
+        runtimeName: cleanRuntimeName,
+        ...(operationName?.trim() ? { operationName: operationName.trim() } : {}),
+        createdAt: new Date(nowMs).toISOString(),
+      });
+      state.pendingOperations = filtered.slice(-64);
+    }).catch(() => {});
+  }
+
+  private async untrackPendingOperation(
+    accountId: string,
+    runtimeName: string | undefined
+  ): Promise<void> {
+    const cleanAccountId = accountId.trim();
+    const cleanRuntimeName = runtimeName?.trim();
+    if (!cleanAccountId || !cleanRuntimeName) return;
+    await this.mutateRaceState((state) => {
+      if (!Array.isArray(state.pendingOperations) || state.pendingOperations.length === 0) return;
+      const next = state.pendingOperations.filter(
+        (op) => !(op.accountId === cleanAccountId && op.runtimeName === cleanRuntimeName)
+      );
+      if (next.length > 0) {
+        state.pendingOperations = next;
+      } else {
+        delete state.pendingOperations;
+      }
+    }).catch(() => {});
+  }
+
+  async reconcileStalePendingOperations(options?: {
+    graceWindowMs?: number;
+    ignoreJobId?: string;
+  }): Promise<number> {
+    const apiExt = this.api as Partial<ColabApiClient>;
+    if (typeof apiExt.unassignByRuntimeName !== 'function') {
+      return 0;
+    }
+    const initialState = this.readPersistedStateSync(true);
+    const pending = initialState.pendingOperations ?? [];
+    if (pending.length === 0) {
+      return 0;
+    }
+
+    const nowMs = this.nowFn();
+    const graceMs = Math.max(0, options?.graceWindowMs ?? this.pendingOperationGraceMs);
+
+    const liveLockedAccounts = new Set<string>();
+    for (const [jid, rec] of Object.entries(initialState.activeJobs)) {
+      if (options?.ignoreJobId && jid === options.ignoreJobId) continue;
+      if (!this.isRecordLive(rec, nowMs)) continue;
+      for (const aid of rec.lockedAccountIds) {
+        liveLockedAccounts.add(aid);
+      }
+    }
+
+    const [leases, sessions] = await Promise.all([
+      this.store.getLeases().catch(() => ({} as Record<string, { runtimeName?: string }>)),
+      typeof this.store.listRuntimeSessions === 'function'
+        ? this.store.listRuntimeSessions().catch(() => ({} as Record<string, { runtimeName?: string }>))
+        : Promise.resolve({} as Record<string, { runtimeName?: string }>),
+    ]);
+
+    const activeRuntimeNamesInLeases = new Set<string>();
+    for (const [ep, lease] of Object.entries(leases)) {
+      if (lease?.runtimeName) {
+        activeRuntimeNamesInLeases.add(lease.runtimeName);
+      }
+      const sessRn = sessions[ep]?.runtimeName;
+      if (sessRn) {
+        activeRuntimeNamesInLeases.add(sessRn);
+      }
+    }
+
+    const toDropKeys = new Set<string>();
+    let cleanedCount = 0;
+
+    for (const op of pending) {
+      const key = `${op.accountId}:${op.runtimeName}`;
+      const createdMs = Date.parse(op.createdAt);
+      const ageMs = Number.isFinite(createdMs) ? nowMs - createdMs : Number.POSITIVE_INFINITY;
+      const shortId = op.runtimeName.replace(/^runtimes\//, '');
+
+      if (
+        activeRuntimeNamesInLeases.has(op.runtimeName) ||
+        op.runtimeName in leases ||
+        shortId in leases
+      ) {
+        toDropKeys.add(key);
+        continue;
+      }
+
+      if (ageMs < graceMs) {
+        continue;
+      }
+      if (liveLockedAccounts.has(op.accountId) && ageMs < Math.max(graceMs, 240_000)) {
+        continue;
+      }
+
+      const meta = await this.store.getAccountMeta(op.accountId).catch(() => null);
+      if (!meta) {
+        toDropKeys.add(key);
+        continue;
+      }
+      if (meta.frozen) {
+        continue;
+      }
+
+      try {
+        await apiExt.unassignByRuntimeName(op.accountId, op.runtimeName);
+        cleanedCount += 1;
+        toDropKeys.add(key);
+      } catch {
+        if (ageMs > 24 * 60 * 60 * 1000) {
+          toDropKeys.add(key);
+        }
+      }
+    }
+
+    if (toDropKeys.size > 0) {
+      await this.mutateRaceState((state) => {
+        if (!Array.isArray(state.pendingOperations) || state.pendingOperations.length === 0) return;
+        const next = state.pendingOperations.filter(
+          (op) => !toDropKeys.has(`${op.accountId}:${op.runtimeName}`)
+        );
+        if (next.length > 0) {
+          state.pendingOperations = next;
+        } else {
+          delete state.pendingOperations;
+        }
+      }).catch(() => {});
+    }
+
+    return cleanedCount;
   }
 
   private buildActiveSnapshots(state: PersistedRaceState, nowMs: number): RaceJobSnapshot[] {
@@ -1347,12 +1576,18 @@ export class RaceManager {
       const triedAccountIds = new Set<string>(reservedCandidates.map((a) => a.id));
       let totalCheckedCount = reservedCandidates.length;
 
+      const apiExt = this.api as Partial<ColabApiClient>;
+      const hasListRuntimeSpecs = typeof apiExt.listRuntimeSpecs === 'function';
+
+      await this.reconcileStalePendingOperations({ ignoreJobId: jobId }).catch(() => 0);
+
       const preflightBatch = async (batch: AccountMeta[]): Promise<void> => {
         await Promise.all(
           batch.map(async (meta) => {
-            const [ccuSettled, assignmentsSettled] = await Promise.allSettled([
+            const [ccuSettled, assignmentsSettled, specsSettled] = await Promise.allSettled([
               this.api.getCcuInfo(meta.id),
               this.api.listAssignments(meta.id),
+              hasListRuntimeSpecs ? apiExt.listRuntimeSpecs!(meta.id) : Promise.resolve(null),
             ]);
 
             // P0-1: Never fall back to an empty baseline when listAssignments fails;
@@ -1373,15 +1608,46 @@ export class RaceManager {
             const assignments = assignmentsSettled.value;
             const baselineEndpoints = new Set(assignments.map((a) => a.endpoint));
 
-            const eligibleUpper =
-              ccu?.eligibleGpus && ccu.eligibleGpus.length > 0
-                ? new Set(ccu.eligibleGpus.map((g) => g.toUpperCase()))
+            const rawSpecs =
+              specsSettled.status === 'fulfilled' && Array.isArray(specsSettled.value)
+                ? specsSettled.value
                 : null;
+            const gpuRuntimeSpecs = rawSpecs
+              ? rawSpecs.filter((item) => {
+                  if (!item || typeof item.accelerator !== 'string') return false;
+                  const accel = item.accelerator.trim().toUpperCase();
+                  if (!accel || accel === 'NONE' || accel === 'CPU') return false;
+                  const variant =
+                    typeof item.variant === 'string' ? item.variant.trim().toUpperCase() : '';
+                  return !variant || variant.includes('GPU');
+                })
+              : [];
 
             const allowedSpecs = new Set<RaceGpuSpecId>();
-            for (const spec of selection.specs) {
-              if (!eligibleUpper || eligibleUpper.has(spec.accelerator.toUpperCase())) {
-                allowedSpecs.add(spec.id);
+            if (gpuRuntimeSpecs.length > 0) {
+              const eligibleSpecKeys = new Set<string>();
+              for (const item of gpuRuntimeSpecs) {
+                if (!item.eligible) continue;
+                const accel = item.accelerator.trim().toUpperCase();
+                const shape = normalizeRuntimeSpecShape(item.shape);
+                eligibleSpecKeys.add(`${accel}:${shape}`);
+              }
+              for (const spec of selection.specs) {
+                const requiredShape = spec.highMem ? 'SHAPE_HIGHMEM' : 'SHAPE_STANDARD';
+                if (eligibleSpecKeys.has(`${spec.accelerator.toUpperCase()}:${requiredShape}`)) {
+                  allowedSpecs.add(spec.id);
+                }
+              }
+            } else {
+              const eligibleUpper =
+                ccu?.eligibleGpus && ccu.eligibleGpus.length > 0
+                  ? new Set(ccu.eligibleGpus.map((g) => g.toUpperCase()))
+                  : null;
+
+              for (const spec of selection.specs) {
+                if (!eligibleUpper || eligibleUpper.has(spec.accelerator.toUpperCase())) {
+                  allowedSpecs.add(spec.id);
+                }
               }
             }
 
@@ -1857,8 +2123,10 @@ export class RaceManager {
     const accountBreatherUntil = new Map<string, number>();
     const touchedAccounts = new Set<string>();
     const keptEndpoints = new Set<string>();
+    const keptRuntimeNames = new Set<string>();
     const discardedByThisRace = new Set<string>();
     const ambiguousPostAccounts = new Set<string>();
+    const ambiguousPendingOps = new Map<string, { accountId: string; runtimeName: string }>();
     const usedSessionNames = new Set<string>();
     const unreleasedEndpoints = new Set<string>();
 
@@ -1942,11 +2210,14 @@ export class RaceManager {
     const releaseExtraEndpoint = async (
       accountId: string,
       endpoint: string,
-      reason: string
+      reason: string,
+      runtimeName?: string
     ): Promise<boolean> => {
       const label = accountLabelById.get(accountId) ?? accountId;
       try {
-        const stopRes = await this.api.stopAndVerify(accountId, endpoint);
+        const stopRes = runtimeName
+          ? await this.api.stopAndVerify(accountId, endpoint, runtimeName)
+          : await this.api.stopAndVerify(accountId, endpoint);
         if (!stopRes.stopped) {
           unreleasedEndpoints.add(endpoint);
           addWarning(`释放${reason}卡 ${endpoint} (${label}) 失败：远端仍检测到残留实例`);
@@ -1995,6 +2266,7 @@ export class RaceManager {
       const pacer = pacers.get(accountId)!;
       const accountStat = accountStatsById.get(accountId)!;
       let pendingNotebookHash: string | undefined;
+      let lanePendingRuntimeName: string | undefined;
 
       // Preserve PRIORITY_ORDER on initial launch while fanning accounts across the queue window
       const specBaseStagger =
@@ -2070,7 +2342,25 @@ export class RaceManager {
             result.pendingNotebookHash
           ) {
             pendingNotebookHash = result.pendingNotebookHash;
+            const parsedPending = parsePendingOperationHash(result.pendingNotebookHash);
+            if (parsedPending) {
+              lanePendingRuntimeName = parsedPending.runtimeName;
+              ambiguousPendingOps.set(`${accountId}:${parsedPending.runtimeName}`, {
+                accountId,
+                runtimeName: parsedPending.runtimeName,
+              });
+              void this.trackPendingOperation(
+                accountId,
+                parsedPending.runtimeName,
+                parsedPending.operationName
+              );
+            }
           } else {
+            if (lanePendingRuntimeName) {
+              ambiguousPendingOps.delete(`${accountId}:${lanePendingRuntimeName}`);
+              void this.untrackPendingOperation(accountId, lanePendingRuntimeName);
+              lanePendingRuntimeName = undefined;
+            }
             pendingNotebookHash = undefined;
           }
           if (
@@ -2369,6 +2659,12 @@ export class RaceManager {
         }
 
         // Allocation succeeded
+        const resolvedPendingRn = result.runtimeName || lanePendingRuntimeName;
+        if (resolvedPendingRn) {
+          ambiguousPendingOps.delete(`${accountId}:${resolvedPendingRn}`);
+          void this.untrackPendingOperation(accountId, resolvedPendingRn);
+        }
+        lanePendingRuntimeName = undefined;
         pendingNotebookHash = undefined;
         this.rateLimited412Until.delete(accountId);
         lane429Streak.set(laneKey, 0);
@@ -2380,7 +2676,7 @@ export class RaceManager {
 
         if (signal.aborted || claimedCount >= targetCount) {
           discardedByThisRace.add(result.endpoint);
-          await releaseExtraEndpoint(accountId, result.endpoint, '多余并发');
+          await releaseExtraEndpoint(accountId, result.endpoint, '多余并发', result.runtimeName);
           break;
         }
 
@@ -2396,13 +2692,13 @@ export class RaceManager {
 
         if (verified.aborted || signal.aborted || claimedCount >= targetCount) {
           discardedByThisRace.add(result.endpoint);
-          await releaseExtraEndpoint(accountId, result.endpoint, '多余并发');
+          await releaseExtraEndpoint(accountId, result.endpoint, '多余并发', result.runtimeName);
           break;
         }
 
         if (!verified.accepted) {
           discardedByThisRace.add(result.endpoint);
-          const released = await releaseExtraEndpoint(accountId, result.endpoint, '降级');
+          const released = await releaseExtraEndpoint(accountId, result.endpoint, '降级', result.runtimeName);
           laneCooldownUntil.set(laneKey, this.nowFn() + this.downgradeCooldownMs);
           if (!signal.aborted) {
             job.snapshot.statusMessage = released
@@ -2415,12 +2711,15 @@ export class RaceManager {
         // Synchronous atomic reservation guard before async disk I/O
         if (signal.aborted || claimedCount >= targetCount) {
           discardedByThisRace.add(result.endpoint);
-          await releaseExtraEndpoint(accountId, result.endpoint, '多余并发');
+          await releaseExtraEndpoint(accountId, result.endpoint, '多余并发', result.runtimeName);
           break;
         }
 
         claimedCount += 1;
         keptEndpoints.add(result.endpoint);
+        if (result.runtimeName) {
+          keptRuntimeNames.add(result.runtimeName);
+        }
         if (claimedCount >= targetCount) {
           controller.abort();
         }
@@ -2461,6 +2760,7 @@ export class RaceManager {
                 accelerator: result.accelerator,
                 machineShape: result.machineShape,
                 vramGb: resolvedVram,
+                ...(result.runtimeName ? { runtimeName: result.runtimeName } : {}),
                 note: cardNote,
                 ...(reservedFor && reservedUntil ? { reservedFor, reservedUntil } : {}),
               });
@@ -2479,6 +2779,7 @@ export class RaceManager {
               endpoint: result.endpoint,
               accountId,
               isGhost: false,
+              ...(result.runtimeName ? { runtimeName: result.runtimeName } : {}),
               tokenExpiresInSeconds: result.runtimeProxyInfo.tokenExpiresInSeconds,
             });
           } else {
@@ -2499,6 +2800,7 @@ export class RaceManager {
                   : undefined,
               accelerator: result.accelerator,
               machineShape: result.machineShape,
+              ...(result.runtimeName ? { runtimeName: result.runtimeName } : {}),
               sessionName,
             });
           } catch (err) {
@@ -2658,14 +2960,14 @@ export class RaceManager {
             continue;
           }
           if (discardedByThisRace.has(item.endpoint)) {
-            await releaseExtraEndpoint(accountId, item.endpoint, '残留');
+            await releaseExtraEndpoint(accountId, item.endpoint, '残留', item.runtimeName);
             continue;
           }
           if (item.endpoint in latestLeases || item.endpoint in legacyMap) {
             continue;
           }
           if (ambiguousPostAccounts.has(accountId)) {
-            await releaseExtraEndpoint(accountId, item.endpoint, '超时残留');
+            await releaseExtraEndpoint(accountId, item.endpoint, '超时残留', item.runtimeName);
             continue;
           }
           if (pass === 1) {
@@ -2673,6 +2975,34 @@ export class RaceManager {
             addWarning(
               `检测到账号 ${label} 出现非本轮分配的外部显卡 ${item.endpoint}，已保护未自动关停，请在面板核查`
             );
+          }
+        }
+      }
+
+      if (pass === 1 && ambiguousPendingOps.size > 0) {
+        const apiExt = this.api as Partial<ColabApiClient>;
+        if (typeof apiExt.unassignByRuntimeName === 'function') {
+          const leasedRuntimeNames = new Set<string>();
+          for (const lease of Object.values(latestLeases)) {
+            if (lease?.runtimeName) leasedRuntimeNames.add(lease.runtimeName);
+          }
+          for (const op of ambiguousPendingOps.values()) {
+            const shortId = op.runtimeName.replace(/^runtimes\//, '');
+            if (
+              keptRuntimeNames.has(op.runtimeName) ||
+              leasedRuntimeNames.has(op.runtimeName) ||
+              op.runtimeName in latestLeases ||
+              shortId in latestLeases
+            ) {
+              await this.untrackPendingOperation(op.accountId, op.runtimeName);
+              continue;
+            }
+            try {
+              await apiExt.unassignByRuntimeName(op.accountId, op.runtimeName);
+              await this.untrackPendingOperation(op.accountId, op.runtimeName);
+            } catch {
+              // Keep in persisted pendingOperations for post-grace stale reconciliation
+            }
           }
         }
       }

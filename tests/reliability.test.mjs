@@ -2890,3 +2890,154 @@ test('Web-UI / external GPU adoption via app_update_lease and colab_release_card
     fs.rmSync(tmpData, { recursive: true, force: true });
   }
 });
+
+test('v1.3.8 Public API dashboard: detectedTier & eligibleGpus fallback, scheduler preservation, and colab_status activeGpuCount accuracy', async () => {
+  const { cacheMod, schedMod, storeMod, dashboardMod, agentToolsMod } = await loadModules();
+  const { DashboardCache } = cacheMod;
+  const { createClientSyncTracker, mergeLiveSnapshotWithGuard } = schedMod;
+  const { PluginStore } = storeMod;
+  const { buildLiveDashboard } = dashboardMod;
+  const { registerAgentTools } = agentToolsMod;
+
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-v138-dash-'));
+  try {
+    const store = new PluginStore(tmpData);
+    await store.ensureInitialized();
+    await store.updateConfig({ proxyEnabled: false, proxyUrl: '', proxyPool: [] });
+    await store.saveAccount(
+      {
+        id: 'acct-sub',
+        label: 'SubAcct',
+        email: 'sub@example.com',
+        source: 'oauth',
+        createdAt: new Date().toISOString(),
+      },
+      {
+        type: 'authorized_user',
+        client_id: 'cid',
+        client_secret: 'csec',
+        refresh_token: 'rt-sub',
+        quota_project_id: 'agy-colab-api-sub00001',
+        colab_api_enabled: true,
+      }
+    );
+
+    let subCalls = 0;
+    let specsCalls = 0;
+    const mockApi = {
+      async getCcuInfo() {
+        // Simulate stale CCU assignmentsCount=0 while runtime is active, and empty eligibleGpus
+        return {
+          currentBalance: 450,
+          balanceKnown: true,
+          consumptionRateHourly: 5.5,
+          assignmentsCount: 0,
+          eligibleGpus: [],
+          eligibleTpus: [],
+        };
+      },
+      async listAssignments() {
+        return [
+          {
+            endpoint: 'gpu-a100-hm-dash1',
+            runtimeName: 'runtimes/r-dash-1',
+            accelerator: 'A100',
+            machineShape: 'High-RAM',
+            runtimeProxyInfo: {
+              url: 'https://8080-gpu-a100-hm-dash1-a.us-east5.prod.r.colab.dev',
+              token: 'tok-dash-1',
+              tokenExpiresInSeconds: 3600,
+            },
+          },
+        ];
+      },
+      async getSubscription() {
+        subCalls += 1;
+        return { tier: 'SUBSCRIPTION_TIER_PRO_PLUS', detectedTier: 'Pro+' };
+      },
+      async listRuntimeSpecs() {
+        specsCalls += 1;
+        return [
+          { eligible: true, variant: 'VARIANT_GPU', accelerator: 'A100', shape: 'SHAPE_HIGHMEM' },
+          { eligible: true, variant: 'VARIANT_GPU', accelerator: 'G4', shape: 'SHAPE_STANDARD' },
+          { eligible: false, variant: 'VARIANT_GPU', accelerator: 'H100', shape: 'SHAPE_STANDARD' },
+          { eligible: true, variant: 'VARIANT_TPU', accelerator: 'V2_8', shape: 'SHAPE_STANDARD' },
+        ];
+      },
+    };
+
+    const cache = new DashboardCache();
+    const fakeAuth = { invalidateToken() {} };
+    const snap1 = await buildLiveDashboard(store, fakeAuth, mockApi, cache);
+    const acct1 = snap1.accounts.find((a) => a.id === 'acct-sub');
+    assert.ok(acct1);
+    assert.equal(acct1.detectedTier, 'Pro+');
+    assert.equal(acct1.activeGpuCount, 1);
+    assert.ok(acct1.eligibleGpus.includes('A100'));
+    assert.ok(acct1.eligibleGpus.includes('G4'));
+    assert.equal(acct1.eligibleGpus.includes('H100'), false);
+    assert.ok(acct1.eligibleTpus.includes('V2_8'));
+    assert.equal(subCalls, 1);
+    assert.equal(specsCalls, 1);
+
+    // localOnly must NOT trigger extra remote getSubscription/listRuntimeSpecs calls
+    const snapLocal = await buildLiveDashboard(store, fakeAuth, mockApi, cache, undefined, { localOnly: true });
+    assert.equal(subCalls, 1);
+    assert.equal(specsCalls, 1);
+    assert.equal(snapLocal.accounts[0].detectedTier, 'Pro+');
+
+    // colab_status reflects activeGpuCount (1) even when ccu.assignmentsCount is 0
+    const tools = new Map();
+    const mockServer = {
+      registerTool(name, cfg, handler) {
+        tools.set(name, { cfg, handler });
+      },
+    };
+    registerAgentTools(
+      mockServer,
+      'ui://agy-colab/panel.html',
+      store,
+      fakeAuth,
+      mockApi,
+      cache
+    );
+    const statusRes = await tools.get('colab_status').handler({});
+    assert.ok(!statusRes.isError);
+    assert.equal(statusRes.structuredContent.accounts[0].activeGpuCount, 1);
+    assert.ok(
+      statusRes.content[0].text.includes('active=1'),
+      `colab_status text should show active=1 from activeGpuCount, got: ${statusRes.content[0].text}`
+    );
+    assert.ok(
+      statusRes.content[0].text.includes('eligible=A100/G4'),
+      `colab_status text should show eligible=A100/G4 from listRuntimeSpecs fallback, got: ${statusRes.content[0].text}`
+    );
+
+    // UI scheduler preserves detectedTier across transient error / overlay snapshots lacking detectedTier
+    const tracker = createClientSyncTracker();
+    const t0 = Date.parse('2026-12-24T12:00:00.000Z');
+    const firstMerged = mergeLiveSnapshotWithGuard(null, snap1, tracker, t0);
+    assert.equal(firstMerged.accounts[0].detectedTier, 'Pro+');
+
+    const degradedNext = {
+      ...snap1,
+      fetchedAt: new Date(t0 + 30_000).toISOString(),
+      accounts: [
+        {
+          ...snap1.accounts[0],
+          detectedTier: undefined,
+          status: 'error',
+          error: '请求超时',
+        },
+      ],
+    };
+    const mergedDegraded = mergeLiveSnapshotWithGuard(firstMerged, degradedNext, tracker, t0 + 30_000);
+    assert.equal(
+      mergedDegraded.accounts[0].detectedTier,
+      'Pro+',
+      'mergeLiveSnapshotWithGuard must preserve detectedTier across transient errors'
+    );
+  } finally {
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});

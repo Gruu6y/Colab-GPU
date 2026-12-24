@@ -5,6 +5,53 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 本项目遵循语义化版本（SemVer）规范，记录各正式版本的新增功能、架构变更、安全加固与缺陷修复。
 
+## [1.3.8] - 2026-12-24
+
+> **`v1.3.8` Colab Public API (`v1beta/runtimes`) Preview Release (paving the way for `v1.4.0`)**
+>
+> **`v1.3.8` Colab Public API（`v1beta/runtimes`）预览版（为 `v1.4.0` 正式版铺垫）**
+
+### English Summary
+
+#### Added & Changed
+- **Direct Migration to Official Colab Public API (`v1beta/runtimes`) (`src/server/colab/api.ts`, `src/server/colab/runtime.ts`)**:
+  - Migrated the full GPU runtime control plane (`assignGpu`, `listAssignments`, `refreshRuntimeProxyToken`, `unassignEndpoint` / `unassignByRuntimeName` / `stopAndVerify`, `listRuntimeSpecs`, `getSubscription`) from legacy `/tun/m/assign` to official `https://colaboratory.googleapis.com/v1beta/runtimes` with LRO `:wait` polling (`200s` total budget, resolving ~32.5s `A100 80G` spin-ups that previously timed out at 30s HTTP 503 on `/tun/m/assign`).
+  - Enforced strict shape compatibility (`SHAPE_HIGHMEM` only for `A100`/`T4` with `highMem: true`, forcing `SHAPE_STANDARD` for `L4`/`G4`/`H100`, `formatShapeLabel('SHAPE_HIGHMEM') === 'High-RAM'`, normalizing `VARIANT_CPU`/`NONE` to `'CPU'`), `parseEndpointFromProxyUrl` fallback when `connectionInfo.endpoint` is null, and `colab-vscode` v2-aligned LRO error classification (mapping `NO_RUNTIMES` and unknown `code === 9` to `NO_CAPACITY`, recovering `ALREADY_EXISTS` via `GET /v1beta/runtimes/{id}`).
+- **Zero-`gcloud` Free GCP Quota Project Auto-Bootstrap (`src/server/colab/quota-project.ts`, `src/server/colab/auth.ts`, `src/server/state/legacy-sync.ts`)**:
+  - Added automatic, zero-`gcloud` free GCP Quota Project discovery (`agy-colab-api-*` → `colab-cli-public-api-*` → `Default Gemini Project` `gen-lang-client-*`, strictly skipping custom/paid GCP projects) and automatic `colaboratory.googleapis.com` enablement via Service Usage REST API (`x-goog-user-project` sent ONLY to `colaboratory.googleapis.com`, never to CRM/Service Usage; zero outbound calls on frozen accounts).
+  - Added single-flight concurrency deduplication, `0o600` credential persistence of `{ quota_project_id, colab_api_enabled: true }` preserved across OAuth re-login and legacy re-import, automatic cache invalidation + re-bootstrap retry on `403 SERVICE_DISABLED` / `USER_PROJECT_DENIED`, and clear GCP Terms-of-Service guidance if project creation requires one-time acceptance.
+- **Detached LRO Orphan Reaper & Crash-Safe `pendingOperations` (`src/server/colab/api.ts`, `src/server/colab/racer.ts`)**:
+  - Cancelling a race mid-LRO (`colab_race_stop`) returns immediately without blocking while handing in-flight `runtimes/{id}` operations to a detached background reaper that waits for completion and deletes orphaned instances via `DELETE /v1beta/{runtimeName}?allowMissing=true`.
+  - Persisted `pendingOperations` in `PersistedRaceState` for crash-safe orphan reconciliation and integrated 30-minute cached `listRuntimeSpecs` into `preflightBatch` for `(accelerator, shape)` eligibility refinement.
+- **Dual-ID Persistence, 43m Single-Card Token Renewal & Anti-False-Kill Keep-Alive (`src/server/state/store.ts`, `src/server/colab/keepalive.ts`, `src/server/colab/keepalive-daemon.ts`, `src/server/colab/runtime-exec.ts`, `src/server/tools/agent-tools.ts`, `src/server/tools/adopt.ts`)**:
+  - Persisted dual identifiers (`endpoint` + `runtimeName`) across `leases.json` and `runtime-sessions.json` inside domain locks so subsequent kernel/HF/Drive updates never clobber `runtimeName`.
+  - Enabled fast 43-minute single-card `proxyToken` renewal via `GET /v1beta/{runtimeName}` and upgraded `sendKeepAlive` with `GET /v1beta/{runtimeName}` + `/api/kernels` verification fallback on `/tun/m/*/keep-alive/` `404`/`410`/`5xx` so healthy runtimes are never falsely dropped.
+- **UI Tier Auto-Detection, Confirm Dialog & Proxy Probe (`src/ui/components/AccountStrip.tsx`, `AuthProxyModal.tsx`, `ConfirmDialog.tsx`, `src/ui/lib/scheduler.ts`, `src/server/tools/dashboard.ts`, `src/server/net/proxy-pool.ts`)**:
+  - Surfaced automatic `/v1beta/subscription` tier badges (`Pro+` / `Pro` / `Free`) in `AccountStrip` and `AuthProxyModal` when no manual `tierTag` is set, preserving `detectedTier` across dashboard merges/overlays in `scheduler.ts`.
+  - Updated `ConfirmDialog` release copy to `Colab Runtime API (v1beta/runtimes)` and appended `https://colaboratory.googleapis.com/v1beta/runtimes` at `PROXY_PROBE_TARGETS[2]` for proxy pool diagnostics.
+- **Regression Tests (`tests/quota-project.test.mjs`, `tests/assign-reconnect.test.mjs`, `tests/keepalive.test.mjs`, `tests/proxy-pool.test.mjs`)**:
+  - Added full mock-server test suites covering free GCP project discovery & `x-goog-user-project` boundary isolation, `v1beta/runtimes` LRO `:wait` polling, detached LRO orphan reaping, `runtimeName` persistence, and `sendKeepAlive` anti-false-kill fallback.
+
+### 中文摘要
+
+#### 新增与优化
+- **全生命周期直迁官方 Colab Public API（`v1beta/runtimes`）（`api.ts`、`runtime.ts`）**：
+  - 将 GPU 实例核心控制面（`assignGpu`、`listAssignments`、`refreshRuntimeProxyToken`、`unassignEndpoint` / `unassignByRuntimeName` / `stopAndVerify`、`listRuntimeSpecs`、`getSubscription`）由旧版 `/tun/m/assign` 直接迁移至官方 `https://colaboratory.googleapis.com/v1beta/runtimes` 与 LRO `:wait` 长轮询（`200s` 总预算，彻底解决 ~32.5s `A100 80G` 拉起在旧版 `/tun/m/assign` 触发 30s 503 超时的问题）。
+  - 严格对齐规格形状约束（仅 `A100`/`T4` 开启 `highMem` 时发送 `SHAPE_HIGHMEM`，`L4`/`G4`/`H100` 强制 `SHAPE_STANDARD`，`formatShapeLabel('SHAPE_HIGHMEM') === 'High-RAM'`，`VARIANT_CPU`/`NONE` 归一为 `'CPU'`）；补齐 `parseEndpointFromProxyUrl` 回退解析与对齐 `colab-vscode` v2 的 LRO 错误映射（`NO_RUNTIMES` 及未知 `code === 9` 归为 `NO_CAPACITY`，`ALREADY_EXISTS` 经 `GET /v1beta/runtimes/{id}` 无缝恢复）。
+- **零 `gcloud` 免费 GCP 配额项目自动引导（`quota-project.ts`、`auth.ts`、`legacy-sync.ts`）**：
+  - 自动发现或创建安全免费的 GCP 配额项目（`agy-colab-api-*` → `colab-cli-public-api-*` → `Default Gemini Project` `gen-lang-client-*`，严禁触碰任何用户自定义/付费项目），并通过 Service Usage REST API 自动启用 `colaboratory.googleapis.com`（`x-goog-user-project` 仅发往 `colaboratory.googleapis.com`，绝不发给 CRM/Service Usage；冻结账号零出站请求）。
+  - 支持同账号并发单飞去重、`0o600` 凭据持久化（`quota_project_id` / `colab_api_enabled` 在 OAuth 重登与本地重导时自动保留）、`403 SERVICE_DISABLED` / `USER_PROJECT_DENIED` 自动失效重引导，以及首次需接受 GCP 服务条款时的清晰中文引导。
+- **脱离式 LRO 孤儿清道夫与崩溃安全 `pendingOperations`（`api.ts`、`racer.ts`）**：
+  - 抢卡中途停止（`colab_race_stop`）立即返回不阻塞，同时将未完结 LRO 移交后台脱离清道夫持续等待并在落成后立即调用 `DELETE /v1beta/{runtimeName}?allowMissing=true` 销毁孤儿实例；在 `PersistedRaceState` 中持久化 `pendingOperations` 防崩溃遗留，并在 `preflightBatch` 中接入 30 分钟缓存的 `listRuntimeSpecs` 精准校验 `(accelerator, shape)` 资格。
+- **双 ID 跨进程持久化、43 分钟单卡快速续期与防误杀保活兜底（`store.ts`、`keepalive.ts`、`keepalive-daemon.ts`、`runtime-exec.ts`、`agent-tools.ts`、`adopt.ts`）**：
+  - 在域锁保护的 `leases.json` 与 `runtime-sessions.json` 中同步持久化 `endpoint` 与 `runtimeName`，后续内核/HF/Drive 状态更新绝不覆盖丢失 `runtimeName`。
+  - 支持 43 分钟单卡 `GET /v1beta/{runtimeName}` 快速续期 `proxyToken`；`sendKeepAlive` 在 `/tun/m/*/keep-alive/` 返回 `404`/`410`/`5xx` 时通过 `GET /v1beta/{runtimeName}` + `/api/kernels` 二次核验，杜绝将健康运行中的 GPU 误判失联剔除。
+- **UI 自动订阅等级徽章、停机弹窗与代理池探针（`AccountStrip.tsx`、`AuthProxyModal.tsx`、`ConfirmDialog.tsx`、`scheduler.ts`、`dashboard.ts`、`proxy-pool.ts`）**：
+  - 当账号未设置手动 `tierTag` 时，在 `AccountStrip` 与 `AuthProxyModal` 自动展示 `/v1beta/subscription` 检测出的订阅等级徽章（`Pro+` / `Pro` / `Free`），并在 `scheduler.ts` 快照合并/叠加中保留 `detectedTier`。
+  - 将 `ConfirmDialog` 停机确认文案更新为 `Colab Runtime API (v1beta/runtimes)`，并在代理池测速列表 `PROXY_PROBE_TARGETS[2]` 追加官方 `v1beta/runtimes` 探针。
+- **自动化回归测试（`tests/quota-project.test.mjs`、`tests/assign-reconnect.test.mjs`、`tests/keepalive.test.mjs`、`tests/proxy-pool.test.mjs`）**：
+  - 新增本地 mock 服务端测试，全覆盖免费 GCP 项目发现与请求头隔离、`v1beta/runtimes` LRO `:wait` 轮询、脱离式 LRO 孤儿清理、`runtimeName` 持久化与防误杀保活兜底。
+
 ## [1.3.7] - 2026-12-22
 
 ### English Summary

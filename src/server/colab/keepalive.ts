@@ -194,6 +194,7 @@ export interface ObservedKeepAliveRuntime {
   isGhost: boolean;
   leaseState?: 'ready' | 'in_use';
   leaseKeepAlive?: boolean;
+  runtimeName?: string;
   tokenExpiresInSeconds?: number;
   tokenRefreshed?: boolean;
 }
@@ -241,6 +242,7 @@ interface TrackedEntry {
   isGhost: boolean;
   leaseState?: 'ready' | 'in_use';
   leaseKeepAlive?: boolean;
+  runtimeName?: string;
   enabled: boolean;
   inFlight: boolean;
   lastAttemptAtMs: number | null;
@@ -415,6 +417,7 @@ export class KeepAliveManager {
     isGhost: boolean;
     leaseState?: 'ready' | 'in_use';
     leaseKeepAlive?: boolean;
+    runtimeName?: string;
     enabled: boolean;
     tokenExpiresAtMs: number | null;
     nowMs: number;
@@ -425,6 +428,7 @@ export class KeepAliveManager {
       isGhost: params.isGhost,
       leaseState: params.leaseState,
       leaseKeepAlive: params.leaseKeepAlive,
+      ...(params.runtimeName ? { runtimeName: params.runtimeName } : {}),
       enabled: params.enabled,
       inFlight: false,
       lastAttemptAtMs: null,
@@ -680,9 +684,11 @@ export class KeepAliveManager {
 
     try {
       const storeAny = this.store as Partial<PluginStore>;
-      const runtimeSessionsPromise: Promise<Record<string, { tokenExpiresAt?: string }>> =
+      const runtimeSessionsPromise: Promise<Record<string, { tokenExpiresAt?: string; runtimeName?: string }>> =
         typeof storeAny.listRuntimeSessions === 'function'
-          ? storeAny.listRuntimeSessions().catch(() => ({} as Record<string, { tokenExpiresAt?: string }>))
+          ? storeAny
+              .listRuntimeSessions()
+              .catch(() => ({} as Record<string, { tokenExpiresAt?: string; runtimeName?: string }>))
           : Promise.resolve({});
       const [config, leases, accounts, runtimeSessions] = await Promise.all([
         this.store.getConfig(),
@@ -714,6 +720,10 @@ export class KeepAliveManager {
         }
         if (leaseAccountId) {
           entry.accountId = leaseAccountId;
+        }
+        const nextRuntimeName = runtimeSessions[endpoint]?.runtimeName || lease.runtimeName;
+        if (nextRuntimeName) {
+          entry.runtimeName = nextRuntimeName;
         }
         const isGhost = !Boolean(lease.state || lease.sessionName || lease.owner);
         const leaseState: 'ready' | 'in_use' = lease.state === 'ready' ? 'ready' : 'in_use';
@@ -781,6 +791,7 @@ export class KeepAliveManager {
           isGhost,
           leaseState,
           leaseKeepAlive: lease.keepAliveEnabled,
+          runtimeName: runtimeSessions[endpoint]?.runtimeName || lease.runtimeName,
           enabled,
           tokenExpiresAtMs,
           nowMs,
@@ -810,9 +821,11 @@ export class KeepAliveManager {
     try {
       const fpBefore = this.computeDiskFingerprint();
       const storeAny = this.store as Partial<PluginStore>;
-      const runtimeSessionsPromise: Promise<Record<string, { tokenExpiresAt?: string }>> =
+      const runtimeSessionsPromise: Promise<Record<string, { tokenExpiresAt?: string; runtimeName?: string }>> =
         typeof storeAny.listRuntimeSessions === 'function'
-          ? storeAny.listRuntimeSessions().catch(() => ({} as Record<string, { tokenExpiresAt?: string }>))
+          ? storeAny
+              .listRuntimeSessions()
+              .catch(() => ({} as Record<string, { tokenExpiresAt?: string; runtimeName?: string }>))
           : Promise.resolve({});
       const [config, leases, accounts, runtimeSessions] = await Promise.all([
         this.store.getConfig(),
@@ -870,6 +883,7 @@ export class KeepAliveManager {
           isGhost,
           leaseState,
           leaseKeepAlive: lease.keepAliveEnabled,
+          runtimeName: runtimeSessions[endpoint]?.runtimeName || lease.runtimeName,
           enabled,
           tokenExpiresAtMs,
           nowMs,
@@ -935,6 +949,9 @@ export class KeepAliveManager {
           existing.leaseState = rt.leaseState;
         }
         existing.leaseKeepAlive = rt.leaseKeepAlive;
+        if (rt.runtimeName) {
+          existing.runtimeName = rt.runtimeName;
+        }
         existing.enabled = nextEnabled;
         existing.consecutiveNotFound = 0;
         if (nextExpiresAtMs !== null) {
@@ -970,6 +987,7 @@ export class KeepAliveManager {
           isGhost: rt.isGhost,
           leaseState: rt.leaseState,
           leaseKeepAlive: rt.leaseKeepAlive,
+          runtimeName: rt.runtimeName,
           enabled: nextEnabled,
           tokenExpiresAtMs: nextExpiresAtMs,
           nowMs,
@@ -992,6 +1010,7 @@ export class KeepAliveManager {
     isGhost: boolean;
     leaseState?: 'ready' | 'in_use';
     leaseKeepAlive?: boolean;
+    runtimeName?: string;
     tokenExpiresInSeconds?: number;
   }): Promise<void> {
     let defaultKeepAlive = this.defaultKeepAlive;
@@ -1022,6 +1041,9 @@ export class KeepAliveManager {
         existing.leaseState = params.leaseState;
       }
       existing.leaseKeepAlive = params.leaseKeepAlive;
+      if (params.runtimeName) {
+        existing.runtimeName = params.runtimeName;
+      }
       existing.enabled = nextEnabled;
       existing.consecutiveNotFound = 0;
       if (nextExpiresAtMs !== null) {
@@ -1053,6 +1075,7 @@ export class KeepAliveManager {
         isGhost: params.isGhost,
         leaseState: params.leaseState,
         leaseKeepAlive: params.leaseKeepAlive,
+        runtimeName: params.runtimeName,
         enabled: nextEnabled,
         tokenExpiresAtMs: nextExpiresAtMs,
         nowMs,
@@ -1219,10 +1242,31 @@ export class KeepAliveManager {
     entry.lastTokenRefreshAttemptAtMs = this.now();
 
     try {
-      const refreshed = await this.api.refreshRuntimeProxyToken(entry.accountId, entry.endpoint);
+      let runtimeNameHint = entry.runtimeName;
+      if (!runtimeNameHint) {
+        const storeAny = this.store as Partial<PluginStore>;
+        if (typeof storeAny.getRuntimeSession === 'function') {
+          const existingSession = await storeAny.getRuntimeSession(endpoint).catch(() => null);
+          runtimeNameHint = existingSession?.runtimeName;
+        }
+        if (!runtimeNameHint && typeof storeAny.getLeases === 'function') {
+          const existingLeases = await storeAny
+            .getLeases()
+            .catch(() => ({} as Record<string, { runtimeName?: string }>));
+          runtimeNameHint = existingLeases[endpoint]?.runtimeName;
+        }
+      }
+      const refreshed = runtimeNameHint
+        ? await this.api.refreshRuntimeProxyToken(entry.accountId, entry.endpoint, runtimeNameHint)
+        : await this.api.refreshRuntimeProxyToken(entry.accountId, entry.endpoint);
       const current = this.entries.get(endpoint);
       if (!current || current !== entry || !refreshed) {
         return;
+      }
+
+      const resolvedRuntimeName = refreshed.runtimeName || runtimeNameHint;
+      if (resolvedRuntimeName) {
+        current.runtimeName = resolvedRuntimeName;
       }
 
       const doneMs = this.now();
@@ -1238,6 +1282,7 @@ export class KeepAliveManager {
           proxyUrl: refreshed.proxyUrl,
           proxyToken: refreshed.proxyToken,
           tokenExpiresAt: new Date(current.tokenExpiresAtMs).toISOString(),
+          ...(resolvedRuntimeName ? { runtimeName: resolvedRuntimeName } : {}),
         })
         .catch(() => {});
 

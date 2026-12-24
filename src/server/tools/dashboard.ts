@@ -67,7 +67,7 @@ export interface AccountDashboardView {
   rateLimited412?: boolean;
   eligibleGpus?: string[];
   eligibleTpus?: string[];
-  detectedTier?: string;
+  detectedTier?: 'Pro+' | 'Pro' | 'Free';
   expiringBatch: ExpiringBatchSummary | null;
   source: 'oauth' | 'imported';
   createdAt: string;
@@ -626,6 +626,44 @@ async function overlayLocalDashboardState(params: {
   };
 }
 
+function extractEligibleAcceleratorsFromSpecs(
+  specs: Array<{ eligible: boolean; variant: string; accelerator: string; shape: string }> | null | undefined
+): { eligibleGpus?: string[]; eligibleTpus?: string[] } {
+  if (!Array.isArray(specs) || specs.length === 0) return {};
+  const gpus = new Set<string>();
+  const tpus = new Set<string>();
+  for (const item of specs) {
+    if (!item || !item.eligible) continue;
+    const accel = typeof item.accelerator === 'string' ? item.accelerator.trim().toUpperCase() : '';
+    if (!accel || accel === 'NONE' || accel === 'CPU') continue;
+    const variant = typeof item.variant === 'string' ? item.variant.trim().toUpperCase() : '';
+    if (variant.includes('TPU')) {
+      tpus.add(accel);
+    } else if (!variant || variant.includes('GPU')) {
+      gpus.add(accel);
+    }
+  }
+  return {
+    ...(gpus.size > 0 ? { eligibleGpus: Array.from(gpus) } : {}),
+    ...(tpus.size > 0 ? { eligibleTpus: Array.from(tpus) } : {}),
+  };
+}
+
+function normalizeDetectedTier(
+  sub: { tier?: string; detectedTier?: 'Pro+' | 'Pro' | 'Free' } | null | undefined
+): 'Pro+' | 'Pro' | 'Free' | undefined {
+  if (!sub) return undefined;
+  if (sub.detectedTier === 'Pro+' || sub.detectedTier === 'Pro' || sub.detectedTier === 'Free') {
+    return sub.detectedTier;
+  }
+  const raw = typeof sub.tier === 'string' ? sub.tier.trim().toUpperCase() : '';
+  if (!raw) return undefined;
+  if (raw.includes('PRO_PLUS') || raw.includes('PRO+')) return 'Pro+';
+  if (raw.includes('PRO')) return 'Pro';
+  if (raw.includes('FREE') || raw.includes('NONE') || raw.includes('UNSPECIFIED')) return 'Free';
+  return undefined;
+}
+
 export async function buildLiveDashboard(
   store: PluginStore,
   _auth: AuthManager,
@@ -638,6 +676,10 @@ export async function buildLiveDashboard(
   const force = Boolean(options?.force);
   const localOnly = Boolean(options?.localOnly) && !force;
   const serverBuildId = options?.serverBuildId ?? 'dev';
+  const prevSnapshot = activeCache.getLastCompleted<Omit<LiveDashboardSnapshot, 'tasks'>>();
+  const prevAccountById = new Map<string, AccountDashboardView>(
+    (prevSnapshot?.accounts ?? []).map((a) => [a.id, a])
+  );
 
   let fetchedLive = false;
   const base = await activeCache.runCoalesced<Omit<LiveDashboardSnapshot, 'tasks'>>(
@@ -702,23 +744,43 @@ export async function buildLiveDashboard(
       }
 
       const reusableIdleCcu = !force ? activeCache.getReusableIdleCcu(meta.id) : null;
+      const apiExt = api as Partial<ColabApiClient>;
+      const hasGetSubscription = typeof apiExt.getSubscription === 'function';
+      const hasListRuntimeSpecs = typeof apiExt.listRuntimeSpecs === 'function';
       let ccuResult: PromiseSettledResult<CcuInfo>;
       let ccuReusedFromCache = false;
       let assignmentsSettled: PromiseSettledResult<ListedAssignment[]>;
+      let subscriptionSettled: PromiseSettledResult<{ tier: string; detectedTier?: 'Pro+' | 'Pro' | 'Free' } | null> = {
+        status: 'fulfilled',
+        value: null,
+      };
+      let runtimeSpecsSettled: PromiseSettledResult<
+        Array<{ eligible: boolean; variant: string; accelerator: string; shape: string }> | null
+      > = {
+        status: 'fulfilled',
+        value: null,
+      };
 
       if (reusableIdleCcu) {
         [assignmentsSettled] = await Promise.allSettled([api.listAssignments(meta.id)]);
         if (assignmentsSettled.status === 'fulfilled' && assignmentsSettled.value.length > 0) {
-          [ccuResult] = await Promise.allSettled([api.getCcuInfo(meta.id)]);
+          [ccuResult, subscriptionSettled, runtimeSpecsSettled] = await Promise.allSettled([
+            api.getCcuInfo(meta.id),
+            hasGetSubscription ? apiExt.getSubscription!(meta.id) : Promise.resolve(null),
+            hasListRuntimeSpecs ? apiExt.listRuntimeSpecs!(meta.id) : Promise.resolve(null),
+          ]);
         } else {
           ccuResult = { status: 'fulfilled', value: reusableIdleCcu };
           ccuReusedFromCache = true;
         }
       } else {
-        [ccuResult, assignmentsSettled] = await Promise.allSettled([
-          api.getCcuInfo(meta.id),
-          api.listAssignments(meta.id),
-        ]);
+        [ccuResult, assignmentsSettled, subscriptionSettled, runtimeSpecsSettled] =
+          await Promise.allSettled([
+            api.getCcuInfo(meta.id),
+            api.listAssignments(meta.id),
+            hasGetSubscription ? apiExt.getSubscription!(meta.id) : Promise.resolve(null),
+            hasListRuntimeSpecs ? apiExt.listRuntimeSpecs!(meta.id) : Promise.resolve(null),
+          ]);
       }
 
       const latestLeases = await store.getLeases();
@@ -833,6 +895,12 @@ export async function buildLiveDashboard(
 
       if (reconciled.assignmentsFresh && assignmentsSettled.status === 'fulfilled') {
         const liveSet = new Set(assignmentsSettled.value.map((a) => a.endpoint));
+        const runtimeNameByEndpoint = new Map<string, string>();
+        for (const a of assignmentsSettled.value) {
+          if (typeof a.runtimeName === 'string' && a.runtimeName.trim()) {
+            runtimeNameByEndpoint.set(a.endpoint, a.runtimeName.trim());
+          }
+        }
         const needsPrune =
           Object.keys(eligibleUpdatedAt).some((ep) => !liveSet.has(ep)) ||
           Object.entries(latestLeases).some(
@@ -845,14 +913,18 @@ export async function buildLiveDashboard(
             postPruneLeases = await store.getLeases();
           }
         }
-        const observedForAccount: ObservedKeepAliveRuntime[] = reconciled.runtimes.map((rt) => ({
-          endpoint: rt.endpoint,
-          accountId: rt.accountId,
-          isGhost: rt.isGhost,
-          leaseState: rt.leaseState,
-          leaseKeepAlive: postPruneLeases[rt.endpoint]?.keepAliveEnabled,
-          tokenExpiresInSeconds: rt.tokenExpiresInSeconds,
-        }));
+        const observedForAccount: ObservedKeepAliveRuntime[] = reconciled.runtimes.map((rt) => {
+          const rn = runtimeNameByEndpoint.get(rt.endpoint) || postPruneLeases[rt.endpoint]?.runtimeName;
+          return {
+            endpoint: rt.endpoint,
+            accountId: rt.accountId,
+            isGhost: rt.isGhost,
+            leaseState: rt.leaseState,
+            leaseKeepAlive: postPruneLeases[rt.endpoint]?.keepAliveEnabled,
+            ...(rn ? { runtimeName: rn } : {}),
+            tokenExpiresInSeconds: rt.tokenExpiresInSeconds,
+          };
+        });
         options?.keepAlive?.syncAccountRuntimes(meta.id, observedForAccount, config.defaultKeepAlive);
       }
 
@@ -914,6 +986,25 @@ export async function buildLiveDashboard(
             })
           : await store.getAccountExpiringBatch(meta.id);
 
+      const prevAccount = prevAccountById.get(meta.id);
+      const freshDetectedTier =
+        subscriptionSettled.status === 'fulfilled'
+          ? normalizeDetectedTier(subscriptionSettled.value)
+          : undefined;
+      const specEligible =
+        runtimeSpecsSettled.status === 'fulfilled'
+          ? extractEligibleAcceleratorsFromSpecs(runtimeSpecsSettled.value)
+          : {};
+      const resolvedDetectedTier = freshDetectedTier ?? prevAccount?.detectedTier;
+      const resolvedEligibleGpus =
+        (ccu?.eligibleGpus && ccu.eligibleGpus.length > 0 ? ccu.eligibleGpus : undefined) ??
+        specEligible.eligibleGpus ??
+        prevAccount?.eligibleGpus;
+      const resolvedEligibleTpus =
+        (ccu?.eligibleTpus && ccu.eligibleTpus.length > 0 ? ccu.eligibleTpus : undefined) ??
+        specEligible.eligibleTpus ??
+        prevAccount?.eligibleTpus;
+
       const accountView: AccountDashboardView = {
         id: meta.id,
         label: meta.label,
@@ -924,8 +1015,9 @@ export async function buildLiveDashboard(
         frozen: false,
         activeGpuCount,
         rateLimited412: rateLimitedIds?.has(meta.id) ?? false,
-        eligibleGpus: ccu?.eligibleGpus,
-        eligibleTpus: ccu?.eligibleTpus,
+        eligibleGpus: resolvedEligibleGpus,
+        eligibleTpus: resolvedEligibleTpus,
+        ...(resolvedDetectedTier ? { detectedTier: resolvedDetectedTier } : {}),
         expiringBatch,
         source: meta.source,
         createdAt: meta.createdAt,

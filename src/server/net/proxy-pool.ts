@@ -96,6 +96,7 @@ export const LEGACY_DEFAULT_NODE_ID = 'legacy-default';
 export const PROXY_PROBE_TARGETS = [
   { name: 'Google OAuth2', url: 'https://www.googleapis.com/oauth2/v3/certs' },
   { name: 'Colab API (/tun/m)', url: 'https://colab.research.google.com/tun/m/ccu-info?authuser=0' },
+  { name: 'Colab Public API (v1beta)', url: 'https://colaboratory.googleapis.com/v1beta/runtimes' },
 ] as const;
 
 const VALID_STRATEGIES = new Set<ProxyPoolStrategy>(['per_account', 'fastest', 'round_robin']);

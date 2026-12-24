@@ -52,6 +52,7 @@ export interface ResolvedRuntimeTarget {
   proxyUrl: string;
   proxyToken: string;
   tokenExpiresAt?: string;
+  runtimeName?: string;
   kernelId?: string;
   shellKernelId?: string;
   hfInjectedHash?: string;
@@ -479,6 +480,7 @@ export class RuntimeExecutor {
         proxyUrl: session.proxyUrl,
         proxyToken: session.proxyToken,
         tokenExpiresAt: session.tokenExpiresAt,
+        ...(session.runtimeName ? { runtimeName: session.runtimeName } : {}),
         kernelId: session.kernelId,
         shellKernelId: session.shellKernelId,
         hfInjectedHash: session.hfInjectedHash,
@@ -495,7 +497,27 @@ export class RuntimeExecutor {
       );
     }
 
-    const refreshed = await this.api.refreshRuntimeProxyToken(accountId, cleanEndpoint);
+    const [leases, accountMeta] = await Promise.all([
+      this.store.getLeases().catch(
+        () =>
+          ({} as Record<
+            string,
+            {
+              sessionName?: string;
+              accelerator?: string;
+              machineShape?: 'High-RAM' | 'Standard';
+              runtimeName?: string;
+            }
+          >)
+      ),
+      this.store.getAccountMeta(accountId).catch(() => null),
+    ]);
+    const lease = leases[cleanEndpoint];
+    const runtimeNameHint = session?.runtimeName || lease?.runtimeName;
+
+    const refreshed = runtimeNameHint
+      ? await this.api.refreshRuntimeProxyToken(accountId, cleanEndpoint, runtimeNameHint)
+      : await this.api.refreshRuntimeProxyToken(accountId, cleanEndpoint);
     if (!refreshed) {
       throw new Error(`账号 ${accountId} 下未找到活跃 GPU 或刷新代理令牌失败: ${cleanEndpoint}`);
     }
@@ -507,18 +529,14 @@ export class RuntimeExecutor {
 
     this.keepAlive?.recordTokenFreshness(refreshed.endpoint, refreshed.tokenExpiresInSeconds);
 
-    const [leases, accountMeta] = await Promise.all([
-      this.store.getLeases().catch(() => ({} as Record<string, { sessionName?: string; accelerator?: string; machineShape?: 'High-RAM' | 'Standard' }>)),
-      this.store.getAccountMeta(accountId).catch(() => null),
-    ]);
-    const lease = leases[cleanEndpoint];
-
+    const resolvedRuntimeName = refreshed.runtimeName || runtimeNameHint;
     this.invalidateKernelCache(cleanEndpoint);
     const updated = await this.store.upsertRuntimeSession(cleanEndpoint, {
       accountId,
       proxyUrl: refreshed.proxyUrl,
       proxyToken: refreshed.proxyToken,
       ...(tokenExpiresAt ? { tokenExpiresAt } : {}),
+      ...(resolvedRuntimeName ? { runtimeName: resolvedRuntimeName } : {}),
       ...(lease?.sessionName ? { sessionName: lease.sessionName } : {}),
       ...(lease?.accelerator ? { accelerator: lease.accelerator } : {}),
       ...(lease?.machineShape ? { machineShape: lease.machineShape } : {}),
@@ -542,6 +560,7 @@ export class RuntimeExecutor {
       proxyUrl: updated.proxyUrl,
       proxyToken: updated.proxyToken,
       tokenExpiresAt: updated.tokenExpiresAt,
+      ...(updated.runtimeName ? { runtimeName: updated.runtimeName } : {}),
       kernelId: updated.kernelId,
       shellKernelId: updated.shellKernelId,
       hfInjectedHash: updated.hfInjectedHash,
@@ -741,6 +760,7 @@ export class RuntimeExecutor {
               if (reusable?.id && typeof reusable.id === 'string') {
                 await this.store.upsertRuntimeSession(cleanEndpoint, {
                   accountId: target.accountId,
+                  ...(target.runtimeName ? { runtimeName: target.runtimeName } : {}),
                   kernelId: reusable.id,
                 });
                 this.verifiedKernelAt.set(cacheKey, {
@@ -774,6 +794,7 @@ export class RuntimeExecutor {
 
       await this.store.upsertRuntimeSession(cleanEndpoint, {
         accountId: target.accountId,
+        ...(target.runtimeName ? { runtimeName: target.runtimeName } : {}),
         ...(kind === 'python' ? { kernelId } : { shellKernelId: kernelId }),
         ...(kind === 'python' ? { hfInjectedHash: '' } : {}),
       });
