@@ -76,13 +76,13 @@ export interface ExpiringBatchSummary {
 
 export type AccountSyncState = 'fresh' | 'stale' | 'error' | 'frozen';
 export type DriveAutoMountStatus = 'mounting' | 'mounted' | 'auth_required' | 'failed';
+export type DetectedSubscriptionTier = 'Pro+' | 'Pro' | 'Free';
 
 export interface AccountView {
   id: string;
   label: string;
   email: string;
   note: string;
-  tierTag?: string;
   autoMountDrive?: boolean;
   frozen?: boolean;
   frozenAt?: string;
@@ -90,7 +90,7 @@ export interface AccountView {
   rateLimited412?: boolean;
   eligibleGpus?: string[];
   eligibleTpus?: string[];
-  detectedTier?: string;
+  detectedTier?: DetectedSubscriptionTier;
   expiringBatch: ExpiringBatchSummary | null;
   source: 'oauth' | 'imported';
   createdAt: string;

@@ -4,6 +4,7 @@ import type {
   ActiveRaceState,
   DashboardAlert,
   DashboardSnapshot,
+  DetectedSubscriptionTier,
   ExpiringBatchSummary,
   GpuCandidateId,
   PluginConfig,
@@ -180,6 +181,10 @@ function normalizeSyncState(raw: unknown, status: 'ok' | 'error', frozen = false
   if (frozen) return 'frozen';
   if (raw === 'fresh' || raw === 'stale' || raw === 'error' || raw === 'frozen') return raw;
   return status === 'error' ? 'error' : 'fresh';
+}
+
+function normalizeUiDetectedTier(raw: unknown): DetectedSubscriptionTier | undefined {
+  return raw === 'Pro+' || raw === 'Pro' || raw === 'Free' ? raw : undefined;
 }
 
 function normalizeProxyPoolStrategy(raw: unknown): ProxyPoolStrategy {
@@ -399,13 +404,13 @@ export function normalizeDashboardSnapshot(
         : ccuEligibleTpus;
     const status = frozen ? 'ok' : acct.status === 'error' ? 'error' : 'ok';
     const syncState = normalizeSyncState(acct.syncState, status, frozen);
+    const detectedTier = !frozen ? normalizeUiDetectedTier(acct.detectedTier) : undefined;
 
     const accountView: AccountView = {
       id: acct.id,
       label: acct.label,
       email: acct.email,
       note: typeof acct.note === 'string' ? acct.note : '',
-      ...(typeof acct.tierTag === 'string' && acct.tierTag ? { tierTag: acct.tierTag } : {}),
       autoMountDrive: Boolean(acct.autoMountDrive),
       frozen,
       ...(typeof acct.frozenAt === 'string' && acct.frozenAt ? { frozenAt: acct.frozenAt } : {}),
@@ -413,9 +418,7 @@ export function normalizeDashboardSnapshot(
       rateLimited412: frozen ? false : Boolean(acct.rateLimited412),
       eligibleGpus,
       eligibleTpus,
-      ...(typeof acct.detectedTier === 'string' && acct.detectedTier
-        ? { detectedTier: acct.detectedTier }
-        : {}),
+      ...(detectedTier ? { detectedTier } : {}),
       expiringBatch: normalizeExpiringBatch(acct.expiringBatch),
       source: acct.source === 'oauth' ? 'oauth' : 'imported',
       createdAt: acct.createdAt || nowIso,
@@ -710,16 +713,21 @@ export function mergeLiveSnapshotWithGuard(
     incomingRuntimeAcctIds.add(r.accountId);
   }
 
-  const mergedAccounts: AccountView[] = incoming.accounts.map((acct) => {
+  const mergedAccounts: AccountView[] = incoming.accounts.map((rawAcct) => {
+    const { tierTag: _ignoredTierTag, ...acct } = rawAcct as AccountView & { tierTag?: unknown };
     const prevAcct = prevAcctById.get(acct.id);
     const hasIncomingRuntimes = incomingRuntimeAcctIds.has(acct.id);
+    const incomingDetectedTier = normalizeUiDetectedTier(acct.detectedTier);
+    const prevLiveDetectedTier =
+      prevAcct && !prevAcct.frozen && prevAcct.syncState !== 'frozen'
+        ? normalizeUiDetectedTier(prevAcct.detectedTier)
+        : undefined;
 
     if (acct.frozen || acct.syncState === 'frozen') {
       tracker.failureStreaks[acct.id] = 0;
       return {
         ...acct,
-        tierTag: acct.tierTag ?? prevAcct?.tierTag,
-        detectedTier: acct.detectedTier ?? prevAcct?.detectedTier,
+        detectedTier: undefined,
         frozen: true,
         activeGpuCount: 0,
         rateLimited412: false,
@@ -741,8 +749,7 @@ export function mergeLiveSnapshotWithGuard(
       tracker.failureStreaks[acct.id] = 0;
       return {
         ...acct,
-        tierTag: acct.tierTag ?? prevAcct?.tierTag,
-        detectedTier: acct.detectedTier ?? prevAcct?.detectedTier,
+        detectedTier: incomingDetectedTier ?? prevLiveDetectedTier,
         status: 'ok',
         syncState: 'fresh',
         consecutiveFailures: 0,
@@ -756,8 +763,7 @@ export function mergeLiveSnapshotWithGuard(
       tracker.failureStreaks[acct.id] = streak;
       return {
         ...acct,
-        tierTag: acct.tierTag ?? prevAcct?.tierTag,
-        detectedTier: acct.detectedTier ?? prevAcct?.detectedTier,
+        detectedTier: incomingDetectedTier ?? prevLiveDetectedTier,
         status: 'ok',
         syncState: 'stale',
         consecutiveFailures: streak,
@@ -787,8 +793,7 @@ export function mergeLiveSnapshotWithGuard(
       return {
         ...acct,
         note: acct.note || prevAcct?.note || '',
-        tierTag: acct.tierTag ?? prevAcct?.tierTag,
-        detectedTier: acct.detectedTier ?? prevAcct?.detectedTier,
+        detectedTier: incomingDetectedTier ?? prevLiveDetectedTier,
         status: 'ok',
         syncState: 'stale',
         consecutiveFailures: streak,
@@ -809,8 +814,7 @@ export function mergeLiveSnapshotWithGuard(
     return {
       ...acct,
       note: acct.note || prevAcct?.note || '',
-      tierTag: acct.tierTag ?? prevAcct?.tierTag,
-      detectedTier: acct.detectedTier ?? prevAcct?.detectedTier,
+      detectedTier: incomingDetectedTier ?? prevLiveDetectedTier,
       status: 'error',
       syncState: 'error',
       consecutiveFailures: streak,
