@@ -27,6 +27,7 @@ export type AssignErrorCode =
   | 'NO_CAPACITY'
   | 'RATE_LIMITED'
   | 'TOO_MANY_ASSIGNMENTS'
+  | 'DENYLISTED'
   | 'NOT_ENTITLED'
   | 'AUTH_ERROR'
   | 'UPSTREAM_TIMEOUT'
@@ -60,6 +61,60 @@ function resolveHighMemParam(accelerator: GpuAccelerator, highMem?: boolean): bo
   return Boolean(highMem) && accelerator !== 'L4';
 }
 
+function inspectAssignErrorBody(
+  status: number,
+  text: string
+): { code: AssignErrorCode; message: string } | null {
+  const cleaned = stripXssi(text).trim();
+  if (!cleaned) return null;
+
+  try {
+    const parsed = JSON.parse(cleaned) as Record<string, unknown>;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const outcomeHit = classifyAssignOutcome(parsed.outcome ?? parsed.error ?? parsed.reason);
+      if (outcomeHit) {
+        return outcomeHit;
+      }
+      if (typeof parsed.message === 'string') {
+        const msgOutcome = classifyAssignOutcome(parsed.message);
+        if (msgOutcome) {
+          return msgOutcome;
+        }
+      }
+    }
+  } catch {
+    // Non-JSON error body (e.g. Google Frontend HTML 503); fall through to safe keyword checks
+  }
+
+  const lower = cleaned.toLowerCase();
+  if (lower.includes('denylist') || lower.includes('prohibited')) {
+    return { code: 'DENYLISTED', message: `账号触发 Colab 风控/黑名单拦截 (${status})` };
+  }
+  if (
+    lower.includes('quota_denied') ||
+    lower.includes('quota_exceeded') ||
+    lower.includes('too_many_assignments') ||
+    lower.includes('too many assignments') ||
+    lower.includes('usage_time')
+  ) {
+    return { code: 'TOO_MANY_ASSIGNMENTS', message: `账号达到并发或配额上限 (${status})` };
+  }
+  if (
+    lower.includes('captcha') ||
+    lower.includes('recaptcha') ||
+    lower.includes('unusual traffic') ||
+    lower.includes('google.com/sorry') ||
+    lower.includes('/sorry/index') ||
+    lower.includes('automated queries')
+  ) {
+    return { code: 'RATE_LIMITED', message: `Google 触发人机/频控验证 (${status})，请稍后重试` };
+  }
+  if (containsHostname(cleaned, 'accounts.google.com') || lower.includes('servicelogin')) {
+    return { code: 'AUTH_ERROR', message: '账号登录态失效，需要重新授权' };
+  }
+  return null;
+}
+
 function classifyAssignHttpError(
   status: number,
   text: string
@@ -72,13 +127,15 @@ function classifyAssignHttpError(
     return { code: 'RATE_LIMITED', message: '请求触发限流 (429)' };
   }
   if (status === 403) {
+    if (lower.includes('denylist') || lower.includes('prohibited')) {
+      return { code: 'DENYLISTED', message: '账号触发 Colab 风控/黑名单拦截 (403)' };
+    }
     if (
       lower.includes('too_many') ||
       lower.includes('too many') ||
       lower.includes('quota') ||
       lower.includes('limit') ||
       lower.includes('concurrent') ||
-      lower.includes('denylist') ||
       lower.includes('usage_time') ||
       lower.includes('exceeded')
     ) {
@@ -109,7 +166,17 @@ function classifyAssignHttpError(
     return { code: 'AUTH_ERROR', message: '账号授权已失效 (401)' };
   }
   if (status === 502 || status === 503 || status === 504) {
+    const inspected = inspectAssignErrorBody(status, text);
+    if (inspected) {
+      return inspected;
+    }
     return { code: 'NO_CAPACITY', message: '当前暂无可用显卡库存' };
+  }
+  if (status === 500) {
+    const inspected = inspectAssignErrorBody(status, text);
+    if (inspected) {
+      return inspected;
+    }
   }
   return {
     code: 'ERROR',
@@ -127,18 +194,21 @@ function classifyAssignOutcome(
   if (!normalized || normalized === '0' || normalized === 'SUCCESS' || normalized === 'OUTCOME_SUCCESS') {
     return null;
   }
+  if (normalized === '5' || normalized.includes('DENYLIST') || normalized.includes('PROHIBITED')) {
+    return {
+      code: 'DENYLISTED',
+      message: `账号触发 Colab 风控/黑名单拦截 (${normalized})`,
+    };
+  }
   if (
     normalized === '1' ||
     normalized === '2' ||
-    normalized === '5' ||
     normalized.includes('TOO_MANY') ||
     normalized.includes('LIMIT') ||
     normalized.includes('QUOTA') ||
     normalized.includes('DENIED') ||
-    normalized.includes('DENYLIST') ||
     normalized.includes('EXCEEDED') ||
     normalized.includes('CONCURRENT') ||
-    normalized.includes('PROHIBITED') ||
     normalized.includes('USAGE_TIME')
   ) {
     return {

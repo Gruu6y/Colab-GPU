@@ -43,6 +43,14 @@ export interface WonCardSummary {
   legacyConfigDir?: string;
 }
 
+export interface RaceAccountDiagnostic {
+  accountId: string;
+  accountLabel: string;
+  attempts: number;
+  fastRejects: number;
+  retiredReason?: 'rate_limited_412' | 'denylisted' | 'soft_risk' | 'not_entitled' | 'auth_error';
+}
+
 export interface RaceJobSnapshot {
   id: string;
   status: 'running' | 'cleaning' | 'completed' | 'stopped' | 'failed';
@@ -64,6 +72,7 @@ export interface RaceJobSnapshot {
   remote?: boolean;
   accountIds?: string[];
   accountLabels?: string[];
+  accountStats?: RaceAccountDiagnostic[];
   backendSoundWonCount?: number;
 }
 
@@ -129,10 +138,15 @@ export interface RaceManagerOptions {
   aimdRecoveryStreak?: number;
   fastRejectThresholdMs?: number;
   fastRejectStreakThreshold?: number;
+  fastRejectRetireThreshold?: number;
+  softRiskCooldownMs?: number;
+  denylistCooldownMs?: number;
   noCapacityStreakStep?: number;
   noCapacityBackoffStepsMs?: number[];
   softRiskBreatherMs?: number;
   launchStaggerMaxMs?: number;
+  accountLaunchStaggerStepMs?: number;
+  accountLaunchStaggerCapMs?: number;
   maxDurationMs?: number;
   keepAlive?: KeepAliveManager;
   autoMountDriveFn?: (card: WonCardSummary, accountMeta: AccountMeta) => Promise<void> | void;
@@ -238,7 +252,6 @@ function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 interface SemaphoreWaiter {
-  priority: number;
   wake: () => void;
 }
 
@@ -262,18 +275,12 @@ class AdaptiveSemaphore {
 
   private drain(): void {
     while (this.current < this.limit && this.waiters.length > 0) {
-      let bestIdx = 0;
-      for (let i = 1; i < this.waiters.length; i += 1) {
-        if (this.waiters[i].priority < this.waiters[bestIdx].priority) {
-          bestIdx = i;
-        }
-      }
-      const [waiter] = this.waiters.splice(bestIdx, 1);
+      const waiter = this.waiters.shift()!;
       waiter.wake();
     }
   }
 
-  async acquire(signal?: AbortSignal, priority = 0): Promise<boolean> {
+  async acquire(signal?: AbortSignal): Promise<boolean> {
     if (signal?.aborted) return false;
     if (this.current < this.limit) {
       this.current += 1;
@@ -282,7 +289,6 @@ class AdaptiveSemaphore {
     return new Promise((resolve) => {
       let settled = false;
       const waiter: SemaphoreWaiter = {
-        priority,
         wake: () => {
           if (settled) return;
           settled = true;
@@ -362,6 +368,7 @@ function cloneSnapshot(snap: RaceJobSnapshot, remoteOverride?: boolean): RaceJob
     ...(snap.owner ? { owner: scrubProxyCredentialsFromText(snap.owner) } : {}),
     ...(snap.accountIds ? { accountIds: [...snap.accountIds] } : {}),
     ...(snap.accountLabels ? { accountLabels: [...snap.accountLabels] } : {}),
+    ...(snap.accountStats ? { accountStats: snap.accountStats.map((s) => ({ ...s })) } : {}),
     ...(remoteOverride !== undefined ? { remote: remoteOverride } : {}),
   };
 }
@@ -432,10 +439,15 @@ export class RaceManager {
   private readonly aimdRecoveryStreak: number;
   private readonly fastRejectThresholdMs: number;
   private readonly fastRejectStreakThreshold: number;
+  private readonly fastRejectRetireThreshold: number;
+  private readonly softRiskCooldownMs: number;
+  private readonly denylistCooldownMs: number;
   private readonly noCapacityStreakStep: number;
   private readonly noCapacityBackoffStepsMs: number[];
   private readonly softRiskBreatherMs: number;
   private readonly launchStaggerMaxMs: number;
+  private readonly accountLaunchStaggerStepMs: number;
+  private readonly accountLaunchStaggerCapMs: number;
   private readonly maxDurationMs: number;
   private readonly keepAlive?: KeepAliveManager;
   private readonly autoMountDriveFn?: (
@@ -491,6 +503,12 @@ export class RaceManager {
     this.aimdRecoveryStreak = Math.max(2, options.aimdRecoveryStreak ?? 12);
     this.fastRejectThresholdMs = Math.max(0, options.fastRejectThresholdMs ?? 2500);
     this.fastRejectStreakThreshold = Math.max(1, Math.round(options.fastRejectStreakThreshold ?? 4));
+    this.fastRejectRetireThreshold =
+      options.fastRejectRetireThreshold !== undefined
+        ? Math.max(0, Math.round(options.fastRejectRetireThreshold))
+        : this.fastRejectStreakThreshold * 3;
+    this.softRiskCooldownMs = Math.max(1000, options.softRiskCooldownMs ?? 20 * 60 * 1000);
+    this.denylistCooldownMs = Math.max(1000, options.denylistCooldownMs ?? 30 * 60 * 1000);
     this.noCapacityStreakStep = Math.max(1, Math.round(options.noCapacityStreakStep ?? 6));
     const customNoCapRange = Boolean(options.noCapacityDelayRangeMs);
     const baseNoCapMax = Math.max(1, this.noCapacityDelayRangeMs[1]);
@@ -512,6 +530,15 @@ export class RaceManager {
           ? Math.min(8000, Math.round(baseNoCapMax * 4))
           : 8000;
     this.launchStaggerMaxMs = Math.max(0, options.launchStaggerMaxMs ?? 400);
+    this.accountLaunchStaggerStepMs =
+      options.accountLaunchStaggerStepMs !== undefined
+        ? Math.max(0, Math.round(options.accountLaunchStaggerStepMs))
+        : options.launchStaggerMaxMs !== undefined
+          ? this.launchStaggerMaxMs === 0
+            ? 0
+            : Math.min(2500, this.launchStaggerMaxMs * 2)
+          : 2500;
+    this.accountLaunchStaggerCapMs = Math.max(0, Math.round(options.accountLaunchStaggerCapMs ?? 8000));
     this.maxDurationMs = options.maxDurationMs ?? 15 * 60 * 1000;
     this.keepAlive = options.keepAlive;
     this.autoMountDriveFn = options.autoMountDriveFn;
@@ -1805,8 +1832,22 @@ export class RaceManager {
     const accountLabelById = new Map<string, string>(
       accounts.map((a) => [a.meta.id, a.meta.label])
     );
+    const accountStatsById = new Map<string, RaceAccountDiagnostic>();
+    job.snapshot.accountStats = accounts.map((a) => {
+      const stat: RaceAccountDiagnostic = {
+        accountId: a.meta.id,
+        accountLabel: a.meta.label,
+        attempts: 0,
+        fastRejects: 0,
+      };
+      accountStatsById.set(a.meta.id, stat);
+      return stat;
+    });
     const retiredAccounts = new Set<string>();
     const rateLimited412Accounts = new Set<string>();
+    const denylistedAccounts = new Set<string>();
+    const softRiskRetiredAccounts = new Set<string>();
+    const softRiskAccounts = new Set<string>();
     const notEntitledAccounts = new Set<string>();
     const authErrorAccounts = new Set<string>();
     const disabledLanes = new Set<string>();
@@ -1944,19 +1985,36 @@ export class RaceManager {
     const runLane = async (
       acct: PreparedAccount,
       spec: RaceGpuSpec,
-      workerIndex: number
+      workerIndex: number,
+      specIndex: number,
+      accountIndex: number
     ): Promise<void> => {
       const accountId = acct.meta.id;
       const laneKey = `${accountId}:${spec.id}`;
       const sem = semaphores.get(accountId)!;
       const pacer = pacers.get(accountId)!;
-      const priority = Math.max(0, PRIORITY_ORDER.indexOf(spec.id));
+      const accountStat = accountStatsById.get(accountId)!;
       let pendingNotebookHash: string | undefined;
 
-      const stagger =
-        workerIndex === 0 && this.launchStaggerMaxMs === 0
+      // Preserve PRIORITY_ORDER on initial launch while fanning accounts across the queue window
+      const specBaseStagger =
+        this.launchStaggerMaxMs === 0
           ? 0
-          : this.jittered(workerIndex * 40, Math.max(workerIndex * 40, this.launchStaggerMaxMs));
+          : Math.min(this.launchStaggerMaxMs, (specIndex * this.workersPerSpec + workerIndex) * 60);
+      const accountBaseStagger =
+        accountIndex === 0 || this.accountLaunchStaggerStepMs === 0
+          ? 0
+          : Math.min(this.accountLaunchStaggerCapMs, accountIndex * this.accountLaunchStaggerStepMs);
+      const stagger =
+        accountBaseStagger > 0
+          ? this.jittered(Math.round(accountBaseStagger * 0.8), Math.round(accountBaseStagger * 1.2)) +
+            specBaseStagger
+          : specBaseStagger > 0
+            ? this.jittered(
+                specBaseStagger,
+                Math.max(specBaseStagger, Math.min(this.launchStaggerMaxMs, specBaseStagger + 120))
+              )
+            : 0;
       if (stagger > 0) {
         await this.sleepFn(stagger, signal);
       }
@@ -1977,7 +2035,7 @@ export class RaceManager {
           continue;
         }
 
-        const acquired = await sem.acquire(signal, priority);
+        const acquired = await sem.acquire(signal);
         if (!acquired || signal.aborted || claimedCount >= targetCount) {
           if (acquired) sem.release();
           break;
@@ -1993,6 +2051,7 @@ export class RaceManager {
           attemptEpoch = pacer.epoch;
           touchedAccounts.add(accountId);
           job.snapshot.totalAttempts += 1;
+          accountStat.attempts += 1;
           const attemptStartMs = this.nowFn();
           result = await this.api.assignGpu(accountId, {
             accelerator: spec.accelerator,
@@ -2025,10 +2084,24 @@ export class RaceManager {
             break;
           }
 
+          if (result.code === 'DENYLISTED') {
+            this.rateLimited412Until.set(accountId, this.nowFn() + this.denylistCooldownMs);
+            denylistedAccounts.add(accountId);
+            retiredAccounts.add(accountId);
+            accountStat.retiredReason = 'denylisted';
+            updateActiveAccountCount();
+            job.snapshot.statusMessage =
+              accounts.length - retiredAccounts.size > 0
+                ? `${acct.meta.label} 触发 Colab 风控/黑名单拦截 (DENYLISTED)，已熔断冷却并跳过，其余账号继续…`
+                : '可用账号均触发 Colab 风控/黑名单拦截 (DENYLISTED)，已自动熔断冷却，请检查网页端状态后再试';
+            break;
+          }
+
           if (result.code === 'TOO_MANY_ASSIGNMENTS') {
             this.rateLimited412Until.set(accountId, this.nowFn() + this.rateLimited412TtlMs);
             rateLimited412Accounts.add(accountId);
             retiredAccounts.add(accountId);
+            accountStat.retiredReason = 'rate_limited_412';
             updateActiveAccountCount();
             job.snapshot.statusMessage =
               accounts.length - retiredAccounts.size > 0
@@ -2040,6 +2113,7 @@ export class RaceManager {
           if (result.code === 'AUTH_ERROR') {
             authErrorAccounts.add(accountId);
             retiredAccounts.add(accountId);
+            accountStat.retiredReason = 'auth_error';
             updateActiveAccountCount();
             job.snapshot.statusMessage = `${acct.meta.label} 授权失效，已跳过并继续其余账号…`;
             break;
@@ -2053,6 +2127,7 @@ export class RaceManager {
             if (remainingSpecs.length === 0) {
               notEntitledAccounts.add(accountId);
               retiredAccounts.add(accountId);
+              accountStat.retiredReason = 'not_entitled';
               updateActiveAccountCount();
               if (!signal.aborted) {
                 job.snapshot.statusMessage =
@@ -2147,7 +2222,7 @@ export class RaceManager {
             continue;
           }
 
-          // NO_CAPACITY (503 / empty outcome): distinguish normal queueing vs fast-reject soft risk-control
+          // NO_CAPACITY (503 / empty outcome): separate normal ~31s queueing from fast-reject soft risk-control
           lane429Streak.set(laneKey, 0);
           laneLast429At.delete(laneKey);
 
@@ -2155,90 +2230,138 @@ export class RaceManager {
             this.fastRejectThresholdMs > 0 && attemptElapsedMs < this.fastRejectThresholdMs;
           pacer.noCapacityStreak += 1;
 
+          const [minDelay, maxDelay] = this.noCapacityDelayRangeMs;
+
           if (isFastReject) {
             pacer.fastRejectStreak += 1;
+            accountStat.fastRejects += 1;
             pacer.cleanStreak = 0;
-          } else {
-            pacer.fastRejectStreak = Math.max(0, pacer.fastRejectStreak - 1);
+
+            // Sustained consecutive fast-rejects indicate account-level soft lock: circuit-break this account
+            if (
+              this.fastRejectRetireThreshold > 0 &&
+              pacer.fastRejectStreak >= this.fastRejectRetireThreshold
+            ) {
+              softRiskBackoffCount += 1;
+              softRiskAccounts.add(accountId);
+              softRiskRetiredAccounts.add(accountId);
+              retiredAccounts.add(accountId);
+              accountStat.retiredReason = 'soft_risk';
+              this.rateLimited412Until.set(accountId, this.nowFn() + this.softRiskCooldownMs);
+              updateActiveAccountCount();
+              if (!signal.aborted && job.snapshot.wonCount === 0) {
+                job.snapshot.statusMessage =
+                  accounts.length - retiredAccounts.size > 0
+                    ? `${acct.meta.label} 连续快速无卡（疑似 Colab 软风控），已熔断冷却并跳过，其余账号继续…`
+                    : '可用账号均连续触发高频快速无卡（疑似 Colab 软风控），已自动熔断冷却，建议稍后再试';
+              }
+              break;
+            }
+
+            const fastLevel = Math.floor(pacer.fastRejectStreak / this.fastRejectStreakThreshold);
+            const maxStepLevel = Math.max(1, this.noCapacityBackoffStepsMs.length);
+            const targetBackoffLevel = Math.min(maxStepLevel, fastLevel);
+            const hitFastRejectMilestone =
+              pacer.fastRejectStreak >= this.fastRejectStreakThreshold &&
+              pacer.fastRejectStreak % this.fastRejectStreakThreshold === 0;
+
+            if (targetBackoffLevel > pacer.softBackoffLevel) {
+              pacer.softBackoffLevel = targetBackoffLevel;
+              pacer.cleanStreak = 0;
+              if (sem.getLimit() > 1) {
+                sem.setLimit(1);
+              }
+              const steppedMultiplier = Math.min(
+                4.0,
+                Number((1.0 + targetBackoffLevel * 0.65).toFixed(2))
+              );
+              pacer.paceMultiplier = Math.max(pacer.paceMultiplier, steppedMultiplier);
+              pacer.epoch += 1;
+            } else if (pacer.fastRejectStreak >= 2) {
+              pacer.paceMultiplier = Math.max(pacer.paceMultiplier, 1.3);
+            }
+
+            if (hitFastRejectMilestone) {
+              softRiskBackoffCount += 1;
+              softRiskAccounts.add(accountId);
+              if (sem.getLimit() > 1) {
+                sem.setLimit(1);
+              }
+              if (this.softRiskBreatherMs > 0) {
+                const ts = this.nowFn();
+                const breatherLevel = Math.max(1, pacer.softBackoffLevel, fastLevel);
+                const breatherBase = Math.min(
+                  this.softRiskBreatherMs * 3,
+                  Math.round(this.softRiskBreatherMs * (1 + (breatherLevel - 1) * 0.5))
+                );
+                const breatherMs = this.jittered(
+                  Math.round(breatherBase * 0.8),
+                  Math.round(breatherBase * 1.2)
+                );
+                const existingBreather = accountBreatherUntil.get(accountId) ?? 0;
+                accountBreatherUntil.set(accountId, Math.max(existingBreather, ts + breatherMs));
+              }
+              if (!signal.aborted && job.snapshot.wonCount === 0) {
+                job.snapshot.statusMessage =
+                  `${acct.meta.label} 检测到高频快速无卡（疑似 Colab 软风控），已自动降速退避等待…`;
+              }
+              if (this.softRiskBreatherMs > 0) {
+                continue;
+              }
+            }
+
+            const stepFloorMs =
+              pacer.softBackoffLevel > 0
+                ? this.noCapacityBackoffStepsMs[
+                    Math.min(pacer.softBackoffLevel - 1, this.noCapacityBackoffStepsMs.length - 1)
+                  ] ?? 0
+                : 0;
+            const delayMin = Math.max(
+              Math.round(minDelay * pacer.paceMultiplier),
+              Math.round(stepFloorMs * 0.85)
+            );
+            const delayMax = Math.max(
+              delayMin,
+              Math.max(Math.round(maxDelay * pacer.paceMultiplier), Math.round(stepFloorMs * 1.15))
+            );
+            const delay = this.jittered(delayMin, delayMax);
+            await this.sleepFn(delay, signal);
+            continue;
           }
 
-          const fastLevel = isFastReject
-            ? Math.floor(pacer.fastRejectStreak / this.fastRejectStreakThreshold)
-            : 0;
+          // Normal slow-503 (~31s server-side queue): preserve per-account concurrency & only gently smooth delay
+          pacer.fastRejectStreak = Math.max(0, pacer.fastRejectStreak - 1);
           const slowLevel = Math.floor(pacer.noCapacityStreak / this.noCapacityStreakStep);
-          const maxStepLevel = Math.max(1, this.noCapacityBackoffStepsMs.length);
-          const targetBackoffLevel = Math.min(maxStepLevel, Math.max(fastLevel, slowLevel));
-          const hitFastRejectMilestone =
-            isFastReject &&
-            pacer.fastRejectStreak >= this.fastRejectStreakThreshold &&
-            pacer.fastRejectStreak % this.fastRejectStreakThreshold === 0;
 
-          if (targetBackoffLevel > pacer.softBackoffLevel) {
-            pacer.softBackoffLevel = targetBackoffLevel;
-            pacer.cleanStreak = 0;
-            if (sem.getLimit() > 1) {
-              const nextLimit = isFastReject ? 1 : Math.max(1, Math.floor(sem.getLimit() / 2));
-              sem.setLimit(nextLimit);
-            }
-            const steppedMultiplier = Math.min(
-              4.0,
-              Number((1.0 + targetBackoffLevel * 0.65).toFixed(2))
-            );
-            pacer.paceMultiplier = Math.max(pacer.paceMultiplier, steppedMultiplier);
-            pacer.epoch += 1;
-
-            if (!isFastReject && !signal.aborted && job.snapshot.wonCount === 0 && targetBackoffLevel >= 2) {
-              job.snapshot.statusMessage =
-                `连续尝试暂未释放 ${selection.label} 库存，已平滑降频继续等待…`;
-            }
-          } else if (isFastReject && pacer.fastRejectStreak >= 2) {
-            pacer.paceMultiplier = Math.max(pacer.paceMultiplier, 1.3);
-          } else if (!isFastReject && pacer.softBackoffLevel === 0) {
+          if (pacer.softBackoffLevel === 0 && pacer.fastRejectStreak === 0) {
             recordCleanOutcome(accountId, attemptEpoch);
           }
 
-          if (hitFastRejectMilestone) {
-            softRiskBackoffCount += 1;
-            if (sem.getLimit() > 1) {
-              sem.setLimit(1);
-            }
-            if (this.softRiskBreatherMs > 0) {
-              const ts = this.nowFn();
-              const breatherLevel = Math.max(1, pacer.softBackoffLevel, fastLevel);
-              const breatherBase = Math.min(
-                this.softRiskBreatherMs * 3,
-                Math.round(this.softRiskBreatherMs * (1 + (breatherLevel - 1) * 0.5))
-              );
-              const breatherMs = this.jittered(
-                Math.round(breatherBase * 0.8),
-                Math.round(breatherBase * 1.2)
-              );
-              const existingBreather = accountBreatherUntil.get(accountId) ?? 0;
-              accountBreatherUntil.set(accountId, Math.max(existingBreather, ts + breatherMs));
-            }
-            if (!signal.aborted && job.snapshot.wonCount === 0) {
-              job.snapshot.statusMessage =
-                '检测到高频快速无卡（疑似 Colab 软风控），已自动降速退避等待…';
-            }
-            if (this.softRiskBreatherMs > 0) {
-              continue;
-            }
+          if (
+            slowLevel >= 2 &&
+            softRiskBackoffCount === 0 &&
+            denylistedAccounts.size === 0 &&
+            !signal.aborted &&
+            job.snapshot.wonCount === 0
+          ) {
+            job.snapshot.statusMessage = `连续尝试暂未释放 ${selection.label} 库存，持续排队等待中…`;
           }
 
-          const [minDelay, maxDelay] = this.noCapacityDelayRangeMs;
+          const slowFactor = 1 + Math.min(3, slowLevel) * 0.2;
           const stepFloorMs =
             pacer.softBackoffLevel > 0
               ? this.noCapacityBackoffStepsMs[
                   Math.min(pacer.softBackoffLevel - 1, this.noCapacityBackoffStepsMs.length - 1)
                 ] ?? 0
               : 0;
+          const effectiveMultiplier = Math.max(pacer.paceMultiplier, slowFactor);
           const delayMin = Math.max(
-            Math.round(minDelay * pacer.paceMultiplier),
+            Math.round(minDelay * effectiveMultiplier),
             Math.round(stepFloorMs * 0.85)
           );
           const delayMax = Math.max(
             delayMin,
-            Math.max(Math.round(maxDelay * pacer.paceMultiplier), Math.round(stepFloorMs * 1.15))
+            Math.max(Math.round(maxDelay * effectiveMultiplier), Math.round(stepFloorMs * 1.15))
           );
           const delay = this.jittered(delayMin, delayMax);
           await this.sleepFn(delay, signal);
@@ -2469,11 +2592,13 @@ export class RaceManager {
     try {
       const workerPromises: Array<Promise<void>> = [];
 
-      for (const acct of accounts) {
+      for (let acctIdx = 0; acctIdx < accounts.length; acctIdx += 1) {
+        const acct = accounts[acctIdx];
         const allowedList = selection.specs.filter((s) => acct.allowedSpecs.has(s.id));
-        for (const spec of allowedList) {
+        for (let specIdx = 0; specIdx < allowedList.length; specIdx += 1) {
+          const spec = allowedList[specIdx];
           for (let w = 0; w < this.workersPerSpec; w += 1) {
-            workerPromises.push(runLane(acct, spec, w));
+            workerPromises.push(runLane(acct, spec, w, specIdx, acctIdx));
           }
         }
       }
@@ -2555,6 +2680,18 @@ export class RaceManager {
 
     const buildExhaustedReason = (): string => {
       const parts: string[] = [];
+      if (denylistedAccounts.size > 0) {
+        const labels = Array.from(denylistedAccounts)
+          .map((id) => accountLabelById.get(id) ?? id)
+          .join('、');
+        parts.push(`${denylistedAccounts.size} 个账号触发 Colab 风控/黑名单拦截 (${labels})`);
+      }
+      if (softRiskRetiredAccounts.size > 0) {
+        const labels = Array.from(softRiskRetiredAccounts)
+          .map((id) => accountLabelById.get(id) ?? id)
+          .join('、');
+        parts.push(`${softRiskRetiredAccounts.size} 个账号持续快速无卡触发疑似软风控已熔断冷却 (${labels})`);
+      }
       if (rateLimited412Accounts.size > 0) {
         parts.push(`${rateLimited412Accounts.size} 个账号达到 412 配额限流`);
       }
@@ -2568,6 +2705,12 @@ export class RaceManager {
         return '网络异常导致抢卡中止，请检查代理连接';
       }
       if (parts.length === 1) {
+        if (denylistedAccounts.size === accounts.length) {
+          return '可用账号均触发 Colab 风控/黑名单拦截 (DENYLISTED)，已自动熔断冷却，请检查网页端状态后再试';
+        }
+        if (softRiskRetiredAccounts.size === accounts.length) {
+          return '可用账号均连续触发高频快速无卡（疑似 Colab 软风控），已自动熔断冷却，建议稍后再试';
+        }
         if (rateLimited412Accounts.size === accounts.length) {
           return '可用账号均达到 412 配额限流/并发上限';
         }
@@ -2621,9 +2764,17 @@ export class RaceManager {
         networkErrorCount >= Math.max(1, job.snapshot.totalAttempts * 0.5)
       ) {
         job.snapshot.statusMessage = '等待超时（期间持续出现网络异常，请检查代理连接）';
-      } else if (softRiskBackoffCount > 0) {
+      } else if (
+        softRiskBackoffCount > 0 ||
+        softRiskRetiredAccounts.size > 0 ||
+        denylistedAccounts.size > 0
+      ) {
+        const flaggedLabels = Array.from(
+          new Set([...denylistedAccounts, ...softRiskRetiredAccounts, ...softRiskAccounts])
+        ).map((id) => accountLabelById.get(id) ?? id);
+        const labelPart = flaggedLabels.length > 0 ? `（异常账号：${flaggedLabels.join('、')}）` : '';
         job.snapshot.statusMessage =
-          '等待超时暂未有卡（期间检测到高频快速无卡/疑似 Colab 软风控，已自动降速退避，建议冷却几分钟后再试）';
+          `等待超时暂未有卡${labelPart}（期间检测到高频快速无卡/疑似 Colab 软风控，已自动降速退避或熔断冷却，建议冷却几分钟后再试）`;
       } else {
         job.snapshot.statusMessage = '等待超时暂未有卡，请稍后再试';
       }

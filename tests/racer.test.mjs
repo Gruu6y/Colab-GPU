@@ -3914,3 +3914,364 @@ test('RaceManager maxAccounts progressive preflight backfill skips 0-CU, non-ent
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('ColabApiClient.assignGpu inspects HTTP 503/500/403 bodies for DENYLISTED, quota, and captcha while preserving normal HTML 503 as NO_CAPACITY', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-503-inspect-'));
+  let mode = 'post_503_outcome5';
+  const server = http.createServer((req, res) => {
+    const url = req.url || '';
+    if (req.method === 'GET' && url.includes('/tun/m/assign')) {
+      if (mode === 'get_503_denylist') {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(")]}'\n" + JSON.stringify({ outcome: 'OUTCOME_DENYLISTED' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(")]}'\n" + JSON.stringify({ token: 'xsrf-tok' }));
+      return;
+    }
+    if (req.method === 'POST' && url.includes('/tun/m/assign')) {
+      if (mode === 'post_503_outcome5') {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(")]}'\n" + JSON.stringify({ outcome: 5 }));
+      } else if (mode === 'post_503_quota') {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(")]}'\n" + JSON.stringify({ outcome: 'QUOTA_DENIED_REQUESTED_VARIANTS' }));
+      } else if (mode === 'post_503_captcha') {
+        res.writeHead(503, { 'Content-Type': 'text/html' });
+        res.end('<html><body>https://www.google.com/sorry/index unusual traffic</body></html>');
+      } else if (mode === 'post_503_normal_html') {
+        res.writeHead(503, { 'Content-Type': 'text/html' });
+        res.end(
+          '<!DOCTYPE html><html lang=en><title>Error 503 (Service Unavailable)!!1</title><body>We\'re sorry, the service you requested is not available at this time.</body></html>'
+        );
+      } else if (mode === 'post_403_denylist') {
+        res.writeHead(403, { 'Content-Type': 'text/plain' });
+        res.end('Account is denylisted from GPU usage');
+      } else if (mode === 'post_500_outcome5') {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(")]}'\n" + JSON.stringify({ outcome: 5 }));
+      } else {
+        res.writeHead(503, { 'Content-Type': 'text/plain' });
+        res.end('');
+      }
+      return;
+    }
+    res.writeHead(404);
+    res.end('not found');
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const port = server.address().port;
+
+  try {
+    const { store: storeMod, api: apiMod } = mods;
+    const store = new storeMod.PluginStore(tmpDir);
+    await store.ensureInitialized();
+    await store.updateConfig({ proxyEnabled: false, proxyUrl: '', proxyPool: [] });
+    await store.saveAccount(
+      { id: 'acct-503', label: 'Inspect503', email: '503@example.com', source: 'oauth', createdAt: new Date().toISOString() },
+      makeCreds('503')
+    );
+
+    const mockAuth = { async getAccessToken() { return 'fake-access-token'; }, invalidateToken() {} };
+    const client = new apiMod.ColabApiClient(store, mockAuth, { colabDomain: `http://127.0.0.1:${port}` });
+
+    mode = 'post_503_outcome5';
+    assert.equal((await client.assignGpu('acct-503', { accelerator: 'A100', highMem: true })).code, 'DENYLISTED');
+
+    mode = 'get_503_denylist';
+    assert.equal((await client.assignGpu('acct-503', { accelerator: 'A100', highMem: true })).code, 'DENYLISTED');
+
+    mode = 'post_503_quota';
+    assert.equal((await client.assignGpu('acct-503', { accelerator: 'A100', highMem: true })).code, 'TOO_MANY_ASSIGNMENTS');
+
+    mode = 'post_503_captcha';
+    assert.equal((await client.assignGpu('acct-503', { accelerator: 'A100', highMem: true })).code, 'RATE_LIMITED');
+
+    mode = 'post_503_normal_html';
+    assert.equal((await client.assignGpu('acct-503', { accelerator: 'A100', highMem: true })).code, 'NO_CAPACITY');
+
+    mode = 'post_403_denylist';
+    assert.equal((await client.assignGpu('acct-503', { accelerator: 'A100', highMem: true })).code, 'DENYLISTED');
+
+    mode = 'post_500_outcome5';
+    assert.equal((await client.assignGpu('acct-503', { accelerator: 'A100', highMem: true })).code, 'DENYLISTED');
+  } finally {
+    await new Promise((r) => server.close(r));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('RaceManager keeps fair FIFO scheduling across 3-4 jittered specs and preserves concurrency on normal slow-503 queues', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-fair-fifo-'));
+  const dataDir = path.join(tmpDir, 'data');
+
+  try {
+    const { store: storeMod, racer: racerMod } = mods;
+    const store = new storeMod.PluginStore(dataDir);
+    await store.ensureInitialized();
+    await store.saveAccount(
+      { id: 'acct-fair', label: 'FairAcct', email: 'fair@example.com', source: 'oauth', createdAt: new Date().toISOString() },
+      makeCreds('fair')
+    );
+
+    const durationsMs = { G4: 52, H100: 66, A100_80: 48, A100_40: 58 };
+    const sequence = [];
+    let inFlight = 0;
+    let peakAfter6 = 0;
+
+    const fakeApi = {
+      async getCcuInfo() {
+        return { currentBalance: 500, balanceKnown: true, consumptionRateHourly: 0, assignmentsCount: 0, eligibleGpus: ['G4', 'H100', 'A100'] };
+      },
+      async listAssignments() {
+        return [];
+      },
+      async assignGpu(_accountId, opts) {
+        const spec = opts.accelerator === 'A100' ? (opts.highMem ? 'A100_80' : 'A100_40') : opts.accelerator;
+        inFlight += 1;
+        sequence.push(spec);
+        if (sequence.length > 6) {
+          peakAfter6 = Math.max(peakAfter6, inFlight);
+        }
+        await new Promise((r) => setTimeout(r, durationsMs[spec] ?? 50));
+        inFlight -= 1;
+        return { ok: false, code: 'NO_CAPACITY', status: 503, message: 'slow queue 503' };
+      },
+      async stopAndVerify() {
+        return { stopped: true, remainingCount: 0, remainingEndpoints: [] };
+      },
+    };
+
+    const manager = new racerMod.RaceManager(store, fakeApi, undefined, {
+      randomFn: () => 0.5,
+      launchStaggerMaxMs: 0,
+      maxPerAccountConcurrency: 2,
+      noCapacityDelayRangeMs: [6, 10],
+      noCapacityStreakStep: 6,
+      fastRejectThresholdMs: 20, // All 48..66ms responses are normal slow-503 queues
+      cleanupSecondPassDelayMs: 0,
+    });
+
+    await manager.start({ specs: ['G4', 'H100', 'A100_80', 'A100_40'], count: 1, maxDurationMs: 780 });
+    for (let i = 0; i < 120; i += 1) {
+      const s = manager.getSnapshot();
+      if (s && s.status !== 'running' && s.status !== 'cleaning') break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    const counts = { G4: 0, H100: 0, A100_80: 0, A100_40: 0 };
+    for (const spec of sequence) counts[spec] = (counts[spec] || 0) + 1;
+
+    assert.deepEqual(
+      sequence.slice(0, 4),
+      ['G4', 'H100', 'A100_80', 'A100_40'],
+      `Round 1 must launch in PRIORITY_ORDER, got ${sequence.slice(0, 4).join(',')}`
+    );
+    assert.equal(
+      peakAfter6,
+      2,
+      `Normal slow-503 queues must preserve per-account concurrency=2 past streak>=6, got ${peakAfter6}`
+    );
+    const vals = Object.values(counts);
+    assert.ok(
+      Math.min(...vals) >= 4 && Math.max(...vals) - Math.min(...vals) <= 2,
+      `FIFO queue must prevent 3rd/4th spec starvation even under latency jitter, got ${JSON.stringify(counts)}`
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('RaceManager hard-retires DENYLISTED on 1st hit and circuit-breaks sustained fast-reject accounts while healthy siblings continue', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-breaker-'));
+  const dataDir = path.join(tmpDir, 'data');
+
+  try {
+    const { store: storeMod, racer: racerMod } = mods;
+    const store = new storeMod.PluginStore(dataDir);
+    await store.ensureInitialized();
+
+    const createdAt = new Date().toISOString();
+    for (const [id, label] of [
+      ['acct-deny', 'DenyAcct'],
+      ['acct-risk', 'RiskAcct'],
+      ['acct-healthy', 'HealthyAcct'],
+    ]) {
+      await store.saveAccount(
+        { id, label, email: `${id}@example.com`, source: 'oauth', createdAt },
+        makeCreds(id)
+      );
+    }
+
+    const hits = { 'acct-deny': 0, 'acct-risk': 0, 'acct-healthy': 0 };
+    let riskRetired = false;
+
+    const fakeApi = {
+      async getCcuInfo() {
+        return { currentBalance: 500, balanceKnown: true, consumptionRateHourly: 0, assignmentsCount: 0, eligibleGpus: ['A100'] };
+      },
+      async listAssignments() {
+        return [];
+      },
+      async assignGpu(accountId, opts) {
+        hits[accountId] += 1;
+        if (accountId === 'acct-deny') {
+          await new Promise((r) => setTimeout(r, 4));
+          return { ok: false, code: 'DENYLISTED', status: 503, message: '账号触发 Colab 风控/黑名单拦截 (5)' };
+        }
+        if (accountId === 'acct-risk') {
+          await new Promise((r) => setTimeout(r, 4));
+          return { ok: false, code: 'NO_CAPACITY', status: 503, message: 'fast reject' };
+        }
+        // Healthy account gets normal slow queues (> fastRejectThresholdMs=30ms) and wins after RiskAcct retires
+        await new Promise((r) => setTimeout(r, 45));
+        if (riskRetired && hits['acct-healthy'] >= 3) {
+          return {
+            ok: true,
+            endpoint: 'm-s-healthy-win',
+            accelerator: opts.accelerator,
+            machineShape: 'High-RAM',
+            runtimeProxyInfo: { token: 'tok', url: 'https://healthy.colab.example.com', tokenExpiresInSeconds: 3600 },
+          };
+        }
+        return { ok: false, code: 'NO_CAPACITY', status: 503, message: 'slow 503' };
+      },
+      async stopAndVerify() {
+        return { stopped: true, remainingCount: 0, remainingEndpoints: [] };
+      },
+    };
+
+    const manager = new racerMod.RaceManager(store, fakeApi, undefined, {
+      sleepFn: async (ms, signal) => {
+        if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+        const snap = manager.getSnapshot();
+        if (snap?.accountStats?.some((s) => s.accountId === 'acct-risk' && s.retiredReason === 'soft_risk')) {
+          riskRetired = true;
+        }
+        await new Promise((r) => setTimeout(r, Math.min(8, Math.max(2, Math.round(ms / 400)))));
+        if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      },
+      randomFn: () => 0.5,
+      launchStaggerMaxMs: 0,
+      noCapacityDelayRangeMs: [6, 10],
+      noCapacityBackoffStepsMs: [12, 20, 30, 40],
+      softRiskBreatherMs: 24,
+      fastRejectThresholdMs: 30,
+      fastRejectStreakThreshold: 4,
+      fastRejectRetireThreshold: 8,
+      softRiskCooldownMs: 20 * 60 * 1000,
+      denylistCooldownMs: 30 * 60 * 1000,
+      cleanupSecondPassDelayMs: 0,
+      fetchResourcesFn: async () => ({
+        ramTotalGb: 160,
+        ramUsedGb: 4,
+        vramTotalGb: 80,
+        vramUsedGb: 0,
+        gpuName: 'NVIDIA A100-SXM4-80GB',
+      }),
+    });
+
+    await manager.start({ specs: ['A100_80'], count: 1, maxDurationMs: 5000 });
+    for (let i = 0; i < 200; i += 1) {
+      const s = manager.getSnapshot();
+      if (s?.accountStats?.some((st) => st.accountId === 'acct-risk' && st.retiredReason === 'soft_risk')) {
+        riskRetired = true;
+      }
+      if (s && s.status !== 'running' && s.status !== 'cleaning') break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    const snap = manager.getSnapshot();
+    assert.equal(snap?.status, 'completed');
+    assert.equal(snap?.wonCards[0]?.accountId, 'acct-healthy');
+    assert.equal(hits['acct-deny'], 1, `DENYLISTED account must hard-stop after 1 attempt, got ${hits['acct-deny']}`);
+    assert.equal(hits['acct-risk'], 8, `Fast-reject account must circuit-break at threshold=8, got ${hits['acct-risk']}`);
+
+    const statsById = new Map((snap?.accountStats ?? []).map((s) => [s.accountId, s]));
+    assert.equal(statsById.get('acct-deny')?.retiredReason, 'denylisted');
+    assert.equal(statsById.get('acct-risk')?.retiredReason, 'soft_risk');
+    assert.equal(statsById.get('acct-risk')?.fastRejects, 8);
+    assert.equal(statsById.get('acct-healthy')?.retiredReason, undefined);
+
+    const cooledDown = manager.getRateLimitedAccounts();
+    assert.equal(cooledDown.has('acct-deny'), true, 'DENYLISTED account must be persisted in cooldown set');
+    assert.equal(cooledDown.has('acct-risk'), true, 'Soft-risk retired account must be persisted in cooldown set');
+    assert.equal(cooledDown.has('acct-healthy'), false, 'Healthy winner must not be in cooldown set');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('RaceManager staggers multi-account launches across the queue window while starting account 0 immediately', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-stagger-'));
+  const dataDir = path.join(tmpDir, 'data');
+
+  try {
+    const { store: storeMod, racer: racerMod } = mods;
+    const store = new storeMod.PluginStore(dataDir);
+    await store.ensureInitialized();
+
+    const createdAt = new Date().toISOString();
+    for (const id of ['acct-0', 'acct-1', 'acct-2']) {
+      await store.saveAccount(
+        { id, label: id, email: `${id}@example.com`, source: 'oauth', createdAt },
+        makeCreds(id)
+      );
+    }
+
+    const initialSleeps = [];
+    const fakeApi = {
+      async getCcuInfo() {
+        return { currentBalance: 200, balanceKnown: true, consumptionRateHourly: 0, assignmentsCount: 0, eligibleGpus: ['G4'] };
+      },
+      async listAssignments() {
+        return [];
+      },
+      async assignGpu(accountId) {
+        if (accountId === 'acct-2') {
+          return {
+            ok: true,
+            endpoint: 'm-s-stagger-win',
+            accelerator: 'G4',
+            machineShape: 'Standard',
+            runtimeProxyInfo: { token: 'tok', url: 'https://stagger.colab.example.com', tokenExpiresInSeconds: 3600 },
+          };
+        }
+        return { ok: false, code: 'NO_CAPACITY', status: 503, message: 'busy' };
+      },
+      async stopAndVerify() {
+        return { stopped: true, remainingCount: 0, remainingEndpoints: [] };
+      },
+    };
+
+    const manager = new racerMod.RaceManager(store, fakeApi, undefined, {
+      randomFn: () => 0.5,
+      sleepFn: async (ms, signal) => {
+        initialSleeps.push(ms);
+        if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+        await new Promise((r) => setTimeout(r, 4));
+      },
+      cleanupSecondPassDelayMs: 0,
+    });
+
+    await manager.start({ specs: ['G4'], count: 1, maxDurationMs: 2000 });
+    for (let i = 0; i < 100; i += 1) {
+      const s = manager.getSnapshot();
+      if (s && s.status !== 'running' && s.status !== 'cleaning') break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    assert.equal(manager.getSnapshot()?.status, 'completed');
+    assert.ok(
+      initialSleeps.some((ms) => ms >= 2000 && ms <= 3000),
+      `Expected account-1 stagger around 2500ms, got ${JSON.stringify(initialSleeps)}`
+    );
+    assert.ok(
+      initialSleeps.some((ms) => ms >= 4000 && ms <= 6000),
+      `Expected account-2 stagger around 5000ms, got ${JSON.stringify(initialSleeps)}`
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
