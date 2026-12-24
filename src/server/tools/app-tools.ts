@@ -24,7 +24,7 @@ import {
   removeLegacySessionByEndpointAsync,
   scanLegacyAccounts,
 } from '../state/legacy-sync.js';
-import type { HfTokenPublicView, PluginConfig, PluginStore } from '../state/store.js';
+import type { HfTokenPublicView, LeaseEntry, PluginConfig, PluginStore } from '../state/store.js';
 import type { PluginUpdater } from '../updater/updater.js';
 import {
   buildAdoptedSessionName,
@@ -324,7 +324,7 @@ export function registerAppOnlyTools(
     'app_test_proxy',
     {
       title: 'Test Proxy Connectivity',
-      description: 'Probe Google OAuth2 and Colab /tun/m latency via an isolated ephemeral proxy agent.',
+      description: 'Probe Google OAuth2, Colab /tun/m, and Colab Public API (v1beta) latency via an isolated ephemeral proxy agent.',
       inputSchema: {
         proxyUrl: z.string().optional(),
         proxyEnabled: z.boolean().optional(),
@@ -663,7 +663,14 @@ export function registerAppOnlyTools(
       _meta: appMeta,
     },
     async (args) => {
-      const result = await api.stopAndVerify(args.accountId, args.endpoint);
+      const [leases, existingSession] = await Promise.all([
+        store.getLeases().catch(() => ({} as Record<string, LeaseEntry>)),
+        store.getRuntimeSession(args.endpoint).catch(() => null),
+      ]);
+      const runtimeNameHint = leases[args.endpoint]?.runtimeName || existingSession?.runtimeName;
+      const result = runtimeNameHint
+        ? await api.stopAndVerify(args.accountId, args.endpoint, runtimeNameHint)
+        : await api.stopAndVerify(args.accountId, args.endpoint);
       if (result.stopped) {
         keepAlive?.untrackEndpoint(args.endpoint);
         await store.removeLease(args.endpoint);
@@ -754,6 +761,7 @@ export function registerAppOnlyTools(
             accelerator: resolvedAccelerator,
             machineShape: resolvedShape,
             vramGb: fallbackMeta.vramGb ?? null,
+            ...(live?.runtimeName ? { runtimeName: live.runtimeName } : {}),
             note: args.note?.trim() || (live ? '网页/外部显卡接管待用' : '面板手动设为待用'),
           });
 
@@ -765,6 +773,7 @@ export function registerAppOnlyTools(
               sessionName: resolvedSessionName,
               accelerator: resolvedAccelerator,
               machineShape: resolvedShape,
+              ...(live.runtimeName ? { runtimeName: live.runtimeName } : {}),
               proxyUrl: live.proxyUrl,
               proxyToken: live.proxyToken,
               tokenExpiresInSeconds: live.tokenExpiresInSeconds,
@@ -782,6 +791,7 @@ export function registerAppOnlyTools(
               isGhost: false,
               leaseState: 'ready',
               leaseKeepAlive: lease.keepAliveEnabled,
+              ...(lease.runtimeName ? { runtimeName: lease.runtimeName } : {}),
               ...(adoptedTokenExpiresInSeconds > 0
                 ? { tokenExpiresInSeconds: adoptedTokenExpiresInSeconds }
                 : {}),
@@ -811,7 +821,9 @@ export function registerAppOnlyTools(
       const hadExistingLease = Boolean(existingBeforeUpdate[cleanEndpoint]);
       let adoptedTokenExpiresInSeconds = 0;
       let sessionPersisted = false;
-      const effectiveMeta = { ...fallbackMeta };
+      const effectiveMeta: Partial<
+        Pick<LeaseEntry, 'sessionName' | 'accountId' | 'accelerator' | 'machineShape' | 'vramGb' | 'runtimeName'>
+      > = { ...fallbackMeta };
       let liveForOwnerAdopt: Awaited<ReturnType<typeof findLiveAssignmentForEndpoint>> = null;
 
       if (!hadExistingLease && args.owner.trim()) {
@@ -825,6 +837,9 @@ export function registerAppOnlyTools(
           effectiveMeta.accountId = effectiveMeta.accountId || liveForOwnerAdopt.account.id;
           effectiveMeta.accelerator = effectiveMeta.accelerator || liveForOwnerAdopt.accelerator;
           effectiveMeta.machineShape = effectiveMeta.machineShape || liveForOwnerAdopt.machineShape;
+          if (liveForOwnerAdopt.runtimeName) {
+            effectiveMeta.runtimeName = liveForOwnerAdopt.runtimeName;
+          }
           if (isGenericSessionName(effectiveMeta.sessionName, cleanEndpoint)) {
             effectiveMeta.sessionName =
               liveForOwnerAdopt.legacy?.name ||
@@ -852,6 +867,7 @@ export function registerAppOnlyTools(
             buildAdoptedSessionName(liveForOwnerAdopt.accelerator, cleanEndpoint),
           accelerator: updatedLease.accelerator || liveForOwnerAdopt.accelerator,
           machineShape: updatedLease.machineShape || liveForOwnerAdopt.machineShape,
+          ...(liveForOwnerAdopt.runtimeName ? { runtimeName: liveForOwnerAdopt.runtimeName } : {}),
           proxyUrl: liveForOwnerAdopt.proxyUrl,
           proxyToken: liveForOwnerAdopt.proxyToken,
           tokenExpiresInSeconds: liveForOwnerAdopt.tokenExpiresInSeconds,
@@ -868,6 +884,7 @@ export function registerAppOnlyTools(
             isGhost: false,
             leaseState: updatedLease.state === 'ready' ? 'ready' : 'in_use',
             leaseKeepAlive: updatedLease.keepAliveEnabled,
+            ...(updatedLease.runtimeName ? { runtimeName: updatedLease.runtimeName } : {}),
             ...(adoptedTokenExpiresInSeconds > 0
               ? { tokenExpiresInSeconds: adoptedTokenExpiresInSeconds }
               : {}),

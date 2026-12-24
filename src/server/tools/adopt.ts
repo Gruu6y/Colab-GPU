@@ -12,6 +12,7 @@ export interface ResolvedLiveAssignmentForAdopt {
   legacy: LegacySessionRecord | null;
   accelerator: string;
   machineShape: 'High-RAM' | 'Standard';
+  runtimeName?: string;
   proxyUrl: string;
   proxyToken: string;
   tokenExpiresInSeconds: number;
@@ -78,6 +79,10 @@ export async function findLiveAssignmentForEndpoint(
     const legacy = legacyMap[cleanEndpoint] ?? null;
     const accelerator = String(assignment.accelerator || legacy?.accelerator || 'GPU');
     const machineShape = normalizeAdoptedMachineShape(assignment.machineShape);
+    const runtimeName =
+      typeof assignment.runtimeName === 'string' && assignment.runtimeName.trim()
+        ? assignment.runtimeName.trim()
+        : undefined;
     const proxyUrl = String(assignment.runtimeProxyInfo?.url || '').trim();
     const proxyToken = String(assignment.runtimeProxyInfo?.token || '').trim();
     const expiresRaw = Number(assignment.runtimeProxyInfo?.tokenExpiresInSeconds ?? 0);
@@ -90,6 +95,7 @@ export async function findLiveAssignmentForEndpoint(
       legacy,
       accelerator,
       machineShape,
+      ...(runtimeName ? { runtimeName } : {}),
       proxyUrl,
       proxyToken,
       tokenExpiresInSeconds,
@@ -108,6 +114,7 @@ export async function persistAdoptedRuntimeSession(
     sessionName: string;
     accelerator: string;
     machineShape: 'High-RAM' | 'Standard';
+    runtimeName?: string;
     proxyUrl: string;
     proxyToken: string;
     tokenExpiresInSeconds: number;
@@ -134,6 +141,7 @@ export async function persistAdoptedRuntimeSession(
       sessionName: params.sessionName,
       accelerator: params.accelerator,
       machineShape: params.machineShape,
+      ...(params.runtimeName ? { runtimeName: params.runtimeName } : {}),
     });
     sessionPersisted = true;
   } catch {

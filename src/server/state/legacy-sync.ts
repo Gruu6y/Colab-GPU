@@ -370,14 +370,6 @@ export async function importLegacyAccount(
     throw new Error(`凭证文件缺少必要字段 (client_id / client_secret / refresh_token): ${adcPath}`);
   }
 
-  const creds: AccountCredentials = {
-    type: 'authorized_user',
-    client_id: rawCreds.client_id,
-    client_secret: rawCreds.client_secret,
-    refresh_token: rawCreds.refresh_token,
-    ...(rawCreds.quota_project_id ? { quota_project_id: rawCreds.quota_project_id } : {}),
-  };
-
   const sessionsPath = path.join(resolvedDir, 'sessions.json');
   const existing = await store.listAccounts();
   const baseId = sanitizeId(path.basename(resolvedDir));
@@ -387,6 +379,28 @@ export async function importLegacyAccount(
       (a.legacyAdcPath && path.resolve(a.legacyAdcPath).toLowerCase() === path.resolve(adcPath).toLowerCase())
   );
   const id = reused ? reused.id : baseId;
+  const existingCreds = await store.getAccountCredentials(id);
+  const existingQuotaProjectId =
+    typeof existingCreds?.quota_project_id === 'string' && existingCreds.quota_project_id.trim()
+      ? existingCreds.quota_project_id.trim()
+      : undefined;
+  const rawQuotaProjectId =
+    typeof rawCreds.quota_project_id === 'string' && rawCreds.quota_project_id.trim()
+      ? rawCreds.quota_project_id.trim()
+      : undefined;
+  const resolvedQuotaProjectId = existingQuotaProjectId ?? rawQuotaProjectId;
+  const preserveApiEnabled =
+    typeof existingCreds?.colab_api_enabled === 'boolean' &&
+    (!resolvedQuotaProjectId || resolvedQuotaProjectId === existingQuotaProjectId);
+
+  const creds: AccountCredentials = {
+    type: 'authorized_user',
+    client_id: rawCreds.client_id,
+    client_secret: rawCreds.client_secret,
+    refresh_token: rawCreds.refresh_token,
+    ...(resolvedQuotaProjectId ? { quota_project_id: resolvedQuotaProjectId } : {}),
+    ...(preserveApiEnabled ? { colab_api_enabled: existingCreds!.colab_api_enabled } : {}),
+  };
 
   const meta: AccountMeta = {
     id,

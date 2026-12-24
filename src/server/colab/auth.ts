@@ -156,13 +156,24 @@ export class AuthManager {
       defaultLabel = id;
     }
 
-    const existing = await this.store.getAccountMeta(id);
+    const [existing, existingCreds] = await Promise.all([
+      this.store.getAccountMeta(id),
+      this.store.getAccountCredentials(id),
+    ]);
 
+    const existingQuotaProjectId =
+      typeof existingCreds?.quota_project_id === 'string' && existingCreds.quota_project_id.trim()
+        ? existingCreds.quota_project_id.trim()
+        : undefined;
     const creds: AccountCredentials = {
       type: 'authorized_user',
       client_id: PUBLIC_OAUTH_CONFIG.clientId,
       client_secret: PUBLIC_OAUTH_CONFIG.clientSecret,
       refresh_token: tokenJson.refresh_token,
+      ...(existingQuotaProjectId ? { quota_project_id: existingQuotaProjectId } : {}),
+      ...(typeof existingCreds?.colab_api_enabled === 'boolean'
+        ? { colab_api_enabled: existingCreds.colab_api_enabled }
+        : {}),
     };
 
     const meta: AccountMeta = {

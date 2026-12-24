@@ -496,6 +496,7 @@ export function registerAgentTools(
       const liveShape = liveAssignment.machineShape
         ? formatShapeLabel(liveAssignment.machineShape)
         : target.machineShape;
+      const liveRuntimeName = liveAssignment.runtimeName || leases[target.endpoint]?.runtimeName;
       const vramTotalGb =
         target.vramTotalGb || leases[target.endpoint]?.vramGb || inferVramGb(liveAccelerator, liveShape);
 
@@ -506,6 +507,7 @@ export function registerAgentTools(
           accelerator: liveAccelerator,
           machineShape: liveShape,
           vramGb: vramTotalGb,
+          ...(liveRuntimeName ? { runtimeName: liveRuntimeName } : {}),
         });
       } catch (err) {
         lastErr = err;
@@ -530,6 +532,7 @@ export function registerAgentTools(
         isGhost: false,
         leaseState: 'in_use',
         leaseKeepAlive: leases[target.endpoint]?.keepAliveEnabled,
+        ...(liveRuntimeName ? { runtimeName: liveRuntimeName } : {}),
         tokenExpiresInSeconds,
       });
 
@@ -547,6 +550,7 @@ export function registerAgentTools(
                 : undefined,
             accelerator: liveAccelerator,
             machineShape: liveShape,
+            ...(liveRuntimeName ? { runtimeName: liveRuntimeName } : {}),
             sessionName: target.sessionName,
           })
           .catch(() => null);
@@ -877,7 +881,7 @@ export function registerAgentTools(
           const autoDrivePart = a.autoMountDrive ? ' | autoDrive=ON' : '';
           if (a.ccu) {
             lines.push(
-              `- [${a.label}] (${a.email}): ${a.ccu.currentBalance.toFixed(2)} CU | ${a.ccu.consumptionRateHourly.toFixed(2)} CU/hr | active=${a.ccu.assignmentsCount}${eligiblePart}${rateLimitPart}${autoDrivePart}`
+              `- [${a.label}] (${a.email}): ${a.ccu.currentBalance.toFixed(2)} CU | ${a.ccu.consumptionRateHourly.toFixed(2)} CU/hr | active=${a.activeGpuCount ?? a.ccu.assignmentsCount}${eligiblePart}${rateLimitPart}${autoDrivePart}`
             );
           } else {
             lines.push(`- [${a.label}] (${a.email}): ERROR ${a.error || 'unknown'}${rateLimitPart}${autoDrivePart}`);
@@ -1121,6 +1125,11 @@ export function registerAgentTools(
       }
 
       const explicitAccountId = args.accountId?.trim() || undefined;
+      const [existingSession, initialLeases] = await Promise.all([
+        store.getRuntimeSession(endpoint).catch(() => null),
+        store.getLeases().catch(() => ({} as Record<string, LeaseEntry>)),
+      ]);
+      const storedRuntimeName = existingSession?.runtimeName || initialLeases[endpoint]?.runtimeName;
       let refreshed: RefreshedProxyToken | null = null;
 
       if (explicitAccountId) {
@@ -1128,14 +1137,22 @@ export function registerAgentTools(
         if (meta?.frozen) {
           throw new Error(`账号 ${meta.label || explicitAccountId} 凭据已冻结，无法刷新令牌`);
         }
-        refreshed = await api.refreshRuntimeProxyToken(explicitAccountId, endpoint);
+        const hintForExplicit =
+          (!existingSession?.accountId || existingSession.accountId === explicitAccountId) &&
+          (!initialLeases[endpoint]?.accountId || initialLeases[endpoint]?.accountId === explicitAccountId)
+            ? storedRuntimeName
+            : undefined;
+        refreshed = hintForExplicit
+          ? await api.refreshRuntimeProxyToken(explicitAccountId, endpoint, hintForExplicit)
+          : await api.refreshRuntimeProxyToken(explicitAccountId, endpoint);
       } else {
-        const leases = await store.getLeases();
-        const leaseAccountId = leases[endpoint]?.accountId;
+        const leaseAccountId = initialLeases[endpoint]?.accountId || existingSession?.accountId;
         if (leaseAccountId) {
           const leaseMeta = await store.getAccountMeta(leaseAccountId);
           if (!leaseMeta?.frozen) {
-            refreshed = await api.refreshRuntimeProxyToken(leaseAccountId, endpoint).catch(() => null);
+            refreshed = storedRuntimeName
+              ? await api.refreshRuntimeProxyToken(leaseAccountId, endpoint, storedRuntimeName).catch(() => null)
+              : await api.refreshRuntimeProxyToken(leaseAccountId, endpoint).catch(() => null);
           }
         }
         if (!refreshed) {
@@ -1165,6 +1182,7 @@ export function registerAgentTools(
         store.getLeases(),
       ]);
       const leaseEntry = leasesMap[refreshed.endpoint];
+      const resolvedRuntimeName = refreshed.runtimeName || storedRuntimeName;
       await store
         .upsertRuntimeSession(refreshed.endpoint, {
           accountId: refreshed.accountId,
@@ -1174,6 +1192,7 @@ export function registerAgentTools(
             refreshed.tokenExpiresInSeconds > 0
               ? new Date(Date.now() + refreshed.tokenExpiresInSeconds * 1000).toISOString()
               : undefined,
+          ...(resolvedRuntimeName ? { runtimeName: resolvedRuntimeName } : {}),
           sessionName: leaseEntry?.sessionName,
           accelerator: leaseEntry?.accelerator,
           machineShape: leaseEntry?.machineShape,
@@ -1249,6 +1268,7 @@ export function registerAgentTools(
               accountId: live.account.id,
               accelerator: live.accelerator,
               machineShape: live.machineShape,
+              ...(live.runtimeName ? { runtimeName: live.runtimeName } : {}),
               note: '接管网页/外部显卡进入待用池',
             });
             if (live.proxyUrl && live.proxyToken) {
@@ -1259,6 +1279,7 @@ export function registerAgentTools(
                 sessionName,
                 accelerator: live.accelerator,
                 machineShape: live.machineShape,
+                ...(live.runtimeName ? { runtimeName: live.runtimeName } : {}),
                 proxyUrl: live.proxyUrl,
                 proxyToken: live.proxyToken,
                 tokenExpiresInSeconds: live.tokenExpiresInSeconds,
@@ -1281,6 +1302,7 @@ export function registerAgentTools(
               isGhost: false,
               leaseState: 'ready',
               leaseKeepAlive: updated.keepAliveEnabled,
+              ...(updated.runtimeName ? { runtimeName: updated.runtimeName } : {}),
               ...(adoptedTokenExpiresInSeconds > 0
                 ? { tokenExpiresInSeconds: adoptedTokenExpiresInSeconds }
                 : {}),
@@ -1305,15 +1327,21 @@ export function registerAgentTools(
         };
       }
 
-      const leases = await store.getLeases();
-      let accountId = leases[args.endpoint]?.accountId;
+      const [leases, existingSession] = await Promise.all([
+        store.getLeases(),
+        store.getRuntimeSession(args.endpoint).catch(() => null),
+      ]);
+      let accountId = leases[args.endpoint]?.accountId || existingSession?.accountId;
+      let runtimeNameHint = leases[args.endpoint]?.runtimeName || existingSession?.runtimeName;
       if (!accountId) {
         const metas = await store.listAccounts();
         for (const m of metas) {
           if (m.frozen) continue;
           const active = await api.listAssignments(m.id).catch(() => []);
-          if (active.some((a) => a.endpoint === args.endpoint)) {
+          const match = active.find((a) => a.endpoint === args.endpoint);
+          if (match) {
             accountId = m.id;
+            runtimeNameHint = match.runtimeName || runtimeNameHint;
             break;
           }
         }
@@ -1322,7 +1350,9 @@ export function registerAgentTools(
         throw new Error(`未在任何账号下找到活跃显卡: ${args.endpoint}`);
       }
 
-      const stopped = await api.stopAndVerify(accountId, args.endpoint);
+      const stopped = runtimeNameHint
+        ? await api.stopAndVerify(accountId, args.endpoint, runtimeNameHint)
+        : await api.stopAndVerify(accountId, args.endpoint);
       if (stopped.stopped) {
         keepAlive?.untrackEndpoint(args.endpoint);
         await store.removeLease(args.endpoint);

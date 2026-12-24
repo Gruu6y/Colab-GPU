@@ -58,11 +58,11 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
         <div style={{ fontSize: 12.5, color: 'var(--text-2)', lineHeight: 1.55 }}>
           {isEn ? (
             <>
-              Calling Colab <span className="mono">/tun/m/unassign</span> to release this runtime and verify termination:
+              Calling <span className="mono">Colab Runtime API (v1beta/runtimes)</span> to release this runtime and verify termination:
             </>
           ) : (
             <>
-              即将直接调用 Colab <span className="mono">/tun/m/unassign</span> 释放实例并二次核验归零：
+              即将直接调用 <span className="mono">Colab Runtime API (v1beta/runtimes)</span> 释放实例并二次核验归零：
             </>
           )}
           <div

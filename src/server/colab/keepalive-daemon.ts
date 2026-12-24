@@ -390,6 +390,7 @@ export async function reconcileDaemonLocalState(
       isGhost,
       leaseState,
       leaseKeepAlive: lease.keepAliveEnabled,
+      ...(lease.runtimeName ? { runtimeName: lease.runtimeName } : {}),
     });
   }
 
@@ -511,7 +512,8 @@ export async function syncDaemonWithAssignments(params: {
       if (proxyUrl && proxyToken) {
         const curSession = existingSessions[a.endpoint];
         const tokenChanged = !curSession || curSession.proxyToken !== proxyToken;
-        if (tokenChanged || curSession.proxyUrl !== proxyUrl) {
+        const runtimeNameMissing = Boolean(a.runtimeName && curSession?.runtimeName !== a.runtimeName);
+        if (tokenChanged || curSession.proxyUrl !== proxyUrl || runtimeNameMissing) {
           try {
             await store.upsertRuntimeSession(a.endpoint, {
               accountId: meta.id,
@@ -522,6 +524,7 @@ export async function syncDaemonWithAssignments(params: {
                 : {}),
               accelerator: String(a.accelerator || 'GPU'),
               machineShape: formatShapeLabel(a.machineShape),
+              ...(a.runtimeName ? { runtimeName: a.runtimeName } : {}),
               ...(lease?.sessionName ? { sessionName: lease.sessionName } : {}),
             });
             if (tokenChanged && (!hasLegacyStore || !legacy || legacy.token === proxyToken)) {
@@ -539,6 +542,7 @@ export async function syncDaemonWithAssignments(params: {
         isGhost,
         leaseState,
         leaseKeepAlive: lease?.keepAliveEnabled,
+        ...(a.runtimeName ? { runtimeName: a.runtimeName } : {}),
         tokenExpiresInSeconds,
         ...(tokenRefreshed ? { tokenRefreshed: true } : {}),
       });

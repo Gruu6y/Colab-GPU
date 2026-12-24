@@ -12,7 +12,7 @@
 
 <p>
   <a href="https://github.com/Gruu6y/Colab-GPU/releases"><img src="https://img.shields.io/github/v/release/Gruu6y/Colab-GPU?style=flat-square&color=3186ff&label=Release" alt="Latest Release" /></a>
-  <img src="https://img.shields.io/badge/Version-1.3.7-0f172a?style=flat-square" alt="Version 1.3.7" />
+  <img src="https://img.shields.io/badge/Version-1.3.8-0f172a?style=flat-square" alt="Version 1.3.8" />
   <img src="https://img.shields.io/badge/抢卡速度-亚秒级%20API%20并发-ef4444?style=flat-square" alt="亚秒级 API 并发抢卡" />
   <img src="https://img.shields.io/badge/Protocol-Colab%20API%20%2B%20OAuth2%20PKCE-f59e0b?style=flat-square" alt="Colab API + OAuth2 PKCE" />
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-1e293b?style=flat-square" alt="Platform" />
@@ -25,7 +25,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./images/hero-dark-zh.png" />
   <source media="(prefers-color-scheme: light)" srcset="./images/hero-light-zh.png" />
-  <img src="./images/hero-dark-zh.png" width="100%" alt="Colab GPU v1.3.7 中文控制台面板实机截图" />
+  <img src="./images/hero-dark-zh.png" width="100%" alt="Colab GPU v1.3.8 中文控制台面板实机截图" />
 </picture>
 
 <sub>基于编译产物 <code>dist/ui/index.html</code> 渲染的深/浅双色实机截图，使用虚构 <code>@example.com</code> 账号与示例任务，不含任何真实凭据。右上角支持 <code>EN / 中文</code> 实时切换。</sub>
@@ -34,32 +34,34 @@
 
 > **免责声明与宿主范围**：独立开源项目（`GPL-3.0-only`），**与 Google LLC 无任何隶属或官方背书关系**。原生支持 **Google Antigravity**（`ui://` Sidecar），提供 **Codex** 与 **DeepSeek Harness** 一键单源 `--harness` 注册，并**零代码改动兼容 Claude Code、Cursor、Windsurf、Gemini CLI、Cline、Zed 等任意标准 MCP 客户端** —— 如需为其他宿主增加一键 `--harness` 预设，欢迎**[提交 Harness 预设需求 Issue](https://github.com/Gruu6y/Colab-GPU/issues/new?template=harness_request.yml)**！
 
+> **`v1.3.8` Public API 预览版（为 `v1.4.0` 正式版铺垫）**：将 GPU 实例全生命周期（`assign`、`list`、`refresh`、`delete`、`runtimespecs`、`subscription`）由旧版 `/tun/m/assign` 直迁至官方 Google Colab Public API（`colaboratory.googleapis.com/v1beta/runtimes`）与 `200s` LRO `:wait` 轮询（彻底解决 `A100 80G` 30s 503 超时），内置零 `gcloud` 免费 GCP 配额项目自动引导（严禁触碰付费/自定义项目）、脱离式 LRO 孤儿清道夫、43 分钟单卡快速续期与防误杀保活核验。
+
 ---
 
 ## 为什么选 Colab GPU？
 
 在真实多卡与 AI-Agent 场景下，`colab-cli` 和网页脚本痛点明显：单号串行抢不到稀缺 `G4 96G` / `H100` / `A100 80G`、暗降 `40G` 浑然不觉、关掉窗口即断连且无防空烧护栏。**Colab GPU (`agy-colab`)** 基于 Node + `undici` 直连 Google Colab REST 与 Jupyter WebSocket，零浏览器开销。
 
-| 对比维度 | `colab-cli` / 网页脚本 | Colab GPU (`v1.3.7`) |
+| 对比维度 | `colab-cli` / 网页脚本 | Colab GPU (`v1.3.8`) |
 | :--- | :--- | :--- |
-| **抢卡速度** | 单账号串行重试或脆弱 DOM 轮询 | **反风控多账号分散 API 抢卡** + 快拒软风控阶梯退避 + `AIMD 429` |
-| **显存与超抢防线** | 照单全收隐式 `A100 40G` 降级，易留孤儿卡 | **实测 VRAM 拒收降级** + 存量基线 diff `stopAndVerify` 自动清尾 |
-| **账号与代理池** | 脆弱 Cookie 或单一全局代理 | **隔离 PKCE OAuth**（冻结对 Agent 隐藏/安全删号）+ **无碰撞 1-IP-1-账号 `per_account`** / `fastest` / `round_robin` 熔断 |
-| **保活与防空烧** | 关 IDE 即断保活，无空烧与幽灵卡告警 | **脱离后台常驻保活守护** + 空闲守卫内核心跳 + **多信号防空烧雷达** |
+| **抢卡速度** | 单账号串行重试或脆弱 DOM 轮询 | **官方 Colab Public API（`v1beta/runtimes`）** `200s` LRO `:wait` 并发抢卡 + 快拒软风控退避 + `AIMD 429` |
+| **显存与超抢防线** | 照单全收隐式 `A100 40G` 降级，易留孤儿卡 | **实测 VRAM 拒收降级** + **脱离式 LRO 孤儿清道夫** + 存量基线 diff `stopAndVerify` 自动清尾 |
+| **账号与代理池** | 脆弱 Cookie 或单一全局代理 | **隔离 PKCE OAuth** + **零 `gcloud` 免费 GCP 配额项目自动引导** + **无碰撞 1-IP-1-账号 `per_account`** 熔断 |
+| **保活与防空烧** | 关 IDE 即断保活，无空烧与幽灵卡告警 | **脱离后台常驻保活守护** + **`v1beta` + `/api/kernels` 防误杀保活兜底** + **多信号防空烧雷达** |
 | **执行、Drive 与权重** | 依赖外部 CLI，聊天易泄露明文 `HF_TOKEN` | **原生 `colab_exec` / `colab-run.mjs`**、**静默挂 Google Drive**、**0600 `🤗 模型凭据`** |
 | **Agent 编排效率** | 高耗 Token 定时轮询与人工盲猜 ETA | **服务端长轮询 `autoClaim`**、**2–4 卡分片**、**0 Token 自动 ETA**（`tqdm`/步骤/历史） |
 
 ---
 
-## 六大核心能力（`v1.3.7`）
+## 六大核心能力（`v1.3.8`）
 
 <p align="center">
-  <img src="./images/features-bento-zh.png" width="100%" alt="Colab GPU v1.3.7 六大核心能力矩阵" />
+  <img src="./images/features-bento-zh.png" width="100%" alt="Colab GPU v1.3.8 六大核心能力矩阵" />
 </p>
 
 | 核心模块 | 解决的问题与关键特性 |
 | :--- | :--- |
-| **⚡ 反风控多账号抢卡引擎** | 多账号多阶梯并行抢占（`G4 96G > H100 > A100 80G > 40G > L4 > T4`），内置快拒软风控识别、阶梯退避与账号喘息、`maxAccounts` 渐进预检递补、服务端 `waitSec` 长轮询 + `autoClaim` 原子认领与 120s 多卡预留自动续期。 |
+| **⚡ Public API（`v1beta`）反风控抢卡引擎** | 直连官方 `colaboratory.googleapis.com/v1beta/runtimes` 多账号多阶梯并行抢占（`G4 96G > H100 > A100 80G > 40G > L4 > T4`），支持 `200s` LRO `:wait` 轮询、脱离式 LRO 孤儿清道夫与崩溃安全 `pendingOperations`、快拒软风控退避、`waitSec` 长轮询 + `autoClaim` 与 120s 多卡预留自动续期。 |
 | **🖥️ 原生数据面执行 & Drive** | 直连 Jupyter WebSocket/HTTP（`colab_exec`、`colab_exec_logs`、`colab_files`、`colab_kernel`）与零 Token `colab-run.mjs` CLI；支持原生 `/content/drive` 挂载（`colab_mount_drive`、账号级开卡静默自动挂载与 `login_hint` 防串号）。 |
 | **🤗 零泄漏模型凭据库** | 独立 **`🤗 模型凭据`** 页面将多份命名 HF Token 隔离存于 `hub-secrets.json`（`0600`），支持 `whoami-v2` 校验、`hf_transfer`、远端静默注入与全链路脱敏。 |
 | **🛡️ 常驻保活、防空烧与静默刷新** | 脱离主进程的 `colab-run keepalive --daemon` 在关闭 IDE/重启 MCP 后继续维持 TFE 心跳与 `proxyToken` 续期；配合空闲守卫伴生内核心跳（`paused_idle` 5 分钟退避）、幽灵卡监测、持久化静音（Snooze）与静默空闲出站优化（5 分钟 UI 空闲休眠、空池静默轮询、`localOnly` 本地叠加、5 分钟空闲 CCU 缓存与 6 小时更新缓存）。 |
@@ -105,7 +107,7 @@
 ## 架构设计
 
 <p align="center">
-  <img src="./images/architecture-zh.png" width="100%" alt="Colab GPU v1.3.7 双可见性 MCP 架构图" />
+  <img src="./images/architecture-zh.png" width="100%" alt="Colab GPU v1.3.8 双可见性 MCP 架构图" />
 </p>
 
 **严格的双可见性权限隔离（`18` 个模型可见工具 vs. `33` 个仅面板可见工具）**：
@@ -132,7 +134,7 @@
 
 ### 方式 A：下载便携发布包（推荐 · 免 `npm install`）
 
-1. 前往 [**GitHub Releases**](https://github.com/Gruu6y/Colab-GPU/releases/latest) 下载 **`agy-colab-v1.3.7.zip`**（Windows）或 **`agy-colab-v1.3.7.tar.gz`**（macOS / Linux）。
+1. 前往 [**GitHub Releases**](https://github.com/Gruu6y/Colab-GPU/releases/latest) 下载 **`agy-colab-v1.3.8.zip`**（Windows）或 **`agy-colab-v1.3.8.tar.gz`**（macOS / Linux）。
 2. 解压后进入 `agy-colab/` 执行：
    ```bash
    node install-portable.mjs
@@ -201,7 +203,7 @@ node dist/colab-run.mjs ui
 
 内置 [`skills/colab-agent-workflow/SKILL.md`](../skills/colab-agent-workflow/SKILL.md) 规范，约束零浪费安全用卡：
 
-0. **前置版本对齐与存量工作流增量迭代（`#32`）**：直接从 `SKILL.md` 读取受 SSOT 锁定的已安装 `agy-colab` 版本（零服务端/`colab_status` 侵入，保持用户手动更新插件模型），对照项目工作区的 `# agy-colab-workflow: v1.3.7` 基线标记与版本能力演进矩阵，严格保留用户既有技术栈，先与用户确认再做最小增量工作流升级。
+0. **前置版本对齐与存量工作流增量迭代（`#32`）**：直接从 `SKILL.md` 读取受 SSOT 锁定的已安装 `agy-colab` 版本（零服务端/`colab_status` 侵入，保持用户手动更新插件模型），对照项目工作区的 `# agy-colab-workflow: v1.3.8` 基线标记与版本能力演进矩阵，严格保留用户既有技术栈，先与用户确认再做最小增量工作流升级。
 1. **查卡与直接认领**：调用 `colab_status` → 有匹配 `[READY]` 卡直接 `colab_claim_card`（单次可原子认领 `1..4` 张）。
 2. **确认后长轮询抢卡**：一次对话向用户确认规格、烧费与是否挂载 Drive → `colab_race_start`（`owner`、`userConfirmed: true`、`waitSec: 45`、`autoClaim: true`），严禁定时器/sleep 轮询。
 3. **登记任务并直连执行**：`colab_task_create` 上报正数 ETA → 通过 `colab_exec` / `colab_files` / `colab_mount_drive` 或零 Token `dist/colab-run.mjs`（`exec`、`logs --follow --task-id`、`upload --tar`、`hf-pull`、`drive-mount`、`keepalive`）驱动计算。
@@ -214,8 +216,8 @@ node dist/colab-run.mjs ui
 
 - **HuggingFace Token 和代理账密会泄露给大模型吗？**
   不会。HF Token 仅存于 `${PLUGIN_DATA}/hub-secrets.json`（`0600`），仅由 `app_hub_*` 前端工具管理；所有 MCP 与 CLI 输出均全量脱敏。
-- **需要自己去 Google Cloud Console 申请 OAuth 吗？**
-  不需要，内置桌面端 PKCE OAuth 开箱即用（也支持通过 `AGY_COLAB_OAUTH_CLIENT_ID` / `_SECRET` 环境变量覆盖）。
+- **需要安装 `gcloud` 或自己去 Google Cloud Console 申请 OAuth 吗？**
+  不需要，内置桌面端 PKCE OAuth 开箱即用（也支持 `AGY_COLAB_OAUTH_CLIENT_ID` / `_SECRET` 环境变量覆盖）；`v1.3.8` 还支持零 `gcloud` 自动发现/创建免费 GCP 配额项目（`Default Gemini Project` / `agy-colab-api-*`）并自动启用 `colaboratory.googleapis.com`，绝不触碰自定义或付费项目。
 - **更新或重载插件会丢失已有账号、卡位或任务吗？**
   不会，所有运行数据隔离保存在 `${PLUGIN_DATA}` 中，升级仅更新插件代码目录。
 - **关闭 Antigravity 或重启 MCP 后，保活会断吗？**

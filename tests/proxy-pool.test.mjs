@@ -712,3 +712,64 @@ test('ProxyPoolManager per_account affinity guarantees collision-free 1-IP-per-a
   const picks5 = fiveAccounts.map((id) => scaleMgr.selectNode(cfg5, { accountId: id }).node.id);
   assert.equal(new Set(picks5).size, 5, `Expanding pool to 5 nodes must restore 5 unique IPs, got ${JSON.stringify(picks5)}`);
 });
+
+test('PROXY_PROBE_TARGETS keeps [0]/[1] indices intact and appends Colab Public API (v1beta) at [2] with 401/403 reachability', async () => {
+  const { PROXY_PROBE_TARGETS, ProxyPoolManager } = poolMod;
+  const { testProxyConnectivity } = httpMod;
+
+  assert.equal(PROXY_PROBE_TARGETS.length, 3);
+  assert.equal(PROXY_PROBE_TARGETS[0].url, 'https://www.googleapis.com/oauth2/v3/certs');
+  assert.equal(PROXY_PROBE_TARGETS[1].url, 'https://colab.research.google.com/tun/m/ccu-info?authuser=0');
+  assert.equal(PROXY_PROBE_TARGETS[2].name, 'Colab Public API (v1beta)');
+  assert.equal(PROXY_PROBE_TARGETS[2].url, 'https://colaboratory.googleapis.com/v1beta/runtimes');
+
+  const { factory } = createFakeAgentFactory();
+  const seenUrls = [];
+  let v1betaStatus = 401;
+  const fakeFetch = async (url) => {
+    const s = String(url);
+    seenUrls.push(s);
+    const parsed = new URL(s);
+    if (parsed.hostname === 'www.googleapis.com' && parsed.pathname.startsWith('/oauth2/')) {
+      return makeFakeResponse(200, '{}');
+    }
+    if (parsed.hostname === 'colab.research.google.com') {
+      return makeFakeResponse(401, 'unauthorized');
+    }
+    if (parsed.hostname === 'colaboratory.googleapis.com' && parsed.pathname === '/v1beta/runtimes') {
+      return makeFakeResponse(v1betaStatus, v1betaStatus >= 500 ? 'service unavailable' : 'unauthenticated');
+    }
+    return makeFakeResponse(200, 'ok');
+  };
+
+  // HTTP 401 on colaboratory.googleapis.com/v1beta/runtimes counts as reachable TLS + routing
+  v1betaStatus = 401;
+  const report401 = await testProxyConnectivity(
+    { proxyEnabled: false, proxyUrl: '' },
+    { timeoutMs: 2000, fetchFn: fakeFetch }
+  );
+  assert.equal(report401.overallOk, true);
+  assert.equal(report401.probes.length, 3);
+  assert.equal(report401.probes[2].name, 'Colab Public API (v1beta)');
+  assert.equal(report401.probes[2].status, 401);
+  assert.equal(report401.probes[2].ok, true);
+
+  // HTTP 403 on colaboratory.googleapis.com/v1beta/runtimes also counts as reachable
+  v1betaStatus = 403;
+  const report403 = await testProxyConnectivity(
+    { proxyEnabled: false, proxyUrl: '' },
+    { timeoutMs: 2000, fetchFn: fakeFetch }
+  );
+  assert.equal(report403.overallOk, true);
+  assert.equal(report403.probes[2].status, 403);
+  assert.equal(report403.probes[2].ok, true);
+
+  // HTTP 503 on colaboratory.googleapis.com/v1beta/runtimes marks the 3rd probe unhealthy
+  v1betaStatus = 503;
+  const mgr = new ProxyPoolManager({ agentFactory: factory, fetchFn: fakeFetch });
+  const nodeProbe503 = await mgr.probeProxyNode('http://127.0.0.1:9398', 2000);
+  assert.equal(nodeProbe503.ok, false);
+  assert.equal(nodeProbe503.oauthStatus, 200);
+  assert.equal(nodeProbe503.colabStatus, 401);
+  assert.ok(seenUrls.some((u) => u === 'https://colaboratory.googleapis.com/v1beta/runtimes'));
+});

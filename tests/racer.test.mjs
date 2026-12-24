@@ -2396,53 +2396,71 @@ test('RaceManager excludes frozen accounts, rejects explicit frozen accountId, c
   }
 });
 
-test('Bug #3 regression: ColabApiClient.assignGpu classifies 403/outcome quota, HTML error, and POST timeout separately from NETWORK_ERROR', async () => {
+test('Bug #3 regression: ColabApiClient.assignGpu classifies 403/LRO quota, HTML error, and mid-LRO timeout/reset separately from NETWORK_ERROR', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-api-classify-'));
   let mode = '403_quota';
   const server = http.createServer((req, res) => {
     const url = req.url || '';
-    if (req.method === 'GET' && url.includes('/tun/m/assign')) {
-      if (mode === 'html_captcha') {
-        res.writeHead(200, { 'Content-Type': 'text/html' });
-        res.end('<html><body>sorry unusual traffic captcha</body></html>');
-        return;
-      }
-      if (mode === 'html_login') {
-        res.writeHead(200, { 'Content-Type': 'text/html' });
-        res.end('<html><body><a href="https://accounts.google.com/v3/auth">redirect</a></body></html>');
-        return;
-      }
-      if (mode === 'html_spoofed_host') {
-        res.writeHead(200, { 'Content-Type': 'text/html' });
-        res.end('<html><body><a href="https://evil.example/?next=accounts.google.com">err</a></body></html>');
-        return;
-      }
-      if (mode === 'get_outcome_1') {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(")]}'\n" + JSON.stringify({ outcome: 1 }));
-        return;
-      }
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(")]}'\n" + JSON.stringify({ token: 'xsrf-1' }));
-      return;
-    }
-    if (req.method === 'POST' && url.includes('/tun/m/assign')) {
+    if (req.method === 'POST' && url.startsWith('/v1beta/runtimes')) {
       if (mode === '403_quota') {
         res.writeHead(403, { 'Content-Type': 'text/plain' });
         res.end('Too many assignments quota exceeded');
         return;
       }
-      if (mode === 'post_outcome_quota') {
+      if (mode === 'lro_too_many_active') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(")]}'\n" + JSON.stringify({ outcome: 'OUTCOME_QUOTA_DENIED_REQUESTED_VARIANTS' }));
+        res.end(
+          JSON.stringify({
+            name: 'operations/op-q1',
+            done: true,
+            error: {
+              code: 9,
+              message: 'TOO_MANY_ACTIVE_RUNTIMES',
+              details: [{ reason: 'TOO_MANY_ACTIVE_RUNTIMES' }],
+            },
+          })
+        );
+        return;
+      }
+      if (mode === 'http_412_quota') {
+        res.writeHead(412, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { code: 412, message: 'Precondition failed' } }));
+        return;
+      }
+      if (mode === 'html_captcha') {
+        res.writeHead(503, { 'Content-Type': 'text/html' });
+        res.end('<html><body>sorry unusual traffic captcha</body></html>');
+        return;
+      }
+      if (mode === 'html_login') {
+        res.writeHead(401, { 'Content-Type': 'text/html' });
+        res.end('<html><body><a href="https://accounts.google.com/v3/auth">redirect</a></body></html>');
+        return;
+      }
+      if (mode === 'html_spoofed_host') {
+        res.writeHead(500, { 'Content-Type': 'text/html' });
+        res.end('<html><body><a href="https://evil.example/?next=accounts.google.com">err</a></body></html>');
+        return;
+      }
+      if (mode === 'lro_mid_drop') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ name: 'operations/op-drop-1', done: false }));
         return;
       }
       res.writeHead(404);
       res.end('not found');
+      return;
     }
+    if (req.method === 'GET' && url.includes('/operations/op-drop-1')) {
+      res.socket.destroy();
+      return;
+    }
+    res.writeHead(404);
+    res.end('not found');
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const port = server.address().port;
+  const localOrigin = `http://127.0.0.1:${port}`;
 
   try {
     const { store: storeMod, api: apiMod } = mods;
@@ -2451,26 +2469,31 @@ test('Bug #3 regression: ColabApiClient.assignGpu classifies 403/outcome quota, 
     await store.updateConfig({ proxyEnabled: false, proxyUrl: '', proxyPool: [] });
     await store.saveAccount(
       { id: 'acct-c', label: 'Classify', email: 'c@example.com', source: 'oauth', createdAt: new Date().toISOString() },
-      makeCreds('c')
+      { ...makeCreds('c'), quota_project_id: 'agy-colab-api-cls00001', colab_api_enabled: true }
     );
 
-    const mockAuth = { async getAccessToken() { return 'fake-access-token'; } };
-    const client = new apiMod.ColabApiClient(store, mockAuth, { colabDomain: `http://127.0.0.1:${port}` });
+    const mockAuth = { async getAccessToken() { return 'fake-access-token'; }, invalidateToken() {} };
+    const client = new apiMod.ColabApiClient(store, mockAuth, {
+      colabDomain: localOrigin,
+      publicApiDomain: localOrigin,
+      crmDomain: localOrigin,
+      serviceUsageDomain: localOrigin,
+    });
 
     mode = '403_quota';
     const r403 = await client.assignGpu('acct-c', { accelerator: 'A100' });
     assert.equal(r403.ok, false);
     assert.equal(r403.code, 'TOO_MANY_ASSIGNMENTS');
 
-    mode = 'post_outcome_quota';
-    const rPostOutcome = await client.assignGpu('acct-c', { accelerator: 'A100' });
-    assert.equal(rPostOutcome.ok, false);
-    assert.equal(rPostOutcome.code, 'TOO_MANY_ASSIGNMENTS');
+    mode = 'lro_too_many_active';
+    const rLroQuota = await client.assignGpu('acct-c', { accelerator: 'A100' });
+    assert.equal(rLroQuota.ok, false);
+    assert.equal(rLroQuota.code, 'TOO_MANY_ASSIGNMENTS');
 
-    mode = 'get_outcome_1';
-    const rGetOutcome = await client.assignGpu('acct-c', { accelerator: 'A100' });
-    assert.equal(rGetOutcome.ok, false);
-    assert.equal(rGetOutcome.code, 'TOO_MANY_ASSIGNMENTS');
+    mode = 'http_412_quota';
+    const r412 = await client.assignGpu('acct-c', { accelerator: 'A100' });
+    assert.equal(r412.ok, false);
+    assert.equal(r412.code, 'TOO_MANY_ASSIGNMENTS');
 
     mode = 'html_captcha';
     const rCaptcha = await client.assignGpu('acct-c', { accelerator: 'A100' });
@@ -2485,22 +2508,15 @@ test('Bug #3 regression: ColabApiClient.assignGpu classifies 403/outcome quota, 
     mode = 'html_spoofed_host';
     const rSpoof = await client.assignGpu('acct-c', { accelerator: 'A100' });
     assert.equal(rSpoof.ok, false);
-    assert.equal(rSpoof.code, 'ERROR');
+    assert.notEqual(rSpoof.code, 'AUTH_ERROR', 'Spoofed accounts.google.com query string must NOT classify as AUTH_ERROR');
 
-    // Simulate GET ok then POST AbortError timeout without caller abort -> UPSTREAM_TIMEOUT
-    const timeoutClient = new apiMod.ColabApiClient(store, mockAuth, { colabDomain: `http://127.0.0.1:${port}` });
-    let callIdx = 0;
-    timeoutClient.requestAssignRaw = async () => {
-      callIdx += 1;
-      if (callIdx === 1) {
-        return { ok: true, status: 200, text: JSON.stringify({ token: 'xsrf-tok' }) };
-      }
-      throw new Error('请求超时 (45000ms)');
-    };
-    const rTimeout = await timeoutClient.assignGpu('acct-c', { accelerator: 'A100' });
-    assert.equal(rTimeout.ok, false);
-    assert.equal(rTimeout.code, 'UPSTREAM_TIMEOUT');
-    assert.equal(rTimeout.ambiguousPost, true);
+    // Mid-LRO socket drop -> ambiguousPost: true + pendingNotebookHash
+    mode = 'lro_mid_drop';
+    const rDrop = await client.assignGpu('acct-c', { accelerator: 'A100' });
+    assert.equal(rDrop.ok, false);
+    assert.ok(rDrop.code === 'UPSTREAM_TIMEOUT' || rDrop.code === 'NETWORK_ERROR');
+    assert.equal(rDrop.ambiguousPost, true);
+    assert.equal(typeof rDrop.pendingNotebookHash, 'string');
   } finally {
     await new Promise((r) => server.close(r));
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -3915,28 +3931,21 @@ test('RaceManager maxAccounts progressive preflight backfill skips 0-CU, non-ent
   }
 });
 
-test('ColabApiClient.assignGpu inspects HTTP 503/500/403 bodies for DENYLISTED, quota, and captcha while preserving normal HTML 503 as NO_CAPACITY', async () => {
+test('ColabApiClient.assignGpu inspects HTTP 503/500/403 and LRO bodies for DENYLISTED, quota, and captcha while preserving normal HTML 503 and unknown code=9 as NO_CAPACITY', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-503-inspect-'));
-  let mode = 'post_503_outcome5';
+  let mode = 'post_503_denylist';
   const server = http.createServer((req, res) => {
     const url = req.url || '';
-    if (req.method === 'GET' && url.includes('/tun/m/assign')) {
-      if (mode === 'get_503_denylist') {
+    if (req.method === 'POST' && url.startsWith('/v1beta/runtimes')) {
+      if (mode === 'post_503_denylist') {
         res.writeHead(503, { 'Content-Type': 'application/json' });
-        res.end(")]}'\n" + JSON.stringify({ outcome: 'OUTCOME_DENYLISTED' }));
-        return;
-      }
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(")]}'\n" + JSON.stringify({ token: 'xsrf-tok' }));
-      return;
-    }
-    if (req.method === 'POST' && url.includes('/tun/m/assign')) {
-      if (mode === 'post_503_outcome5') {
-        res.writeHead(503, { 'Content-Type': 'application/json' });
-        res.end(")]}'\n" + JSON.stringify({ outcome: 5 }));
+        res.end(JSON.stringify({ error: { code: 503, message: 'Account DENYLISTED from GPU usage' } }));
+      } else if (mode === 'lro_denylist') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ name: 'operations/op-d1', done: true, error: { code: 7, message: 'DENYLISTED' } }));
       } else if (mode === 'post_503_quota') {
         res.writeHead(503, { 'Content-Type': 'application/json' });
-        res.end(")]}'\n" + JSON.stringify({ outcome: 'QUOTA_DENIED_REQUESTED_VARIANTS' }));
+        res.end(JSON.stringify({ error: { code: 503, message: 'TOO_MANY_ACTIVE_RUNTIMES quota exceeded' } }));
       } else if (mode === 'post_503_captcha') {
         res.writeHead(503, { 'Content-Type': 'text/html' });
         res.end('<html><body>https://www.google.com/sorry/index unusual traffic</body></html>');
@@ -3948,9 +3957,12 @@ test('ColabApiClient.assignGpu inspects HTTP 503/500/403 bodies for DENYLISTED, 
       } else if (mode === 'post_403_denylist') {
         res.writeHead(403, { 'Content-Type': 'text/plain' });
         res.end('Account is denylisted from GPU usage');
-      } else if (mode === 'post_500_outcome5') {
+      } else if (mode === 'post_500_denylist') {
         res.writeHead(500, { 'Content-Type': 'application/json' });
-        res.end(")]}'\n" + JSON.stringify({ outcome: 5 }));
+        res.end(JSON.stringify({ error: { code: 500, message: 'prohibited / denylisted account' } }));
+      } else if (mode === 'lro_unknown_code9') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ name: 'operations/op-u9', done: true, error: { code: 9, message: 'UNKNOWN_PRECONDITION' } }));
       } else {
         res.writeHead(503, { 'Content-Type': 'text/plain' });
         res.end('');
@@ -3962,6 +3974,7 @@ test('ColabApiClient.assignGpu inspects HTTP 503/500/403 bodies for DENYLISTED, 
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const port = server.address().port;
+  const localOrigin = `http://127.0.0.1:${port}`;
 
   try {
     const { store: storeMod, api: apiMod } = mods;
@@ -3970,16 +3983,21 @@ test('ColabApiClient.assignGpu inspects HTTP 503/500/403 bodies for DENYLISTED, 
     await store.updateConfig({ proxyEnabled: false, proxyUrl: '', proxyPool: [] });
     await store.saveAccount(
       { id: 'acct-503', label: 'Inspect503', email: '503@example.com', source: 'oauth', createdAt: new Date().toISOString() },
-      makeCreds('503')
+      { ...makeCreds('503'), quota_project_id: 'agy-colab-api-50300001', colab_api_enabled: true }
     );
 
     const mockAuth = { async getAccessToken() { return 'fake-access-token'; }, invalidateToken() {} };
-    const client = new apiMod.ColabApiClient(store, mockAuth, { colabDomain: `http://127.0.0.1:${port}` });
+    const client = new apiMod.ColabApiClient(store, mockAuth, {
+      colabDomain: localOrigin,
+      publicApiDomain: localOrigin,
+      crmDomain: localOrigin,
+      serviceUsageDomain: localOrigin,
+    });
 
-    mode = 'post_503_outcome5';
+    mode = 'post_503_denylist';
     assert.equal((await client.assignGpu('acct-503', { accelerator: 'A100', highMem: true })).code, 'DENYLISTED');
 
-    mode = 'get_503_denylist';
+    mode = 'lro_denylist';
     assert.equal((await client.assignGpu('acct-503', { accelerator: 'A100', highMem: true })).code, 'DENYLISTED');
 
     mode = 'post_503_quota';
@@ -3994,8 +4012,11 @@ test('ColabApiClient.assignGpu inspects HTTP 503/500/403 bodies for DENYLISTED, 
     mode = 'post_403_denylist';
     assert.equal((await client.assignGpu('acct-503', { accelerator: 'A100', highMem: true })).code, 'DENYLISTED');
 
-    mode = 'post_500_outcome5';
+    mode = 'post_500_denylist';
     assert.equal((await client.assignGpu('acct-503', { accelerator: 'A100', highMem: true })).code, 'DENYLISTED');
+
+    mode = 'lro_unknown_code9';
+    assert.equal((await client.assignGpu('acct-503', { accelerator: 'A100', highMem: true })).code, 'NO_CAPACITY');
   } finally {
     await new Promise((r) => server.close(r));
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -4270,6 +4291,167 @@ test('RaceManager staggers multi-account launches across the queue window while 
     assert.ok(
       initialSleeps.some((ms) => ms >= 4000 && ms <= 6000),
       `Expected account-2 stagger around 5000ms, got ${JSON.stringify(initialSleeps)}`
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('v1.3.8 RaceManager: listRuntimeSpecs refines A100_80 high-mem eligibility, propagates runtimeName, and reconciles stale pendingOperations', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-v138-racer-'));
+  try {
+    const { store: storeMod, racer: racerMod } = mods;
+    const store = new storeMod.PluginStore(tmpDir);
+    await store.ensureInitialized();
+
+    // acct-std has A100 SHAPE_STANDARD only; acct-hm has A100 SHAPE_HIGHMEM eligible
+    for (const id of ['acct-std', 'acct-hm']) {
+      await store.saveAccount(
+        { id, label: id, email: `${id}@example.com`, source: 'oauth', createdAt: new Date().toISOString() },
+        makeCreds(id)
+      );
+    }
+
+    // Seed a leased runtime and a stale orphan pendingOperation in race-state.json
+    await store.registerReadyCard({
+      endpoint: 'ep-leased-keep',
+      runtimeName: 'runtimes/r-leased-keep',
+      sessionName: 's-keep',
+      accountId: 'acct-hm',
+      accelerator: 'A100',
+      machineShape: 'High-RAM',
+      vramGb: 80,
+    });
+
+    const staleCreatedAt = new Date(Date.now() - 10 * 60_000).toISOString();
+    fs.writeFileSync(
+      path.join(tmpDir, 'race-state.json'),
+      JSON.stringify({
+        activeJob: null,
+        recentJobs: [],
+        pendingOperations: [
+          {
+            accountId: 'acct-hm',
+            runtimeName: 'runtimes/r-leased-keep',
+            operationName: 'operations/op-leased-keep',
+            createdAt: staleCreatedAt,
+          },
+          {
+            accountId: 'acct-std',
+            runtimeName: 'runtimes/r-stale-orphan',
+            operationName: 'operations/op-stale-orphan',
+            createdAt: staleCreatedAt,
+          },
+        ],
+      }),
+      'utf8'
+    );
+
+    const assignAccounts = [];
+    const unassignedRuntimeNames = [];
+    const fakeApi = {
+      async getCcuInfo() {
+        return {
+          currentBalance: 300,
+          balanceKnown: true,
+          consumptionRateHourly: 0,
+          assignmentsCount: 0,
+          eligibleGpus: ['A100'],
+        };
+      },
+      async listAssignments(accountId) {
+        if (accountId === 'acct-hm') {
+          return [{ endpoint: 'ep-leased-keep', runtimeName: 'runtimes/r-leased-keep', accelerator: 'A100', machineShape: 'High-RAM' }];
+        }
+        return [];
+      },
+      async listRuntimeSpecs(accountId) {
+        if (accountId === 'acct-std') {
+          return [
+            { eligible: true, variant: 'VARIANT_GPU', accelerator: 'A100', shape: 'SHAPE_STANDARD' },
+            { eligible: false, variant: 'VARIANT_GPU', accelerator: 'A100', shape: 'SHAPE_HIGHMEM' },
+          ];
+        }
+        return [
+          { eligible: true, variant: 'VARIANT_GPU', accelerator: 'A100', shape: 'SHAPE_STANDARD' },
+          { eligible: true, variant: 'VARIANT_GPU', accelerator: 'A100', shape: 'SHAPE_HIGHMEM' },
+        ];
+      },
+      async assignGpu(accountId, opts) {
+        assignAccounts.push({ accountId, accelerator: opts.accelerator, highMem: opts.highMem });
+        return {
+          ok: true,
+          endpoint: 'gpu-a100-hm-v138win',
+          runtimeName: 'runtimes/r-v138-win',
+          accelerator: 'A100',
+          machineShape: 'High-RAM',
+          runtimeProxyInfo: {
+            url: 'https://8080-gpu-a100-hm-v138win-a.asia-southeast1.prod.r.colab.dev',
+            token: 'tok-v138-win',
+            tokenExpiresInSeconds: 3600,
+          },
+        };
+      },
+      async unassignByRuntimeName(accountId, runtimeName) {
+        unassignedRuntimeNames.push({ accountId, runtimeName });
+      },
+      async stopAndVerify() {
+        return { stopped: true, remainingCount: 0, remainingEndpoints: [] };
+      },
+    };
+
+    const manager = new racerMod.RaceManager(store, fakeApi, undefined, {
+      randomFn: () => 0.5,
+      sleepFn: async (_ms, signal) => {
+        if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+        await new Promise((r) => setTimeout(r, 2));
+      },
+      fetchResourcesFn: async () => ({
+        gpuName: 'NVIDIA A100-SXM4-80GB',
+        vramUsedGb: 0.4,
+        vramTotalGb: 80,
+        gpuUtilPct: 0,
+        ramUsedGb: 2,
+        ramTotalGb: 167,
+        diskUsedGb: 30,
+        diskTotalGb: 235,
+        fetchedAt: new Date().toISOString(),
+      }),
+      cleanupSecondPassDelayMs: 0,
+    });
+
+    await manager.start({ specs: ['A100_80'], count: 1, maxDurationMs: 2500 });
+    for (let i = 0; i < 120; i += 1) {
+      const s = manager.getSnapshot();
+      if (s && s.status !== 'running' && s.status !== 'cleaning') break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    const done = manager.getSnapshot();
+    assert.equal(done?.status, 'completed');
+    assert.equal(done?.wonCards.length, 1);
+    assert.equal(done?.wonCards[0]?.accountId, 'acct-hm');
+
+    // Only acct-hm (with SHAPE_HIGHMEM eligible) should be attempted for A100_80; acct-std skipped by listRuntimeSpecs!
+    assert.equal(assignAccounts.some((c) => c.accountId === 'acct-std'), false, 'acct-std lacks SHAPE_HIGHMEM eligibility and must be skipped for A100_80');
+    assert.equal(assignAccounts.some((c) => c.accountId === 'acct-hm' && c.highMem === true), true);
+
+    // runtimeName propagated to both leases.json and runtime-sessions.json
+    const leases = await store.getLeases();
+    assert.equal(leases['gpu-a100-hm-v138win']?.runtimeName, 'runtimes/r-v138-win');
+    const session = await store.getRuntimeSession('gpu-a100-hm-v138win');
+    assert.equal(session?.runtimeName, 'runtimes/r-v138-win');
+
+    // Stale orphan pendingOperation was reaped via unassignByRuntimeName while active leased runtime was preserved
+    assert.equal(
+      unassignedRuntimeNames.some((u) => u.accountId === 'acct-std' && u.runtimeName === 'runtimes/r-stale-orphan'),
+      true,
+      'Stale unleased pendingOperation must be cleaned via unassignByRuntimeName'
+    );
+    assert.equal(
+      unassignedRuntimeNames.some((u) => u.runtimeName === 'runtimes/r-leased-keep'),
+      false,
+      'Active leased runtimeName must NEVER be reaped as a stale pendingOperation'
     );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

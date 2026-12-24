@@ -1270,6 +1270,8 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
                   const isConfirmingDelete = confirmDeleteId === acct.id;
                   const isForceDelete = forceDeletePrompt?.accountId === acct.id;
                   const isForceFreeze = forceFreezePrompt?.accountId === acct.id;
+                  const displayTier = acct.tierTag || acct.detectedTier;
+                  const isAutoDetectedTier = !acct.tierTag && Boolean(acct.detectedTier);
 
                   return (
                     <div key={acct.id} className={`acct-card acct-manage-card ${isFrozen ? 'frozen' : ''}`}>
@@ -1277,7 +1279,21 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
                         <div className="acct-main" style={{ flex: 1 }}>
                           <div className="acct-name-row" style={{ flexWrap: 'wrap' }}>
                             <strong>{acct.label}</strong>
-                            {acct.tierTag && <span className="badge race">{acct.tierTag}</span>}
+                            {displayTier && (
+                              <span
+                                className={displayTier === 'Free' ? 'badge' : 'badge race'}
+                                title={
+                                  isAutoDetectedTier
+                                    ? pick(
+                                        '由 Colab Public API 自动检测的订阅等级',
+                                        'Subscription tier auto-detected via Colab Public API'
+                                      )
+                                    : undefined
+                                }
+                              >
+                                {displayTier}
+                              </span>
+                            )}
                             {isFrozen ? (
                               <span
                                 className="badge frozen"

@@ -262,8 +262,19 @@ export function extractRegionFromProxyUrl(url: string): string {
 }
 
 export function formatShapeLabel(shape: string | number | undefined): 'High-RAM' | 'Standard' {
-  if (shape === 1 || shape === '1' || shape === 'HIGH_RAM' || shape === 'High-RAM') {
+  if (shape === 1) {
     return 'High-RAM';
+  }
+  if (typeof shape === 'string') {
+    const normalized = shape.trim().toUpperCase();
+    if (
+      normalized === '1' ||
+      normalized === 'HIGH_RAM' ||
+      normalized === 'HIGH-RAM' ||
+      normalized === 'SHAPE_HIGHMEM'
+    ) {
+      return 'High-RAM';
+    }
   }
   return 'Standard';
 }

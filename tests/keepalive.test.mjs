@@ -155,8 +155,12 @@ test('ColabApiClient.sendKeepAlive sends TFE headers, retries 401 once, handles 
     },
   };
 
+  const localOrigin = `http://127.0.0.1:${port}`;
   const api = new apiMod.ColabApiClient(store, fakeAuth, {
-    colabDomain: `http://127.0.0.1:${port}`,
+    colabDomain: localOrigin,
+    publicApiDomain: localOrigin,
+    crmDomain: localOrigin,
+    serviceUsageDomain: localOrigin,
   });
 
   // 1. Happy path checks exact path, query, headers
@@ -194,6 +198,150 @@ test('ColabApiClient.sendKeepAlive sends TFE headers, retries 401 once, handles 
   assert.equal(errRes.ok, false);
   assert.equal(errRes.status, 500);
   assert.ok(!errRes.error?.includes('topSecretPass'), 'Proxy password must be scrubbed from error');
+});
+
+test('ColabApiClient.sendKeepAlive anti-false-kill fallback verifies via GET /v1beta/{runtimeName} + /api/kernels on TFE 404/410/5xx and returns notFound only when v1beta also returns 404', async (t) => {
+  const { apiMod, storeMod } = await loadModules();
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-ka-v1beta-fallback-'));
+  t.after(() => fs.rmSync(tmpData, { recursive: true, force: true }));
+
+  const store = new storeMod.PluginStore(tmpData);
+  await store.ensureInitialized();
+  await store.updateConfig({ proxyEnabled: false });
+  await store.saveAccount(
+    {
+      id: 'acct-ka-fb',
+      label: 'KA Fallback',
+      email: 'ka-fb@example.com',
+      source: 'oauth',
+      createdAt: new Date().toISOString(),
+    },
+    {
+      type: 'authorized_user',
+      client_id: 'cid',
+      client_secret: 'csec',
+      refresh_token: 'rt-ka-fb',
+      quota_project_id: 'agy-colab-api-kafb0001',
+      colab_api_enabled: true,
+    }
+  );
+  await store.upsertRuntimeSession('gpu-a100-hm-alive1', {
+    accountId: 'acct-ka-fb',
+    runtimeName: 'runtimes/r-alive-001',
+    proxyUrl: 'http://127.0.0.1:1',
+    proxyToken: 'old-tok',
+  });
+  await store.upsertRuntimeSession('gpu-a100-hm-dead2', {
+    accountId: 'acct-ka-fb',
+    runtimeName: 'runtimes/r-dead-002',
+    proxyUrl: 'http://127.0.0.1:1',
+    proxyToken: 'old-tok',
+  });
+
+  const kernelReqs = [];
+  const runtimeProxyServer = http.createServer((req, res) => {
+    kernelReqs.push({ method: req.method, url: req.url, headers: { ...req.headers } });
+    if (req.url === '/api/kernels') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([{ id: 'k-1', name: 'python3', execution_state: 'idle' }]));
+      return;
+    }
+    res.writeHead(404);
+    res.end('not found');
+  });
+  await new Promise((resolve) => runtimeProxyServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => runtimeProxyServer.close());
+  const runtimeProxyUrl = `http://127.0.0.1:${runtimeProxyServer.address().port}`;
+
+  let tfeStatus = 404;
+  const tfeReqs = [];
+  const colabServer = http.createServer((req, res) => {
+    tfeReqs.push({ method: req.method, url: req.url });
+    if (req.url?.includes('/keep-alive/')) {
+      res.writeHead(tfeStatus, { 'Content-Type': 'text/plain' });
+      res.end(`TFE status ${tfeStatus}`);
+      return;
+    }
+    res.writeHead(404);
+    res.end('not found');
+  });
+  await new Promise((resolve) => colabServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => colabServer.close());
+
+  const pubReqs = [];
+  const pubServer = http.createServer((req, res) => {
+    pubReqs.push({ method: req.method, url: req.url, headers: { ...req.headers } });
+    if (req.method === 'GET' && req.url === '/v1beta/runtimes/r-alive-001') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          name: 'runtimes/r-alive-001',
+          state: 'RUNNING',
+          runtimeSpec: { variant: 'VARIANT_GPU', accelerator: 'A100', shape: 'SHAPE_HIGHMEM' },
+          connectionInfo: {
+            endpoint: 'gpu-a100-hm-alive1',
+            url: runtimeProxyUrl,
+            token: 'fresh-v1beta-proxy-tok',
+            expireTime: new Date(Date.now() + 3600_000).toISOString(),
+          },
+        })
+      );
+      return;
+    }
+    if (req.method === 'GET' && req.url === '/v1beta/runtimes/r-dead-002') {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: { code: 404, status: 'NOT_FOUND', message: 'Runtime not found' } }));
+      return;
+    }
+    res.writeHead(404);
+    res.end('not found');
+  });
+  await new Promise((resolve) => pubServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => pubServer.close());
+
+  const fakeAuth = {
+    async getAccessToken() {
+      return 'oauth-tok-kafb';
+    },
+    invalidateToken() {},
+  };
+
+  const api = new apiMod.ColabApiClient(store, fakeAuth, {
+    colabDomain: `http://127.0.0.1:${colabServer.address().port}`,
+    publicApiDomain: `http://127.0.0.1:${pubServer.address().port}`,
+    crmDomain: `http://127.0.0.1:${pubServer.address().port}`,
+    serviceUsageDomain: `http://127.0.0.1:${pubServer.address().port}`,
+  });
+
+  // 1. TFE returns 404, v1beta returns 200 -> pings /api/kernels with fresh proxy token and returns { ok: true }
+  tfeStatus = 404;
+  const alive404 = await api.sendKeepAlive('acct-ka-fb', 'gpu-a100-hm-alive1');
+  assert.equal(alive404.ok, true);
+  assert.equal(alive404.status, 200);
+  assert.equal(alive404.notFound, undefined);
+  assert.equal(pubReqs.length, 1);
+  assert.equal(pubReqs[0].url, '/v1beta/runtimes/r-alive-001');
+  assert.equal(pubReqs[0].headers['x-goog-user-project'], 'agy-colab-api-kafb0001');
+  assert.equal(kernelReqs.length, 1);
+  assert.equal(kernelReqs[0].url, '/api/kernels');
+  assert.equal(kernelReqs[0].headers['x-colab-runtime-proxy-token'], 'fresh-v1beta-proxy-tok');
+
+  // 2. TFE returns 410 or 503 while v1beta returns 200 -> also recovers via /api/kernels instead of failing
+  for (const transientStatus of [410, 503]) {
+    tfeStatus = transientStatus;
+    const recovered = await api.sendKeepAlive('acct-ka-fb', 'gpu-a100-hm-alive1');
+    assert.equal(recovered.ok, true, `TFE ${transientStatus} with live v1beta runtime must succeed`);
+    assert.equal(recovered.status, 200);
+  }
+  assert.equal(kernelReqs.length, 3);
+
+  // 3. Both TFE and GET /v1beta/{runtimeName} return 404 -> returns { ok: false, notFound: true } with 0 extra /api/kernels calls
+  tfeStatus = 404;
+  const deadRes = await api.sendKeepAlive('acct-ka-fb', 'gpu-a100-hm-dead2');
+  assert.equal(deadRes.ok, false);
+  assert.equal(deadRes.status, 404);
+  assert.equal(deadRes.notFound, true);
+  assert.equal(kernelReqs.length, 3, 'Dead runtime (v1beta 404) must NOT send /api/kernels ping');
 });
 
 test('KeepAliveManager auto-starts non-ghost runtimes, exempts ghost, handles backoff, 404 untrack, per-account prune, defaults, hydration, and stop', async (t) => {
@@ -1250,10 +1398,13 @@ test('KeepAliveDaemon loop runs sync/heartbeats, auto-exits when 0 active cards 
       client_id: 'cid',
       client_secret: 'csec',
       refresh_token: 'rt-daemon',
+      quota_project_id: 'agy-colab-api-daemon01',
+      colab_api_enabled: true,
     }
   );
   await store.registerReadyCard({
     endpoint: 'ep-daemon-1',
+    runtimeName: 'runtimes/r-daemon-1',
     sessionName: 's-d1',
     accountId: 'acct-d',
     accelerator: 'A100',
@@ -1271,20 +1422,25 @@ test('KeepAliveDaemon loop runs sync/heartbeats, auto-exits when 0 active cards 
       res.end('{}');
       return;
     }
-    if (req.url?.includes('/assignments')) {
+    if (req.url?.startsWith('/v1beta/runtimes')) {
       res.statusCode = 200;
       res.end(
         JSON.stringify({
-          assignments: remoteHasCards
+          runtimes: remoteHasCards
             ? [
                 {
-                  endpoint: 'ep-daemon-1',
-                  accelerator: 'A100',
-                  machineShape: 1,
-                  runtimeProxyInfo: {
+                  name: 'runtimes/r-daemon-1',
+                  state: 'RUNNING',
+                  runtimeSpec: {
+                    variant: 'VARIANT_GPU',
+                    accelerator: 'A100',
+                    shape: 'SHAPE_HIGHMEM',
+                  },
+                  connectionInfo: {
+                    endpoint: 'ep-daemon-1',
                     url: 'http://127.0.0.1:1',
                     token: 'ptok-daemon',
-                    tokenExpiresInSeconds: 3600,
+                    expireTime: new Date(Date.now() + 3600_000).toISOString(),
                   },
                 },
               ]
@@ -1305,7 +1461,12 @@ test('KeepAliveDaemon loop runs sync/heartbeats, auto-exits when 0 active cards 
     },
     invalidateToken() {},
   };
-  const api = new apiMod.ColabApiClient(store, fakeAuth, { colabDomain });
+  const api = new apiMod.ColabApiClient(store, fakeAuth, {
+    colabDomain,
+    publicApiDomain: colabDomain,
+    crmDomain: colabDomain,
+    serviceUsageDomain: colabDomain,
+  });
 
   // 1. Single sweep persists state cleanly
   const onceRes = await runKeepAliveOnce({ store, api });
