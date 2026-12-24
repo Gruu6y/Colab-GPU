@@ -16,6 +16,7 @@ import type {
   ProxyNodeConfig,
   ProxyPoolSnapshot,
   ProxyPoolStrategy,
+  ReloadServerResult,
   UpdateApplyResult,
   UpdateCheckResult,
 } from '../types';
@@ -618,6 +619,27 @@ class McpBridgeClient {
             : getCurrentLocale() === 'en'
               ? 'Backend server not yet reloaded (plugin updater unavailable). Toggle agy-colab off/on in Plugins Manager.'
               : '后端进程尚未重载（暂不支持内置一键更新），请在 Plugins Manager 重载 agy-colab 后重试'
+        );
+      }
+      throw err;
+    }
+  }
+
+  async reloadServer(force = false): Promise<ReloadServerResult> {
+    try {
+      return await this.callTool<ReloadServerResult>('app_reload_server', {
+        ...(force ? { force: true } : {}),
+      });
+    } catch (err) {
+      if (isUnknownToolError(err)) {
+        throw new Error(
+          this.isLoopbackConsole()
+            ? getCurrentLocale() === 'en'
+              ? 'Backend server does not support zero-restart hot-reload yet. Restart your MCP host session (Codex / DSH) and refresh this page.'
+              : '当前后端进程尚未启用无感热重载，请重启当前宿主（Codex / DSH）MCP 会话并刷新此页面后重试'
+            : getCurrentLocale() === 'en'
+              ? 'Running MCP server predates the zero-restart hot-swap supervisor. Toggle agy-colab off/on in Plugins Manager (or restart Antigravity once for workspace plugins) to activate hot-reload for future updates.'
+              : '当前运行的 MCP 进程尚未启用零重启热切换守护。全局插件请在 Plugins Manager 关闭再开启 agy-colab，工作区插件请最后重启一次 Antigravity 以激活后续无感热重载。'
         );
       }
       throw err;

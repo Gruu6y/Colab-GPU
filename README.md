@@ -111,12 +111,14 @@ Instead of leaving multi-hour Colab jobs running blind in a terminal—or burnin
   <img src="docs/images/architecture.png" width="100%" alt="Colab GPU v1.3.8 Dual-Visibility MCP Architecture" />
 </p>
 
-**Strict Dual-Visibility Boundary (`18` Agent Tools vs. `33` App-Only UI Tools)**:
+**Strict Dual-Visibility Boundary (`18` Agent Tools vs. `34` App-Only UI Tools)**:
 - **Model-Visible (`colab_*`, 18 tools)**: `colab_open_panel`, `colab_status`, `colab_discover_ready_cards`, `colab_claim_card`, `colab_refresh_card_token`, `colab_release_card`, `colab_race_start`, `colab_race_status`, `colab_race_stop`, `colab_task_create`, `colab_task_update`, `colab_task_list`, `colab_task_remove`, `colab_exec`, `colab_exec_logs`, `colab_files`, `colab_kernel`, `colab_mount_drive`.
-- **App-Only UI (`app_*`, 33 tools, `visibility: ['app']`)**: Hidden from LLM context via `visibility: ['app']` on MCP-App hosts and capability-negotiated pre-connect disabling on standard MCP hosts — covers OAuth, credential freeze/delete, proxy pool probes, balance batches, keep-alive toggles, Drive OAuth UI, `🤗 Model Hub` vault (`app_hub_*`), and SHA-256 verified self-updates (`app_check_update` / `app_apply_update`).
+- **App-Only UI (`app_*`, 34 tools, `visibility: ['app']`)**: Hidden from LLM context via `visibility: ['app']` on MCP-App hosts and capability-negotiated pre-connect disabling on standard MCP hosts — covers OAuth, credential freeze/delete, proxy pool probes, balance batches, keep-alive toggles, Drive OAuth UI, `🤗 Model Hub` vault (`app_hub_*`), SHA-256 verified self-updates (`app_check_update` / `app_apply_update`), and zero-restart worker hot-reload (`app_reload_server`).
 
 <details>
-<summary><strong>Technical Deep Dive (Public API v1beta, Concurrency, Daemon Keep-Alive, Idle-Quiet Refresh, Auto-ETA, Security)</strong></summary>
+<summary><strong>Technical Deep Dive (Public API v1beta, Zero-Restart Hot-Swap Supervisor, Concurrency, Daemon Keep-Alive, Idle-Quiet Refresh, Auto-ETA, Security)</strong></summary>
+
+- **Zero-Restart MCP Stdio Hot-Swap Supervisor (`stdio-supervisor.ts`, `app_reload_server`)**: Runs `dist/server.mjs` in a dual-role parent stdio proxy + child MCP worker architecture that caches the host `initialize` handshake for synthetic replay and emits `notifications/tools/list_changed` + `notifications/resources/list_changed` after swap. Both global (`~/.gemini/config/plugins/agy-colab`) and workspace (`.agents/plugins/agy-colab`) updates hot-swap the MCP worker in ~150ms without restarting Antigravity or dropping active GPUs, with in-flight request buffering and automatic crash recovery.
 
 - **Official Colab Public API (`v1beta/runtimes`) & Zero-`gcloud` Quota Bootstrap (`quota-project.ts`, `api.ts`)**: Discovers or creates a safe free GCP Quota Project via REST in strict priority order (`agy-colab-api-*` → `colab-cli-public-api-*` → `Default Gemini Project` + `gen-lang-client-*`, auto-creating `agy-colab-api-<8hex>` if none exist while strictly skipping custom/paid GCP projects and frozen accounts) with single-flight deduplication, `0600` credential persistence, and automatic `403 SERVICE_DISABLED` / `USER_PROJECT_DENIED` re-bootstrap retry. Enforces strict `x-goog-user-project` boundary isolation (attached only to `colaboratory.googleapis.com`, never sent to CRM/ServiceUsage, with zero `?authuser=0` leakage). Drives `POST /v1beta/runtimes` with `200s` LRO `:wait` polling (`40s` per wait), 30m-cached `/v1beta/runtimespecs` `(accelerator, shape)` eligibility & `/v1beta/subscription` tier detection, detached background LRO orphan reaping (`DELETE /v1beta/{runtimeName}?allowMissing=true` so `colab_race_stop` returns immediately) + crash-safe `pendingOperations` reconciliation, and cross-process dual-ID (`endpoint` + `runtimeName`) persistence across all 4 process types (MCP stdio server `dist/server.mjs`, `127.0.0.1` loopback Web Console, detached `keepalive --daemon`, and zero-token CLIs `colab-run.mjs` / `task-ping.mjs`).
 - **Cross-Process State Safety**: `leases`, `tasks`, `config`, `accounts`, `ledger`, `race-state`, `runtime-sessions`, `keepalive-state`, and `hub-secrets` serialize through domain-locked async mutexes + OS file locks (`src/server/state/file-lock.ts`), preserving dual-ID (`endpoint` + `runtimeName`) records across `leases.json` and `runtime-sessions.json` without clobbering `runtimeName` on subsequent kernel/HF/Drive updates.
@@ -143,7 +145,7 @@ Instead of leaving multi-hour Colab jobs running blind in a terminal—or burnin
    ```
 3. Enable **`Colab GPU` (`agy-colab`)** in Antigravity's **Plugins Manager** and ask `"Open the Colab GPU panel"`.
 
-> **One-Click Upgrades**: Upgrade anytime via **⚙ Settings → ⬆ Updates** in the panel, or run `node ~/.gemini/config/plugins/agy-colab/update-plugin.mjs` (SHA-256 verified, zero impact on `${PLUGIN_DATA}`).
+> **One-Click Upgrades (Zero-Restart Hot-Swap)**: Upgrade anytime via **⚙ Settings → ⬆ Updates** in the panel, or run `node ~/.gemini/config/plugins/agy-colab/update-plugin.mjs` (SHA-256 verified, zero impact on `${PLUGIN_DATA}`). Backed by the **Zero-Restart MCP Stdio Hot-Swap Supervisor** (`stdio-supervisor.ts`, `app_reload_server`), both global (`~/.gemini/config/plugins/agy-colab`) and workspace (`.agents/plugins/agy-colab`) updates hot-swap the MCP worker in ~150ms without restarting Antigravity or dropping active GPUs.
 
 ### Option B: Build from Source
 
@@ -160,7 +162,7 @@ Colab GPU uses a **single-source architecture**: `~/.gemini/config/plugins/agy-c
 
 - **Zero-impact Antigravity default**: Running `node scripts/install-plugin.mjs` or `node install-portable.mjs` without `--harness` installs **only** for Antigravity and never touches `~/.codex` or `~/.dsh`.
 - **Single-source upgrades**: Upgrading `~/.gemini/config/plugins/agy-colab` (via `update-plugin.mjs` or the UI updater) updates every registered harness at once with zero file duplication.
-- **Capability-Negotiated Zero Context Bloat**: During MCP `initialize`, standard MCP hosts automatically receive only the `18` `colab_*` agent tools while all `33` `app_*` UI tools stay disabled from `tools/list`, with zero impact on Antigravity's native `ui://` Sidecar.
+- **Capability-Negotiated Zero Context Bloat**: During MCP `initialize`, standard MCP hosts automatically receive only the `18` `colab_*` agent tools while all `34` `app_*` UI tools stay disabled from `tools/list`, with zero impact on Antigravity's native `ui://` Sidecar.
 - **Standalone Local Web Console**: In non-MCP-App hosts, `colab_open_panel` automatically opens an authenticated `127.0.0.1` Web Console; for headless/SSH setups, launch it with `node dist/colab-run.mjs ui` and local port forwarding.
 
 ```bash
@@ -250,14 +252,14 @@ Colab-GPU/
 ├── scripts/                              # install-plugin, update-plugin, check-version, package-release
 ├── src/
 │   ├── server/
-│   │   ├── index.ts                      # MCP stdio entry, capability bridge & ui:// resource host
+│   │   ├── index.ts / stdio-supervisor.ts # Dual-role MCP stdio hot-swap supervisor, capability bridge & ui:// host
 │   │   ├── colab/                        # auth, quota-project, api, racer, keepalive, keepalive-daemon, notifier, progress-signal, runtime, runtime-exec, hub
 │   │   ├── cli/                          # task-ping.ts & colab-run.ts (zero-token CLIs)
 │   │   ├── net/                          # http.ts & proxy-pool.ts
 │   │   ├── state/                        # file-lock, store, task-eta, balance-ledger, dashboard-cache, legacy-sync
 │   │   ├── ui/                           # loopback-server.ts & loopback-client.ts (127.0.0.1 web console)
 │   │   ├── updater/                      # SHA-256 verified GitHub Release updater
-│   │   └── tools/                        # agent-tools.ts (18 colab_*), app-tools.ts (33 app_*), dashboard.ts, adopt.ts
+│   │   └── tools/                        # agent-tools.ts (18 colab_*), app-tools.ts (34 app_*), dashboard.ts, adopt.ts
 │   └── ui/                               # React 19 single-file MCP App console
 └── tests/                                # 19 domain & architectural gate suites (node:test)
 ```

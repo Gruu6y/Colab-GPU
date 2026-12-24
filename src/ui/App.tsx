@@ -241,6 +241,8 @@ export const App: React.FC = () => {
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updateChecking, setUpdateChecking] = useState(false);
   const [updateApplying, setUpdateApplying] = useState(false);
+  const [updateReloading, setUpdateReloading] = useState(false);
+  const [hotReloadSucceededVersion, setHotReloadSucceededVersion] = useState<string | null>(null);
   const [documentHidden, setDocumentHidden] = useState<boolean>(
     () => typeof document !== 'undefined' && Boolean(document.hidden)
   );
@@ -257,9 +259,17 @@ export const App: React.FC = () => {
   reconnectingRef.current = reconnecting;
   const notifyTestingRef = useRef(notifyTesting);
   notifyTestingRef.current = notifyTesting;
+  const updateInfoRef = useRef(updateInfo);
+  updateInfoRef.current = updateInfo;
+  const updateReloadingRef = useRef(updateReloading);
+  updateReloadingRef.current = updateReloading;
+  const mountedRef = useRef(true);
   const updateCheckedOnBootRef = useRef(false);
   const toastTimer = useRef<number | null>(null);
   const keepAliveRefreshTimersRef = useRef<Set<number>>(new Set());
+  const hotReloadTimersRef = useRef<Set<number>>(new Set());
+  const hotReloadRunIdRef = useRef(0);
+  const hotReloadedBuildIdRef = useRef<string | null>(null);
   const syncTrackerRef = useRef(createClientSyncTracker());
   const lastLiveSnapRef = useRef<DashboardSnapshot | null>(null);
   const pollBackoffRef = useRef(0);
@@ -303,13 +313,21 @@ export const App: React.FC = () => {
   );
 
   useEffect(() => {
+    mountedRef.current = true;
     const timers = keepAliveRefreshTimersRef.current;
+    const hotReloadTimers = hotReloadTimersRef.current;
     return () => {
+      mountedRef.current = false;
+      hotReloadRunIdRef.current += 1;
       if (toastTimer.current) window.clearTimeout(toastTimer.current);
       for (const timerId of timers) {
         window.clearTimeout(timerId);
       }
       timers.clear();
+      for (const timerId of hotReloadTimers) {
+        window.clearTimeout(timerId);
+      }
+      hotReloadTimers.clear();
     };
   }, []);
 
@@ -319,11 +337,16 @@ export const App: React.FC = () => {
       merged: DashboardSnapshot
     ): DashboardSnapshot => {
       const diskBuildId = getDiskBuildId();
+      const matchedHotReloadedBuild =
+        Boolean(hotReloadedBuildIdRef.current) &&
+        Boolean(rawSnap?.serverBuildId) &&
+        rawSnap?.serverBuildId === hotReloadedBuildIdRef.current;
       const isStale =
         !rawSnap ||
         rawSnap.protocolVersion !== EXPECTED_PROTOCOL_VERSION ||
         Boolean(rawSnap.updatePendingVersion) ||
-        Boolean(diskBuildId && rawSnap.serverBuildId && rawSnap.serverBuildId !== diskBuildId);
+        (!matchedHotReloadedBuild &&
+          Boolean(diskBuildId && rawSnap.serverBuildId && rawSnap.serverBuildId !== diskBuildId));
       setBackendStale(isStale);
 
       const pending = { ...pendingNotesRef.current };
@@ -868,6 +891,124 @@ export const App: React.FC = () => {
     };
   }, [isLiveRaceRunning, fetchLive, showToast]);
 
+  const sleepHotReload = useCallback((ms: number): Promise<void> => {
+    return new Promise((resolve) => {
+      const timerId = window.setTimeout(() => {
+        hotReloadTimersRef.current.delete(timerId);
+        resolve();
+      }, Math.max(0, ms));
+      hotReloadTimersRef.current.add(timerId);
+    });
+  }, []);
+
+  const pollUntilHotReloaded = useCallback(
+    async (opts: {
+      previousVersion?: string | null;
+      previousBuildId?: string | null;
+      expectedVersion?: string | null;
+    }): Promise<boolean> => {
+      const runId = ++hotReloadRunIdRef.current;
+      setHotReloadSucceededVersion(null);
+      setUpdateReloading(true);
+
+      const startedAt = Date.now();
+      const scheduleOffsetsMs = [350, 900, 1600, 2600];
+
+      for (const offsetMs of scheduleOffsetsMs) {
+        const remaining = offsetMs - (Date.now() - startedAt);
+        if (remaining > 0) {
+          await sleepHotReload(remaining);
+        }
+        if (!mountedRef.current || hotReloadRunIdRef.current !== runId) {
+          return false;
+        }
+        if (!mcpClient.isHostConnected()) {
+          continue;
+        }
+
+        const [checkSettled] = await Promise.allSettled([
+          mcpClient.checkUpdate(true),
+          fetchLive({ silent: true, bypassInFlight: true, localOnly: true }),
+        ]);
+
+        if (!mountedRef.current || hotReloadRunIdRef.current !== runId) {
+          return false;
+        }
+
+        if (checkSettled.status === 'fulfilled') {
+          const checked = checkSettled.value;
+          const buildChanged = Boolean(
+            opts.previousBuildId &&
+              checked.serverBuildId &&
+              checked.serverBuildId !== opts.previousBuildId
+          );
+          const versionChanged = Boolean(
+            opts.previousVersion &&
+              checked.currentVersion &&
+              checked.currentVersion !== opts.previousVersion
+          );
+          const reloadConfirmed =
+            checked.restartRequired === false || buildChanged || versionChanged;
+
+          setUpdateInfo(checked);
+
+          if (reloadConfirmed) {
+            hotReloadedBuildIdRef.current =
+              checked.serverBuildId || dashboardRef.current.serverBuildId || null;
+            setBackendStale(Boolean(checked.restartRequired));
+            const resolvedVersion =
+              checked.currentVersion ||
+              opts.expectedVersion ||
+              dashboardRef.current.pluginVersion ||
+              '';
+            setHotReloadSucceededVersion(resolvedVersion || 'latest');
+            setUpdateReloading(false);
+            showToast(
+              isEnRef.current
+                ? `⚡ MCP server hot-reloaded to v${resolvedVersion} (zero Antigravity restart)`
+                : `⚡ MCP 服务端已无感热切换至 v${resolvedVersion}（无需重启 Antigravity）`
+            );
+            void fetchLive({ silent: true, bypassInFlight: true });
+            return true;
+          }
+        }
+      }
+
+      if (!mountedRef.current || hotReloadRunIdRef.current !== runId) {
+        return false;
+      }
+
+      const snapBuildId = dashboardRef.current.serverBuildId;
+      const snapVersion = dashboardRef.current.pluginVersion;
+      if (
+        (opts.previousBuildId && snapBuildId && snapBuildId !== opts.previousBuildId) ||
+        (opts.previousVersion && snapVersion && snapVersion !== opts.previousVersion)
+      ) {
+        hotReloadedBuildIdRef.current = snapBuildId || null;
+        const resolvedVersion = snapVersion || opts.expectedVersion || '';
+        setBackendStale(false);
+        setHotReloadSucceededVersion(resolvedVersion || 'latest');
+        setUpdateReloading(false);
+        showToast(
+          isEnRef.current
+            ? `⚡ MCP server hot-reloaded to v${resolvedVersion} (zero Antigravity restart)`
+            : `⚡ MCP 服务端已无感热切换至 v${resolvedVersion}（无需重启 Antigravity）`
+        );
+        void fetchLive({ silent: true, bypassInFlight: true });
+        return true;
+      }
+
+      setUpdateReloading(false);
+      showToast(
+        isEnRef.current
+          ? 'Hot-reload triggered; click "↻ Check for Updates" to confirm the active server version.'
+          : '无感热切换已触发，请点击「↻ 立即检查更新」确认新服务端版本'
+      );
+      return false;
+    },
+    [fetchLive, showToast, sleepHotReload]
+  );
+
   const handleCheckUpdate = useCallback(
     async (force = false) => {
       if (!mcpClient.isHostConnected()) {
@@ -890,21 +1031,31 @@ export const App: React.FC = () => {
         setUpdateInfo(res);
         if (res.restartRequired) {
           setBackendStale(true);
+          setHotReloadSucceededVersion(null);
+        } else if (res.serverBuildId) {
+          hotReloadedBuildIdRef.current = res.serverBuildId;
+          setBackendStale(false);
         }
         if (force) {
+          const targetDiskVer =
+            res.appliedVersion || res.diskVersion || res.latestVersion || res.currentVersion;
           if (res.error) {
             showToast(
               isEnRef.current ? `Update check failed: ${res.error}` : `检查更新失败: ${res.error}`
             );
-          } else if (res.restartRequired && res.appliedVersion) {
+          } else if (res.restartRequired) {
             showToast(
-              isLoopbackConsole
+              res.hotReloadSupported !== false
                 ? isEnRef.current
-                  ? `v${res.appliedVersion} already installed — restart your MCP host session (Codex / DSH) and refresh this page to activate.`
-                  : `已安装 v${res.appliedVersion}，请重启当前宿主（Codex / DSH）MCP 会话并刷新此页面生效`
-                : isEnRef.current
-                  ? `v${res.appliedVersion} already installed — toggle agy-colab off/on to reload.`
-                  : `已安装 v${res.appliedVersion}，请在 Plugins Manager 重载插件生效`
+                  ? `v${targetDiskVer} detected on disk — click "⚡ Hot-Reload Now" to activate with zero restart.`
+                  : `检测到磁盘已更新至 v${targetDiskVer}，点击「⚡ 立即无感热重载」即可免重启生效`
+                : isLoopbackConsole
+                  ? isEnRef.current
+                    ? `v${targetDiskVer} installed on disk — restart your MCP host session (Codex / DSH) and refresh this page to activate.`
+                    : `已安装 v${targetDiskVer}，请重启当前宿主（Codex / DSH）MCP 会话并刷新此页面生效`
+                  : isEnRef.current
+                    ? `v${targetDiskVer} installed on disk — toggle agy-colab off/on in Plugins Manager (or restart Antigravity once for workspace plugins).`
+                    : `已安装 v${targetDiskVer}，请在 Plugins Manager 关闭再开启 agy-colab（工作区插件请重启一次 Antigravity）生效`
             );
           } else if (res.updateAvailable && res.latestVersion) {
             showToast(
@@ -932,6 +1083,59 @@ export const App: React.FC = () => {
     [isLoopbackConsole, showToast]
   );
 
+  const handleReloadServer = useCallback(
+    async (opts?: { force?: boolean }) => {
+      recordInteraction();
+      if (!mcpClient.isHostConnected()) {
+        showToast(getDisconnectedActionMsg());
+        return;
+      }
+      if (updateReloadingRef.current) return;
+
+      const prevInfo = updateInfoRef.current;
+      const previousVersion =
+        prevInfo?.currentVersion || dashboardRef.current.pluginVersion || null;
+      const previousBuildId =
+        prevInfo?.serverBuildId || dashboardRef.current.serverBuildId || null;
+
+      setHotReloadSucceededVersion(null);
+      setUpdateReloading(true);
+      try {
+        const res = await mcpClient.reloadServer(Boolean(opts?.force));
+        if (res.reloading) {
+          const targetVer =
+            res.diskVersion || prevInfo?.appliedVersion || prevInfo?.diskVersion || '';
+          showToast(
+            isEnRef.current
+              ? `⚡ Hot-swapping MCP server${targetVer ? ` to v${targetVer}` : ''}…`
+              : `⚡ 正在无感热切换 MCP 服务端${targetVer ? `至 v${targetVer}` : ''}…`
+          );
+          await pollUntilHotReloaded({
+            previousVersion: res.previousVersion || previousVersion,
+            previousBuildId: res.previousBuildId || previousBuildId,
+            expectedVersion: targetVer || null,
+          });
+          return;
+        }
+        setUpdateReloading(false);
+        if (!res.supervised) {
+          setUpdateInfo((prev) => (prev ? { ...prev, hotReloadSupported: false } : prev));
+        }
+        showToast(
+          res.message ||
+            (isEnRef.current
+              ? 'Hot-reload was not scheduled.'
+              : '未触发服务端无感热重载')
+        );
+      } catch (err) {
+        setUpdateReloading(false);
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast(isEnRef.current ? `Hot-reload failed: ${msg}` : `热重载失败: ${msg}`);
+      }
+    },
+    [getDisconnectedActionMsg, pollUntilHotReloaded, recordInteraction, showToast]
+  );
+
   const handleApplyUpdate = useCallback(
     async (opts?: { force?: boolean }) => {
       if (!mcpClient.isHostConnected()) {
@@ -946,10 +1150,17 @@ export const App: React.FC = () => {
         );
         return;
       }
+      const prevInfo = updateInfoRef.current;
+      const previousVersion =
+        prevInfo?.currentVersion || dashboardRef.current.pluginVersion || null;
+      const previousBuildId =
+        prevInfo?.serverBuildId || dashboardRef.current.serverBuildId || null;
+
+      setHotReloadSucceededVersion(null);
       setUpdateApplying(true);
       try {
         const res = await mcpClient.applyUpdate({ force: Boolean(opts?.force) });
-        setBackendStale(true);
+        setBackendStale(Boolean(res.restartRequired));
         setUpdateInfo((prev) => ({
           currentVersion: prev?.currentVersion || res.fromVersion,
           latestVersion: res.toVersion,
@@ -968,18 +1179,45 @@ export const App: React.FC = () => {
           canAutoUpdate: true,
           autoUpdateBlockedReason: null,
           appliedVersion: res.toVersion,
-          restartRequired: true,
+          restartRequired: res.restartRequired,
+          serverBuildId: prev?.serverBuildId,
+          diskVersion: res.toVersion,
+          diskBuildId: prev?.diskBuildId,
+          hotReloadSupported:
+            typeof res.hotReloadSupported === 'boolean'
+              ? res.hotReloadSupported
+              : prev?.hotReloadSupported,
           checkedAt: res.appliedAt,
           error: null,
         }));
+
+        if (res.hotReloadScheduled === true) {
+          setUpdateReloading(true);
+          showToast(
+            isEnRef.current
+              ? `Updated to v${res.toVersion} (SHA-256 verified) — hot-swapping MCP server…`
+              : `已更新到 v${res.toVersion}（SHA-256 校验通过），正在无感热切换 MCP 服务端…`
+          );
+          void pollUntilHotReloaded({
+            previousVersion: previousVersion || res.fromVersion,
+            previousBuildId,
+            expectedVersion: res.toVersion,
+          });
+          return;
+        }
+
         showToast(
           isLoopbackConsole
             ? isEnRef.current
               ? `Updated to v${res.toVersion} (SHA-256 verified). Restart your MCP host session (Codex / DSH) and refresh this page to activate.`
               : `已更新到 v${res.toVersion}（SHA-256 校验通过），请重启当前宿主（Codex / DSH）MCP 会话并刷新此页面生效`
-            : isEnRef.current
-              ? `Updated to v${res.toVersion} (SHA-256 verified). Toggle agy-colab off/on in Plugins Manager to reload.`
-              : `已更新到 v${res.toVersion}（SHA-256 校验通过），请在 Plugins Manager 重载 agy-colab 生效`
+            : res.hotReloadSupported !== false
+              ? isEnRef.current
+                ? `Updated to v${res.toVersion} (SHA-256 verified). Click "⚡ Hot-Reload Now" to activate without restarting Antigravity.`
+                : `已更新到 v${res.toVersion}（SHA-256 校验通过），点击「⚡ 立即无感热重载」即可免重启生效`
+              : isEnRef.current
+                ? `Updated to v${res.toVersion} (SHA-256 verified). Toggle agy-colab off/on in Plugins Manager (or restart Antigravity once for workspace plugins) to activate.`
+                : `已更新到 v${res.toVersion}（SHA-256 校验通过），请在 Plugins Manager 关闭再开启 agy-colab（工作区插件请重启一次 Antigravity）生效`
         );
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -988,7 +1226,7 @@ export const App: React.FC = () => {
         setUpdateApplying(false);
       }
     },
-    [isLoopbackConsole, showToast]
+    [isLoopbackConsole, pollUntilHotReloaded, showToast]
   );
 
   // Quietly check GitHub Releases once after connecting to host
@@ -2509,9 +2747,12 @@ export const App: React.FC = () => {
           updateInfo={updateInfo}
           updateChecking={updateChecking}
           updateApplying={updateApplying}
+          updateReloading={updateReloading}
+          hotReloadSucceededVersion={hotReloadSucceededVersion}
           isRaceRunning={isLiveRaceRunning}
           onCheckUpdate={handleCheckUpdate}
           onApplyUpdate={handleApplyUpdate}
+          onReloadServer={handleReloadServer}
           onClose={handleCloseModal}
           onConfigUpdated={handleConfigUpdated}
           onUpdateAccountNote={handleUpdateAccountNote}

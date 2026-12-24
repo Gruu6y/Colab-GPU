@@ -111,12 +111,14 @@
   <img src="./images/architecture-zh.png" width="100%" alt="Colab GPU v1.3.8 双可见性 MCP 架构图" />
 </p>
 
-**严格的双可见性权限隔离（`18` 个模型可见工具 vs. `33` 个仅面板可见工具）**：
+**严格的双可见性权限隔离（`18` 个模型可见工具 vs. `34` 个仅面板可见工具）**：
 - **模型可见（`colab_*`，18 个）**：`colab_open_panel`、`colab_status`、`colab_discover_ready_cards`、`colab_claim_card`、`colab_refresh_card_token`、`colab_release_card`、`colab_race_start`、`colab_race_status`、`colab_race_stop`、`colab_task_create`、`colab_task_update`、`colab_task_list`、`colab_task_remove`、`colab_exec`、`colab_exec_logs`、`colab_files`、`colab_kernel`、`colab_mount_drive`。
-- **仅前端 UI 可见（`app_*`，33 个，`visibility: ['app']`）**：在 MCP-App 宿主上通过 `visibility: ['app']` 隔离、在标准 MCP 宿主上通过能力协商默认隐藏，完全不占用 LLM 上下文，涵盖 OAuth 授权、凭据冻结/删除、代理池测速、算力批次登记、保活开关、Drive 授权弹窗、`🤗 模型凭据` 保险库（`app_hub_*`）以及 SHA-256 校验自更新（`app_check_update` / `app_apply_update`）。
+- **仅前端 UI 可见（`app_*`，34 个，`visibility: ['app']`）**：在 MCP-App 宿主上通过 `visibility: ['app']` 隔离、在标准 MCP 宿主上通过能力协商默认隐藏，完全不占用 LLM 上下文，涵盖 OAuth 授权、凭据冻结/删除、代理池测速、算力批次登记、保活开关、Drive 授权弹窗、`🤗 模型凭据` 保险库（`app_hub_*`）、SHA-256 校验自更新（`app_check_update` / `app_apply_update`）以及零重启服务端热切换（`app_reload_server`）。
 
 <details>
-<summary><strong>技术深潜（Public API v1beta、跨进程锁、常驻守护、静默刷新、零 Token ETA、安全边界）</strong></summary>
+<summary><strong>技术深潜（Public API v1beta、零重启热切换守护、跨进程锁、常驻守护、静默刷新、零 Token ETA、安全边界）</strong></summary>
+
+- **零重启 MCP Stdio 热切换守护（`stdio-supervisor.ts`、`app_reload_server`）**：将 `dist/server.mjs` 运行为双角色父级 stdio 代理 + 子级 MCP Worker 架构，缓存宿主 `initialize` 握手用于无感合成重放，并在热切换完成后下发 `notifications/tools/list_changed` 与 `notifications/resources/list_changed`。无论是全局目录（`~/.gemini/config/plugins/agy-colab`）还是工作区目录（`.agents/plugins/agy-colab`）更新，均可在约 150ms 内热切换 MCP Worker，无需重启 Antigravity 也不掉在用 GPU，同时支持切换期请求缓冲与崩溃自动恢复。
 
 - **官方 Colab Public API（`v1beta/runtimes`）与零 `gcloud` 配额引导（`quota-project.ts`、`api.ts`）**：按严格优先级通过 REST 自动发现或创建安全免费的 GCP 配额项目（`agy-colab-api-*` → `colab-cli-public-api-*` → `Default Gemini Project` + `gen-lang-client-*`，若均不存在则自动创建 `agy-colab-api-<8hex>`，严禁触碰任何自定义/付费项目，冻结账号零出站请求），内置并发单飞去重、`0600` 凭据持久化与 `403 SERVICE_DISABLED` / `USER_PROJECT_DENIED` 自动失效重引导。严格执行 `x-goog-user-project` 请求头边界隔离（仅发往 `colaboratory.googleapis.com`，绝不发往 CRM/ServiceUsage，且不附带 `?authuser=0`）。基于 `POST /v1beta/runtimes` 与 `200s` LRO `:wait` 长轮询（单次 `40s`）、30 分钟缓存 `/v1beta/runtimespecs` `(accelerator, shape)` 资格预检与 `/v1beta/subscription` 等级检测、脱离式后台 LRO 孤儿清道夫（`DELETE /v1beta/{runtimeName}?allowMissing=true` 使 `colab_race_stop` 立即返回不阻塞）+ 崩溃安全 `pendingOperations` 恢复，并在全部 4 类进程（MCP stdio 服务端 `dist/server.mjs`、`127.0.0.1` 本地 Web 控制台、脱离常驻 `keepalive --daemon`、零 Token 本地 CLI `colab-run.mjs` / `task-ping.mjs`）间同步持久化双 ID（`endpoint` + `runtimeName`）。
 - **跨进程状态一致性**：`leases`、`tasks`、`config`、`accounts`、`ledger`、`race-state`、`runtime-sessions`、`keepalive-state` 与 `hub-secrets` 均通过分域异步锁 + OS 跨进程文件锁（`src/server/state/file-lock.ts`）序列化，在 `leases.json` 与 `runtime-sessions.json` 中安全保留双 ID（`endpoint` + `runtimeName`），后续内核/HF/Drive 更新绝不覆盖丢失 `runtimeName`。
@@ -143,7 +145,7 @@
    ```
 3. 在 Antigravity 的 **Plugins Manager** 中开启 **`Colab GPU` (`agy-colab`)**，然后对 Agent 说 `"打开 Colab GPU 面板"`。
 
-> **一键升级**：后续可在面板 **⚙ 设置 → ⬆ 插件更新** 一键校验升级，或终端运行 `node ~/.gemini/config/plugins/agy-colab/update-plugin.mjs`（SHA-256 校验，零触碰 `${PLUGIN_DATA}`）。
+> **一键升级（零重启无感热切换）**：后续可在面板 **⚙ 设置 → ⬆ 插件更新** 一键校验升级，或终端运行 `node ~/.gemini/config/plugins/agy-colab/update-plugin.mjs`（SHA-256 校验，零触碰 `${PLUGIN_DATA}`）。内置 **零重启 MCP Stdio 热切换守护（`stdio-supervisor.ts`、`app_reload_server`）**，无论是全局目录（`~/.gemini/config/plugins/agy-colab`）还是工作区目录（`.agents/plugins/agy-colab`）更新，均可在约 150ms 内无感热切换 MCP Worker，无需重启 Antigravity 也不中断在用 GPU 保活。
 
 ### 方式 B：从源码构建安装
 
@@ -160,7 +162,7 @@ Colab GPU 采用**单源零冗余架构**：`~/.gemini/config/plugins/agy-colab`
 
 - **Antigravity 零影响默认行为**：不传 `--harness` 时，`node scripts/install-plugin.mjs` 与 `node install-portable.mjs` **仅**安装到 Antigravity，完全不触碰 `~/.codex` 或 `~/.dsh`。
 - **单源一次升级、多宿主同步生效**：通过面板更新或 `update-plugin.mjs` 更新 `~/.gemini/config/plugins/agy-colab` 后，所有已注册宿主自动同步最新版本，无重复拷贝。
-- **协议能力协商与零上下文污染**：MCP `initialize` 握手时，未声明 `io.modelcontextprotocol/ui` 的标准 MCP 宿主只会收到 `18` 个 `colab_*` Agent 工具，全部 `33` 个 `app_*` 前端工具保持禁用不暴露于 `tools/list`，同时完全不影响 Antigravity 原生 `ui://` Sidecar。
+- **协议能力协商与零上下文污染**：MCP `initialize` 握手时，未声明 `io.modelcontextprotocol/ui` 的标准 MCP 宿主只会收到 `18` 个 `colab_*` Agent 工具，全部 `34` 个 `app_*` 前端工具保持禁用不暴露于 `tools/list`，同时完全不影响 Antigravity 原生 `ui://` Sidecar。
 - **独立宿主本地 Web 控制台**：在非 MCP-App 宿主中调用 `colab_open_panel` 会自动打开本机 `127.0.0.1` 鉴权 Web 控制台；无头或 SSH 环境可运行 `node dist/colab-run.mjs ui` 并配合本地端口转发访问。
 
 ```bash
@@ -250,14 +252,14 @@ Colab-GPU/
 ├── scripts/                              # install-plugin、update-plugin、check-version、package-release
 ├── src/
 │   ├── server/
-│   │   ├── index.ts                      # MCP stdio 入口、协议能力协商与 ui:// 资源宿主
+│   │   ├── index.ts / stdio-supervisor.ts # 双角色 MCP stdio 热切换守护、协议能力协商与 ui:// 宿主
 │   │   ├── colab/                        # auth, quota-project, api, racer, keepalive, keepalive-daemon, notifier, progress-signal, runtime, runtime-exec, hub
 │   │   ├── cli/                          # task-ping.ts 与 colab-run.ts（零 Token 本地 CLI）
 │   │   ├── net/                          # http.ts 与 proxy-pool.ts
 │   │   ├── state/                        # file-lock, store, task-eta, balance-ledger, dashboard-cache, legacy-sync
 │   │   ├── ui/                           # loopback-server.ts 与 loopback-client.ts（127.0.0.1 Web 控制台）
 │   │   ├── updater/                      # SHA-256 校验 GitHub Release 自更新器
-│   │   └── tools/                        # agent-tools.ts (18 colab_*), app-tools.ts (33 app_*), dashboard.ts, adopt.ts
+│   │   └── tools/                        # agent-tools.ts (18 colab_*), app-tools.ts (34 app_*), dashboard.ts, adopt.ts
 │   └── ui/                               # React 19 单文件 MCP App 控制台面板
 └── tests/                                # 19 套领域单测与架构门禁套件（node:test）
 ```

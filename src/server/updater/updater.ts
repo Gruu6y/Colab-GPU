@@ -43,6 +43,13 @@ const REQUIRED_RUNTIME_PACKAGES = [
   'zod',
 ] as const;
 
+const NO_PROXY: ProxyRoutingConfig = {
+  proxyEnabled: false,
+  proxyUrl: '',
+  proxyPool: [],
+  proxyPoolStrategy: 'per_account',
+};
+
 export type PluginInstallMode = 'portable' | 'dev-link' | 'source-checkout' | 'unknown';
 
 export interface GithubReleaseAsset {
@@ -85,6 +92,11 @@ export interface UpdateCheckResult {
   checkedAt: string;
   fromCache?: boolean;
   error?: string | null;
+  serverBuildId?: string;
+  diskVersion?: string | null;
+  diskBuildId?: string | null;
+  hotReloadSupported?: boolean;
+  pid?: number;
 }
 
 export interface UpdateApplyResult {
@@ -100,6 +112,8 @@ export interface UpdateApplyResult {
   restartRequired: boolean;
   appliedAt: string;
   message: string;
+  hotReloadSupported?: boolean;
+  hotReloadScheduled?: boolean;
 }
 
 export interface InstallModeInfo {
@@ -111,6 +125,9 @@ export interface InstallModeInfo {
 export interface PluginUpdaterOptions {
   pluginRoot: string;
   currentVersion: string;
+  serverBuildId?: string;
+  hotReloadSupported?: boolean;
+  onRequestHotReload?: (reason: string) => void;
   store?: PluginStore;
   racer?: RaceManager;
   repo?: string;
@@ -120,7 +137,6 @@ export interface PluginUpdaterOptions {
   proxyPool?: ProxyPoolManager;
   fetchFn?: typeof undiciFetch;
   nowFn?: () => number;
-  /** Test-only hook invoked right before writing each managed entry during apply. */
   beforeEntryCopy?: (entry: string) => void;
 }
 
@@ -137,20 +153,12 @@ export function cleanVersionString(raw: string): string {
 
 function parseSemver(raw: string): ParsedSemver | null {
   const cleaned = cleanVersionString(raw).split('+')[0] || '';
-  const match = cleaned.match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/);
-  if (!match) return null;
-  return {
-    major: Number(match[1]),
-    minor: Number(match[2]),
-    patch: Number(match[3]),
-    prerelease: match[4] ? match[4].split('.') : [],
-  };
+  const m = cleaned.match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/);
+  return m
+    ? { major: Number(m[1]), minor: Number(m[2]), patch: Number(m[3]), prerelease: m[4] ? m[4].split('.') : [] }
+    : null;
 }
 
-/**
- * Compare two SemVer strings (accepts optional leading `v`).
- * Returns `1` if `a > b`, `-1` if `a < b`, `0` if equal.
- */
 export function compareSemver(a: string, b: string): number {
   const pa = parseSemver(a);
   const pb = parseSemver(b);
@@ -159,17 +167,14 @@ export function compareSemver(a: string, b: string): number {
     const cb = cleanVersionString(b);
     return ca === cb ? 0 : ca > cb ? 1 : -1;
   }
-
-  if (pa.major !== pb.major) return pa.major > pb.major ? 1 : -1;
-  if (pa.minor !== pb.minor) return pa.minor > pb.minor ? 1 : -1;
-  if (pa.patch !== pb.patch) return pa.patch > pb.patch ? 1 : -1;
-
+  for (const k of ['major', 'minor', 'patch'] as const) {
+    if (pa[k] !== pb[k]) return pa[k] > pb[k] ? 1 : -1;
+  }
   const aPre = pa.prerelease;
   const bPre = pb.prerelease;
-  if (aPre.length === 0 && bPre.length === 0) return 0;
-  if (aPre.length === 0) return 1;
-  if (bPre.length === 0) return -1;
-
+  if (!aPre.length && !bPre.length) return 0;
+  if (!aPre.length) return 1;
+  if (!bPre.length) return -1;
   const len = Math.max(aPre.length, bPre.length);
   for (let i = 0; i < len; i += 1) {
     if (i >= aPre.length) return -1;
@@ -179,14 +184,9 @@ export function compareSemver(a: string, b: string): number {
     if (ai === bi) continue;
     const aNum = /^\d+$/.test(ai);
     const bNum = /^\d+$/.test(bi);
-    if (aNum && bNum) {
-      const diff = Number(ai) - Number(bi);
-      if (diff !== 0) return diff > 0 ? 1 : -1;
-    } else if (aNum !== bNum) {
-      return aNum ? -1 : 1;
-    } else {
-      return ai > bi ? 1 : -1;
-    }
+    if (aNum && bNum) return Number(ai) > Number(bi) ? 1 : -1;
+    if (aNum !== bNum) return aNum ? -1 : 1;
+    return ai > bi ? 1 : -1;
   }
   return 0;
 }
@@ -198,12 +198,8 @@ export function parseSha256Sums(text: string): Map<string, string> {
     if (!line || line.startsWith('#')) continue;
     const m = line.match(/^([0-9a-fA-F]{64})\s+\*?(.+)$/);
     if (!m) continue;
-    const hash = m[1].toLowerCase();
-    const rawName = m[2].trim().replace(/\\/g, '/');
-    const baseName = path.posix.basename(rawName);
-    if (baseName) {
-      out.set(baseName, hash);
-    }
+    const baseName = path.posix.basename(m[2].trim().replace(/\\/g, '/'));
+    if (baseName) out.set(baseName, m[1].toLowerCase());
   }
   return out;
 }
@@ -216,35 +212,29 @@ export function selectReleaseAsset(
   archiveFormat: 'zip' | 'tar.gz' | null;
   checksumAsset: GithubReleaseAsset | null;
 } {
-  const safeAssets = Array.isArray(assets) ? assets : [];
-  const checksumAsset =
-    safeAssets.find((a) => typeof a?.name === 'string' && a.name.toLowerCase() === 'sha256sums.txt') ??
-    null;
-
-  const zipAsset =
-    safeAssets.find(
-      (a) => typeof a?.name === 'string' && /^agy-colab-v.+\.zip$/i.test(a.name.trim())
-    ) ?? null;
-  const tarAsset =
-    safeAssets.find(
-      (a) => typeof a?.name === 'string' && /^agy-colab-v.+\.tar\.gz$/i.test(a.name.trim())
-    ) ?? null;
-
-  if (platform === 'win32') {
-    if (zipAsset) return { archiveAsset: zipAsset, archiveFormat: 'zip', checksumAsset };
-    if (tarAsset) return { archiveAsset: tarAsset, archiveFormat: 'tar.gz', checksumAsset };
-    return { archiveAsset: null, archiveFormat: null, checksumAsset };
+  const list = Array.isArray(assets) ? assets : [];
+  const checksumAsset = list.find((a) => typeof a?.name === 'string' && a.name.toLowerCase() === 'sha256sums.txt') ?? null;
+  const zipAsset = list.find((a) => typeof a?.name === 'string' && /^agy-colab-v.+\.zip$/i.test(a.name.trim())) ?? null;
+  const tarAsset = list.find((a) => typeof a?.name === 'string' && /^agy-colab-v.+\.tar\.gz$/i.test(a.name.trim())) ?? null;
+  const ordered: Array<[GithubReleaseAsset | null, 'zip' | 'tar.gz']> =
+    platform === 'win32'
+      ? [
+          [zipAsset, 'zip'],
+          [tarAsset, 'tar.gz'],
+        ]
+      : [
+          [tarAsset, 'tar.gz'],
+          [zipAsset, 'zip'],
+        ];
+  for (const [asset, fmt] of ordered) {
+    if (asset) return { archiveAsset: asset, archiveFormat: fmt, checksumAsset };
   }
-
-  if (tarAsset) return { archiveAsset: tarAsset, archiveFormat: 'tar.gz', checksumAsset };
-  if (zipAsset) return { archiveAsset: zipAsset, archiveFormat: 'zip', checksumAsset };
   return { archiveAsset: null, archiveFormat: null, checksumAsset };
 }
 
 export function isLocalhostUrl(rawUrl: string): boolean {
   try {
-    const parsed = new URL(rawUrl);
-    const host = parsed.hostname.toLowerCase();
+    const host = new URL(rawUrl).hostname.toLowerCase();
     return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
   } catch {
     return false;
@@ -258,15 +248,10 @@ export function isAllowedDownloadUrl(rawUrl: string, allowLocalhost = false): bo
   } catch {
     return false;
   }
-
   if (allowLocalhost && isLocalhostUrl(rawUrl)) {
     return parsed.protocol === 'http:' || parsed.protocol === 'https:';
   }
-
-  if (parsed.protocol !== 'https:') {
-    return false;
-  }
-
+  if (parsed.protocol !== 'https:') return false;
   const host = parsed.hostname.toLowerCase();
   return (
     host === 'github.com' ||
@@ -277,90 +262,53 @@ export function isAllowedDownloadUrl(rawUrl: string, allowLocalhost = false): bo
 }
 
 function isAllowedRedirectUrl(rawUrl: string, allowLocalhost = false): boolean {
-  let parsed: URL;
   try {
-    parsed = new URL(rawUrl);
+    const { protocol } = new URL(rawUrl);
+    if (allowLocalhost && isLocalhostUrl(rawUrl)) return protocol === 'http:' || protocol === 'https:';
+    return protocol === 'https:';
   } catch {
     return false;
   }
-  if (allowLocalhost && isLocalhostUrl(rawUrl)) {
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
-  }
-  return parsed.protocol === 'https:';
 }
 
 export function detectInstallMode(pluginRoot: string): InstallModeInfo {
   const resolved = path.resolve(pluginRoot);
-  const fsRoot = path.parse(resolved).root;
-  const homeDir = path.resolve(os.homedir());
-
-  if (resolved === fsRoot || resolved === homeDir) {
-    return {
-      installMode: 'unknown',
-      canAutoUpdate: false,
-      autoUpdateBlockedReason: 'Refusing unsafe plugin directory path.',
-    };
+  if (resolved === path.parse(resolved).root || resolved === path.resolve(os.homedir())) {
+    return { installMode: 'unknown', canAutoUpdate: false, autoUpdateBlockedReason: 'Refusing unsafe plugin directory path.' };
   }
-
   if (fs.existsSync(path.join(resolved, '.git')) || fs.existsSync(path.join(resolved, 'src'))) {
     return {
       installMode: 'source-checkout',
       canAutoUpdate: false,
-      autoUpdateBlockedReason:
-        'Running from a source repository checkout (.git or src/ detected). Update via git pull && npm run build instead.',
+      autoUpdateBlockedReason: 'Running from a source repository checkout (.git or src/ detected). Update via git pull && npm run build.',
     };
   }
-
   if (!fs.existsSync(path.join(resolved, 'plugin.json'))) {
-    return {
-      installMode: 'unknown',
-      canAutoUpdate: false,
-      autoUpdateBlockedReason: 'Missing plugin.json in target directory.',
-    };
+    return { installMode: 'unknown', canAutoUpdate: false, autoUpdateBlockedReason: 'Missing plugin.json in target directory.' };
   }
-
-  const nmPath = path.join(resolved, 'node_modules');
   try {
-    const stat = fs.lstatSync(nmPath);
-    if (stat.isSymbolicLink()) {
-      return {
-        installMode: 'dev-link',
-        canAutoUpdate: true,
-        autoUpdateBlockedReason: null,
-      };
+    if (fs.lstatSync(path.join(resolved, 'node_modules')).isSymbolicLink()) {
+      return { installMode: 'dev-link', canAutoUpdate: true, autoUpdateBlockedReason: null };
     }
   } catch {
-    // node_modules missing or inaccessible; still treat as portable bundle
+    // ignore missing node_modules
   }
-
-  return {
-    installMode: 'portable',
-    canAutoUpdate: true,
-    autoUpdateBlockedReason: null,
-  };
+  return { installMode: 'portable', canAutoUpdate: true, autoUpdateBlockedReason: null };
 }
 
-/**
- * Safely removes a file, directory, or symlink/Windows directory junction WITHOUT
- * ever deleting the contents of a symlink/junction target.
- */
 export function removeEntrySafe(targetPath: string): void {
   let stat: fs.Stats;
   try {
     stat = fs.lstatSync(targetPath);
   } catch (err) {
-    if (err && typeof err === 'object' && 'code' in err && (err as { code?: string }).code === 'ENOENT') {
-      return;
-    }
+    if (err && typeof err === 'object' && 'code' in err && (err as { code?: string }).code === 'ENOENT') return;
     throw err;
   }
-
   if (stat.isSymbolicLink()) {
     try {
       fs.unlinkSync(targetPath);
       return;
     } catch {
-      // On Windows, directory junctions are removed via rmdirSync (removes only the reparse point)
       try {
         fs.rmdirSync(targetPath);
         return;
@@ -370,21 +318,17 @@ export function removeEntrySafe(targetPath: string): void {
       }
     }
   }
-
   fs.rmSync(targetPath, { recursive: true, force: true });
 }
 
 function validateArchiveEntryPath(rawEntry: string, extractDir: string): string {
   const entry = rawEntry.replace(/\r$/, '');
-  if (!entry || entry.includes('\0')) {
-    throw new Error(`Unsafe archive entry: ${JSON.stringify(rawEntry)}`);
-  }
+  if (!entry || entry.includes('\0')) throw new Error(`Unsafe archive entry: ${JSON.stringify(rawEntry)}`);
   if (/^[A-Za-z]:/.test(entry) || entry.startsWith('/') || entry.startsWith('\\')) {
     throw new Error(`Archive contains absolute path entry: ${entry}`);
   }
   const normalized = entry.replace(/\\/g, '/');
-  const segments = normalized.split('/');
-  if (segments.some((seg) => seg === '..')) {
+  if (normalized.split('/').includes('..')) {
     throw new Error(`Archive contains path traversal entry: ${entry}`);
   }
   const baseResolved = path.resolve(extractDir);
@@ -399,76 +343,51 @@ function assertNoSymlinksRecursive(rootDir: string): void {
   const stack = [rootDir];
   while (stack.length > 0) {
     const cur = stack.pop()!;
-    const entries = fs.readdirSync(cur);
-    for (const name of entries) {
+    for (const name of fs.readdirSync(cur)) {
       const full = path.join(cur, name);
       const stat = fs.lstatSync(full);
-      if (stat.isSymbolicLink()) {
-        throw new Error(`Archive contains forbidden symbolic link: ${path.relative(rootDir, full)}`);
-      }
-      if (stat.isDirectory()) {
-        stack.push(full);
-      } else if (!stat.isFile()) {
-        throw new Error(`Archive contains unsupported file type: ${path.relative(rootDir, full)}`);
-      }
+      if (stat.isSymbolicLink()) throw new Error(`Archive contains forbidden symbolic link: ${path.relative(rootDir, full)}`);
+      if (stat.isDirectory()) stack.push(full);
+      else if (!stat.isFile()) throw new Error(`Archive contains unsupported file type: ${path.relative(rootDir, full)}`);
     }
   }
 }
 
 function inspectZipEntriesSafe(archivePath: string, extractDir: string): void {
   const buf = fs.readFileSync(archivePath);
-  if (buf.length < 22) {
-    throw new Error('Invalid or truncated release archive (.zip).');
-  }
-
-  const minEocdPos = Math.max(0, buf.length - 65557);
+  if (buf.length < 22) throw new Error('Invalid or truncated .zip archive.');
+  const minEocd = Math.max(0, buf.length - 65557);
   let eocdPos = -1;
-  for (let i = buf.length - 22; i >= minEocdPos; i -= 1) {
-    if (
-      buf.readUInt32LE(i) === 0x06054b50 &&
-      i + 22 + buf.readUInt16LE(i + 20) === buf.length
-    ) {
+  for (let i = buf.length - 22; i >= minEocd; i -= 1) {
+    if (buf.readUInt32LE(i) === 0x06054b50 && i + 22 + buf.readUInt16LE(i + 20) === buf.length) {
       eocdPos = i;
       break;
     }
   }
-  if (eocdPos < 0) {
-    throw new Error('Invalid release archive (.zip): missing End of Central Directory record.');
-  }
-
-  const totalEntries = buf.readUInt16LE(eocdPos + 10);
+  if (eocdPos < 0) throw new Error('Invalid .zip archive: missing EOCD.');
+  const total = buf.readUInt16LE(eocdPos + 10);
   const cdSize = buf.readUInt32LE(eocdPos + 12);
   const cdOffset = buf.readUInt32LE(eocdPos + 16);
-  if (totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
-    throw new Error('Unsupported ZIP64 release archive.');
-  }
-  if (totalEntries === 0) {
-    throw new Error('Release archive (.zip) is empty.');
-  }
+  if (total === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) throw new Error('Unsupported ZIP64 archive.');
+  if (total === 0) throw new Error('Release .zip archive is empty.');
   const cdEnd = cdOffset + cdSize;
-  if (cdEnd > eocdPos) {
-    throw new Error('Corrupted release archive (.zip): invalid central directory bounds.');
-  }
+  if (cdEnd > eocdPos) throw new Error('Corrupted .zip central directory bounds.');
 
   let pos = cdOffset;
-  for (let idx = 0; idx < totalEntries; idx += 1) {
+  for (let idx = 0; idx < total; idx += 1) {
     if (pos + 46 > cdEnd || buf.readUInt32LE(pos) !== 0x02014b50) {
-      throw new Error('Corrupted release archive (.zip): invalid central directory header.');
+      throw new Error('Corrupted .zip central directory header.');
     }
     const nameLen = buf.readUInt16LE(pos + 28);
     const extraLen = buf.readUInt16LE(pos + 30);
     const commentLen = buf.readUInt16LE(pos + 32);
     const externalAttr = buf.readUInt32LE(pos + 38);
     const nameEnd = pos + 46 + nameLen;
-    if (nameEnd > cdEnd) {
-      throw new Error('Corrupted release archive (.zip): entry name exceeds central directory.');
-    }
+    if (nameEnd > cdEnd) throw new Error('Corrupted .zip entry name bounds.');
     const name = buf.subarray(pos + 46, nameEnd).toString('utf8');
     validateArchiveEntryPath(name, extractDir);
-
-    const unixMode = (externalAttr >>> 16) & 0o170000;
-    if (unixMode === 0o120000) {
-      throw new Error(`Release archive contains forbidden symbolic link: ${name}`);
+    if (((externalAttr >>> 16) & 0o170000) === 0o120000) {
+      throw new Error(`Archive contains forbidden symbolic link: ${name}`);
     }
     pos = nameEnd + extraLen + commentLen;
   }
@@ -481,78 +400,39 @@ export function extractArchiveSafely(
   platform: NodeJS.Platform = process.platform
 ): void {
   fs.mkdirSync(extractDir, { recursive: true });
+  const maxBuffer = 20 * 1024 * 1024;
 
   if (archiveFormat === 'tar.gz') {
-    const listed = execFileSync('tar', ['-tzf', archivePath], {
-      encoding: 'utf8',
-      maxBuffer: 20 * 1024 * 1024,
-    });
-    const entryLines = listed
+    const entries = execFileSync('tar', ['-tzf', archivePath], { encoding: 'utf8', maxBuffer })
       .split(/\r?\n/)
       .map((l) => l.trim())
       .filter(Boolean);
-    if (entryLines.length === 0) {
-      throw new Error('Release archive (.tar.gz) is empty.');
-    }
-    for (const entry of entryLines) {
-      validateArchiveEntryPath(entry, extractDir);
-    }
+    if (!entries.length) throw new Error('Release .tar.gz archive is empty.');
+    for (const entry of entries) validateArchiveEntryPath(entry, extractDir);
 
-    // Reject symlinks/hardlinks before writing to disk
-    const verbose = execFileSync('tar', ['-tvzf', archivePath], {
-      encoding: 'utf8',
-      maxBuffer: 20 * 1024 * 1024,
-    });
+    const verbose = execFileSync('tar', ['-tvzf', archivePath], { encoding: 'utf8', maxBuffer });
     for (const rawLine of verbose.split(/\r?\n/)) {
-      const trimmed = rawLine.trim();
-      if (!trimmed) continue;
-      if (trimmed.startsWith('l') || trimmed.startsWith('h')) {
-        throw new Error(`Release archive contains forbidden link entry: ${trimmed}`);
+      const t = rawLine.trim();
+      if (t && (t.startsWith('l') || t.startsWith('h'))) {
+        throw new Error(`Archive contains forbidden link entry: ${t}`);
       }
     }
-
-    execFileSync('tar', ['-xzf', archivePath, '-C', extractDir], {
-      stdio: 'pipe',
-      maxBuffer: 10 * 1024 * 1024,
-    });
+    execFileSync('tar', ['-xzf', archivePath, '-C', extractDir], { stdio: 'pipe', maxBuffer });
     assertNoSymlinksRecursive(extractDir);
     return;
   }
 
-  // .zip extraction: inspect Central Directory in pure Node.js across all OSes before extracting
   inspectZipEntriesSafe(archivePath, extractDir);
 
   if (platform === 'win32') {
     const psScript = [
-      '$ErrorActionPreference = "Stop"',
+      '$ErrorActionPreference="Stop"',
       'Add-Type -AssemblyName System.IO.Compression.FileSystem',
-      '$src = $env:AGY_ZIP_SRC',
-      '$dst = [System.IO.Path]::GetFullPath($env:AGY_ZIP_DST)',
-      'if (-not $dst.EndsWith([System.IO.Path]::DirectorySeparatorChar)) { $dst = $dst + [System.IO.Path]::DirectorySeparatorChar }',
-      '$zip = [System.IO.Compression.ZipFile]::OpenRead($src)',
-      'try {',
-      '  if ($zip.Entries.Count -eq 0) { throw "Release archive (.zip) is empty." }',
-      '  foreach ($entry in $zip.Entries) {',
-      '    $name = $entry.FullName',
-      '    if ($name -match "^[A-Za-z]:" -or $name.StartsWith("/") -or $name.StartsWith("\\")) { throw "Archive contains absolute path entry: $name" }',
-      '    $segs = $name -split "[/\\\\]"',
-      '    if ($segs -contains "..") { throw "Archive contains path traversal entry: $name" }',
-      '    $extAttr = [System.BitConverter]::ToUInt32([System.BitConverter]::GetBytes([int32]$entry.ExternalAttributes), 0)',
-      '    $unixMode = ($extAttr -shr 16) -band 0xF000',
-      '    if ($unixMode -eq 0xA000) { throw "Archive contains forbidden symbolic link: $name" }',
-      '    $targetPath = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($dst, $name))',
-      '    if (-not $targetPath.StartsWith($dst, [System.StringComparison]::OrdinalIgnoreCase)) { throw "Archive entry escapes staging directory: $name" }',
-      '    if ($name.EndsWith("/") -or $name.EndsWith("\\")) {',
-      '      [System.IO.Directory]::CreateDirectory($targetPath) | Out-Null',
-      '    } else {',
-      '      $parent = [System.IO.Path]::GetDirectoryName($targetPath)',
-      '      if ($parent) { [System.IO.Directory]::CreateDirectory($parent) | Out-Null }',
-      '      [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $targetPath, $true)',
-      '    }',
-      '  }',
-      '} finally { $zip.Dispose() }',
+      '$d=[System.IO.Path]::GetFullPath($env:AGY_ZIP_DST)',
+      'if(-not $d.EndsWith([System.IO.Path]::DirectorySeparatorChar)){$d+=[System.IO.Path]::DirectorySeparatorChar}',
+      '$z=[System.IO.Compression.ZipFile]::OpenRead($env:AGY_ZIP_SRC)',
+      'try{if($z.Entries.Count -eq 0){throw "Empty zip"}foreach($e in $z.Entries){$n=$e.FullName;if($n -match "^[A-Za-z]:" -or $n.StartsWith("/") -or $n.StartsWith("\\")){throw "Absolute path: $n"}if(($n -split "[/\\\\]") -contains ".."){throw "Path traversal: $n"}$m=([System.BitConverter]::ToUInt32([System.BitConverter]::GetBytes([int32]$e.ExternalAttributes),0) -shr 16) -band 0xF000;if($m -eq 0xA000){throw "Forbidden symbolic link: $n"}$t=[System.IO.Path]::GetFullPath([System.IO.Path]::Combine($d,$n));if(-not $t.StartsWith($d,[System.StringComparison]::OrdinalIgnoreCase)){throw "Entry escapes dir: $n"}if($n.EndsWith("/") -or $n.EndsWith("\\")){[System.IO.Directory]::CreateDirectory($t)|Out-Null}else{$p=[System.IO.Path]::GetDirectoryName($t);if($p){[System.IO.Directory]::CreateDirectory($p)|Out-Null}[System.IO.Compression.ZipFileExtensions]::ExtractToFile($e,$t,$true)}}}finally{$z.Dispose()}',
     ].join('\n');
-
     execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
       env: { ...process.env, AGY_ZIP_SRC: archivePath, AGY_ZIP_DST: extractDir },
       stdio: 'pipe',
@@ -562,104 +442,64 @@ export function extractArchiveSafely(
     return;
   }
 
-  // Unix zip extraction via standard unzip (works with both Info-ZIP and macOS BSD libarchive unzip)
-  execFileSync('unzip', ['-q', '-o', archivePath, '-d', extractDir], {
-    stdio: 'pipe',
-    maxBuffer: 10 * 1024 * 1024,
-  });
+  execFileSync('unzip', ['-q', '-o', archivePath, '-d', extractDir], { stdio: 'pipe', maxBuffer: 10 * 1024 * 1024 });
   assertNoSymlinksRecursive(extractDir);
 }
 
 export function locateExtractedBundleRoot(extractDir: string): string {
-  if (fs.existsSync(path.join(extractDir, 'plugin.json'))) {
-    return extractDir;
-  }
+  if (fs.existsSync(path.join(extractDir, 'plugin.json'))) return extractDir;
   const preferred = path.join(extractDir, 'agy-colab');
-  if (fs.existsSync(path.join(preferred, 'plugin.json'))) {
-    return preferred;
-  }
-  const subdirs = fs
-    .readdirSync(extractDir, { withFileTypes: true })
-    .filter((d) => d.isDirectory());
+  if (fs.existsSync(path.join(preferred, 'plugin.json'))) return preferred;
+  const subdirs = fs.readdirSync(extractDir, { withFileTypes: true }).filter((d) => d.isDirectory());
   if (subdirs.length === 1) {
     const candidate = path.join(extractDir, subdirs[0].name);
-    if (fs.existsSync(path.join(candidate, 'plugin.json'))) {
-      return candidate;
-    }
+    if (fs.existsSync(path.join(candidate, 'plugin.json'))) return candidate;
   }
-  throw new Error('Extracted archive does not contain a valid agy-colab plugin bundle (missing plugin.json).');
+  throw new Error('Extracted archive missing valid agy-colab plugin.json.');
 }
 
 export function validateExtractedBundle(bundleDir: string, expectedVersion?: string | null): string {
   const pluginJsonPath = path.join(bundleDir, 'plugin.json');
-  if (!fs.existsSync(pluginJsonPath)) {
-    throw new Error('Downloaded bundle is missing plugin.json.');
-  }
-  const plugin = JSON.parse(fs.readFileSync(pluginJsonPath, 'utf8')) as {
-    name?: string;
-    version?: string;
-  };
-  if (plugin.name !== 'agy-colab') {
-    throw new Error(`Bundle plugin.json name mismatch: expected "agy-colab", got "${String(plugin.name)}"`);
-  }
+  if (!fs.existsSync(pluginJsonPath)) throw new Error('Bundle missing plugin.json.');
+  const plugin = JSON.parse(fs.readFileSync(pluginJsonPath, 'utf8')) as { name?: string; version?: string };
+  if (plugin.name !== 'agy-colab') throw new Error(`Bundle name mismatch: "${String(plugin.name)}"`);
   const bundleVersion = cleanVersionString(String(plugin.version || ''));
-  if (!parseSemver(bundleVersion)) {
-    throw new Error(`Bundle plugin.json has invalid SemVer version: "${String(plugin.version)}"`);
-  }
+  if (!parseSemver(bundleVersion)) throw new Error(`Invalid bundle SemVer: "${String(plugin.version)}"`);
   if (expectedVersion && cleanVersionString(expectedVersion) !== bundleVersion) {
-    throw new Error(
-      `Bundle version mismatch: release tag expects ${cleanVersionString(expectedVersion)}, bundle has ${bundleVersion}`
-    );
+    throw new Error(`Bundle version mismatch: expected ${cleanVersionString(expectedVersion)}, got ${bundleVersion}`);
   }
 
   const mcpConfigPath = path.join(bundleDir, 'mcp_config.json');
-  if (!fs.existsSync(mcpConfigPath)) {
-    throw new Error('Downloaded bundle is missing mcp_config.json.');
-  }
-  const mcpConfig = JSON.parse(fs.readFileSync(mcpConfigPath, 'utf8')) as {
-    mcpServers?: Record<string, { args?: string[] }>;
-  };
+  if (!fs.existsSync(mcpConfigPath)) throw new Error('Bundle missing mcp_config.json.');
+  const mcpConfig = JSON.parse(fs.readFileSync(mcpConfigPath, 'utf8')) as { mcpServers?: Record<string, { args?: string[] }> };
   const agyServer = mcpConfig.mcpServers?.['agy-colab'];
   if (!agyServer || !Array.isArray(agyServer.args) || !agyServer.args.includes('${PLUGIN_ROOT}/dist/server.mjs')) {
-    throw new Error('Downloaded bundle mcp_config.json is missing valid agy-colab server entry.');
+    throw new Error('Bundle mcp_config.json missing valid agy-colab entry.');
   }
 
-  const serverPath = path.join(bundleDir, 'dist', 'server.mjs');
-  const uiPath = path.join(bundleDir, 'dist', 'ui', 'index.html');
-  const logoPath = path.join(bundleDir, 'assets', 'logo.svg');
-  const skillPath = path.join(bundleDir, 'skills', 'colab-agent-workflow', 'SKILL.md');
-
-  if (!fs.existsSync(serverPath)) throw new Error('Downloaded bundle is missing dist/server.mjs.');
-  const serverBytes = fs.statSync(serverPath).size;
-  if (serverBytes < 100 || serverBytes > 5 * 1024 * 1024) {
-    throw new Error(`Downloaded dist/server.mjs size out of bounds (${serverBytes} bytes).`);
-  }
-
-  if (!fs.existsSync(uiPath)) throw new Error('Downloaded bundle is missing dist/ui/index.html.');
-  const uiBytes = fs.statSync(uiPath).size;
-  if (uiBytes < 100 || uiBytes > 10 * 1024 * 1024) {
-    throw new Error(`Downloaded dist/ui/index.html size out of bounds (${uiBytes} bytes).`);
-  }
-
-  if (!fs.existsSync(logoPath)) throw new Error('Downloaded bundle is missing assets/logo.svg.');
-  if (!fs.existsSync(skillPath)) {
-    throw new Error('Downloaded bundle is missing skills/colab-agent-workflow/SKILL.md.');
+  const checks: Array<[string[], number, number]> = [
+    [['dist', 'server.mjs'], 100, 5 * 1024 * 1024],
+    [['dist', 'ui', 'index.html'], 100, 10 * 1024 * 1024],
+    [['assets', 'logo.svg'], 1, 512 * 1024],
+    [['skills', 'colab-agent-workflow', 'SKILL.md'], 1, 512 * 1024],
+  ];
+  for (const [parts, minB, maxB] of checks) {
+    const p = path.join(bundleDir, ...parts);
+    if (!fs.existsSync(p)) throw new Error(`Bundle missing ${parts.join('/')}.`);
+    const sz = fs.statSync(p).size;
+    if (sz < minB || sz > maxB) throw new Error(`Bundle ${parts.join('/')} size out of bounds (${sz} B).`);
   }
 
   for (const pkgName of REQUIRED_RUNTIME_PACKAGES) {
-    const pkgJson = path.join(bundleDir, 'node_modules', ...pkgName.split('/'), 'package.json');
-    if (!fs.existsSync(pkgJson)) {
-      throw new Error(`Downloaded bundle is missing runtime dependency: ${pkgName}`);
+    if (!fs.existsSync(path.join(bundleDir, 'node_modules', ...pkgName.split('/'), 'package.json'))) {
+      throw new Error(`Bundle missing runtime dependency: ${pkgName}`);
     }
   }
-
   return bundleVersion;
 }
 
 export function sha256File(filePath: string): string {
-  const hash = crypto.createHash('sha256');
-  hash.update(fs.readFileSync(filePath));
-  return hash.digest('hex');
+  return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
 }
 
 interface BackupEntryRecord {
@@ -678,12 +518,10 @@ export function swapBundleWithRollback(
 ): void {
   const backupDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-backup-'));
   const backups: BackupEntryRecord[] = [];
-
   try {
-    // 1. Snapshot all managed entries before mutating targetDir
     for (const entry of MANAGED_PLUGIN_ENTRIES) {
       const dstPath = path.join(targetDir, entry);
-      let stat: fs.Stats | null = null;
+      let stat: fs.Stats;
       try {
         stat = fs.lstatSync(dstPath);
       } catch (err) {
@@ -693,71 +531,44 @@ export function swapBundleWithRollback(
         }
         throw err;
       }
-
       if (stat.isSymbolicLink()) {
         const linkTarget = fs.readlinkSync(dstPath);
-        let isDir = false;
+        let isDirectory = entry === 'node_modules';
         try {
-          isDir = fs.statSync(dstPath).isDirectory();
+          isDirectory = fs.statSync(dstPath).isDirectory();
         } catch {
-          isDir = entry === 'node_modules';
+          // keep fallback
         }
-        backups.push({
-          entry,
-          existed: true,
-          isSymlink: true,
-          linkTarget,
-          isDirectory: isDir,
-        });
+        backups.push({ entry, existed: true, isSymlink: true, linkTarget, isDirectory });
       } else {
-        fs.cpSync(dstPath, path.join(backupDir, entry), {
-          recursive: true,
-          force: true,
-          verbatimSymlinks: true,
-        });
-        backups.push({
-          entry,
-          existed: true,
-          isSymlink: false,
-          isDirectory: stat.isDirectory(),
-        });
+        fs.cpSync(dstPath, path.join(backupDir, entry), { recursive: true, force: true, verbatimSymlinks: true });
+        backups.push({ entry, existed: true, isSymlink: false, isDirectory: stat.isDirectory() });
       }
     }
 
-    // 2. Replace managed entries from validated bundle
     try {
       for (const entry of MANAGED_PLUGIN_ENTRIES) {
         const srcPath = path.join(bundleDir, entry);
+        if (!fs.existsSync(srcPath)) continue;
+        beforeEntryCopy?.(entry);
         const dstPath = path.join(targetDir, entry);
-        const hasSrc = fs.existsSync(srcPath);
-        if (!hasSrc) continue;
-
-        if (beforeEntryCopy) {
-          beforeEntryCopy(entry);
-        }
-
         removeEntrySafe(dstPath);
         fs.cpSync(srcPath, dstPath, { recursive: true, force: true });
       }
 
-      // 3. Post-swap verification
-      const installedPlugin = JSON.parse(
-        fs.readFileSync(path.join(targetDir, 'plugin.json'), 'utf8')
-      ) as { name?: string; version?: string };
+      const installed = JSON.parse(fs.readFileSync(path.join(targetDir, 'plugin.json'), 'utf8')) as {
+        name?: string;
+        version?: string;
+      };
       if (
-        installedPlugin.name !== 'agy-colab' ||
-        cleanVersionString(String(installedPlugin.version || '')) !== cleanVersionString(expectedVersion)
+        installed.name !== 'agy-colab' ||
+        cleanVersionString(String(installed.version || '')) !== cleanVersionString(expectedVersion) ||
+        !fs.existsSync(path.join(targetDir, 'dist', 'server.mjs')) ||
+        !fs.existsSync(path.join(targetDir, 'dist', 'ui', 'index.html'))
       ) {
-        throw new Error('Post-update verification failed: plugin.json did not match target version.');
-      }
-      if (!fs.existsSync(path.join(targetDir, 'dist', 'server.mjs'))) {
-        throw new Error('Post-update verification failed: dist/server.mjs missing.');
-      }
-      if (!fs.existsSync(path.join(targetDir, 'dist', 'ui', 'index.html'))) {
-        throw new Error('Post-update verification failed: dist/ui/index.html missing.');
+        throw new Error('Post-update verification failed.');
       }
     } catch (applyErr) {
-      // Rollback every managed entry from backup
       const rollbackErrors: string[] = [];
       for (const rec of backups) {
         const dstPath = path.join(targetDir, rec.entry);
@@ -765,36 +576,21 @@ export function swapBundleWithRollback(
           removeEntrySafe(dstPath);
           if (!rec.existed) continue;
           if (rec.isSymlink && rec.linkTarget) {
-            const linkType =
-              process.platform === 'win32'
-                ? rec.isDirectory
-                  ? 'junction'
-                  : 'file'
-                : rec.isDirectory
-                  ? 'dir'
-                  : 'file';
+            const linkType = process.platform === 'win32' ? (rec.isDirectory ? 'junction' : 'file') : rec.isDirectory ? 'dir' : 'file';
             fs.symlinkSync(rec.linkTarget, dstPath, linkType);
           } else {
-            fs.cpSync(path.join(backupDir, rec.entry), dstPath, {
-              recursive: true,
-              force: true,
-              verbatimSymlinks: true,
-            });
+            fs.cpSync(path.join(backupDir, rec.entry), dstPath, { recursive: true, force: true, verbatimSymlinks: true });
           }
         } catch (rbErr) {
-          rollbackErrors.push(
-            `${rec.entry}: ${rbErr instanceof Error ? rbErr.message : String(rbErr)}`
-          );
+          rollbackErrors.push(`${rec.entry}: ${rbErr instanceof Error ? rbErr.message : String(rbErr)}`);
         }
       }
-
       const baseMsg = applyErr instanceof Error ? applyErr.message : String(applyErr);
-      if (rollbackErrors.length > 0) {
-        throw new Error(
-          `Update failed (${baseMsg}); rollback encountered issues: ${rollbackErrors.join('; ')}`
-        );
-      }
-      throw new Error(`Update failed and was cleanly rolled back: ${baseMsg}`);
+      throw new Error(
+        rollbackErrors.length
+          ? `Update failed (${baseMsg}); rollback errors: ${rollbackErrors.join('; ')}`
+          : `Update failed and was cleanly rolled back: ${baseMsg}`
+      );
     }
   } finally {
     removeEntrySafe(backupDir);
@@ -804,6 +600,9 @@ export function swapBundleWithRollback(
 export class PluginUpdater {
   private readonly pluginRoot: string;
   private readonly currentVersion: string;
+  private readonly serverBuildId?: string;
+  private readonly hotReloadSupported: boolean;
+  private readonly onRequestHotReload?: (reason: string) => void;
   private readonly store?: PluginStore;
   private readonly racer?: RaceManager;
   private readonly repo: string;
@@ -816,14 +615,16 @@ export class PluginUpdater {
   private readonly nowFn: () => number;
   private readonly beforeEntryCopy?: (entry: string) => void;
 
-  private cachedCheck: { result: UpdateCheckResult; cachedAtMs: number; release: GithubReleasePayload | null } | null =
-    null;
+  private cachedCheck: { result: UpdateCheckResult; cachedAtMs: number; release: GithubReleasePayload | null } | null = null;
   private appliedVersion: string | null = null;
   private inFlightApply: Promise<UpdateApplyResult> | null = null;
 
   constructor(options: PluginUpdaterOptions) {
     this.pluginRoot = path.resolve(options.pluginRoot);
     this.currentVersion = cleanVersionString(options.currentVersion);
+    this.serverBuildId = options.serverBuildId;
+    this.hotReloadSupported = Boolean(options.hotReloadSupported);
+    this.onRequestHotReload = options.onRequestHotReload;
     this.store = options.store;
     this.racer = options.racer;
     const rawRepo = (options.repo ?? process.env.AGY_COLAB_UPDATE_REPO ?? DEFAULT_UPDATE_REPO).trim();
@@ -860,16 +661,41 @@ export class PluginUpdater {
     return this.pluginRoot;
   }
 
-  private async resolveProxyConfig(targetUrl: string): Promise<ProxyRoutingConfig> {
-    if (isLocalhostUrl(targetUrl)) {
-      return {
-        proxyEnabled: false,
-        proxyUrl: '',
-        proxyPool: [],
-        proxyPoolStrategy: 'per_account',
-      };
-    }
+  getServerBuildId(): string | undefined {
+    return this.serverBuildId;
+  }
 
+  isHotReloadSupported(): boolean {
+    return this.hotReloadSupported;
+  }
+
+  requestHotReload(reason: string): boolean {
+    if (!this.hotReloadSupported || !this.onRequestHotReload) return false;
+    this.onRequestHotReload(reason);
+    return true;
+  }
+
+  getDiskState(): { diskVersion: string | null; diskBuildId: string | null } {
+    let diskVersion: string | null = null;
+    let diskBuildId: string | null = null;
+    try {
+      const raw = JSON.parse(fs.readFileSync(path.join(this.pluginRoot, 'plugin.json'), 'utf8')) as { version?: unknown };
+      if (typeof raw?.version === 'string' && raw.version.trim()) {
+        diskVersion = cleanVersionString(raw.version);
+      }
+    } catch {
+      // ignore missing/unreadable plugin.json
+    }
+    try {
+      diskBuildId = fs.statSync(path.join(this.pluginRoot, 'dist', 'server.mjs')).mtimeMs.toString(36);
+    } catch {
+      // ignore missing dist/server.mjs
+    }
+    return { diskVersion, diskBuildId };
+  }
+
+  private async resolveProxyConfig(targetUrl: string): Promise<ProxyRoutingConfig> {
+    if (isLocalhostUrl(targetUrl)) return NO_PROXY;
     if (this.store) {
       const cfg = await this.store.getConfig();
       if (cfg.proxyEnabled) {
@@ -881,7 +707,6 @@ export class PluginUpdater {
         };
       }
     }
-
     const envProxy = (
       process.env.HTTPS_PROXY ||
       process.env.https_proxy ||
@@ -892,28 +717,25 @@ export class PluginUpdater {
     if (envProxy) {
       const check = validateProxyUrl(envProxy);
       if (check.ok) {
-        return {
-          proxyEnabled: true,
-          proxyUrl: check.normalized,
-          proxyPool: [],
-          proxyPoolStrategy: 'per_account',
-        };
+        return { proxyEnabled: true, proxyUrl: check.normalized, proxyPool: [], proxyPoolStrategy: 'per_account' };
       }
     }
-
-    return {
-      proxyEnabled: false,
-      proxyUrl: '',
-      proxyPool: [],
-      proxyPoolStrategy: 'per_account',
-    };
+    return NO_PROXY;
   }
 
-  private async fetchTextWithRedirects(initialUrl: string, maxBytes = 256 * 1024): Promise<string> {
+  private async fetchWithRedirects<T>(
+    initialUrl: string,
+    opts: {
+      timeoutMs: number;
+      accept: string;
+      checkAlternate?: boolean;
+      onError?: () => void;
+      onResponse: (resp: Awaited<ReturnType<typeof undiciFetch>>) => Promise<T>;
+    }
+  ): Promise<T> {
     if (!isAllowedDownloadUrl(initialUrl, this.allowLocalhost)) {
       throw new Error(`Blocked untrusted URL: ${scrubProxyCredentialsFromText(initialUrl)}`);
     }
-
     const proxyConfig = await this.resolveProxyConfig(initialUrl);
     const excludedNodeIds = new Set<string>();
     const maxAttempts = proxyConfig.proxyEnabled ? 2 : 1;
@@ -925,32 +747,26 @@ export class PluginUpdater {
             excludeNodeIds: excludedNodeIds.size > 0 ? excludedNodeIds : undefined,
           })
         : null;
-
       try {
         for (let hops = 0; hops <= 5; hops += 1) {
           const controller = new AbortController();
-          const timeoutId = setTimeout(() => controller.abort(), 15_000);
+          const timeoutId = setTimeout(() => controller.abort(), opts.timeoutMs);
           try {
             const init: UndiciRequestInit = {
               method: 'GET',
               redirect: 'manual',
               signal: controller.signal,
-              headers: {
-                'User-Agent': `agy-colab/${this.currentVersion}`,
-                Accept: 'text/plain, */*',
-              },
+              headers: { 'User-Agent': `agy-colab/${this.currentVersion}`, Accept: opts.accept },
               ...(selected && !isLocalhostUrl(currentUrl) ? { dispatcher: selected.dispatcher } : {}),
             };
             const resp = await this.fetchFn(currentUrl, init);
             if (resp.status >= 300 && resp.status < 400) {
               const loc = resp.headers.get('location');
               await resp.body?.cancel().catch(() => {});
-              if (!loc) {
-                throw new Error(`HTTP ${resp.status} redirect missing Location header.`);
-              }
+              if (!loc) throw new Error(`HTTP ${resp.status} redirect missing Location.`);
               const nextUrl = new URL(loc, currentUrl).href;
               if (!isAllowedRedirectUrl(nextUrl, this.allowLocalhost)) {
-                throw new Error(`Blocked insecure redirect URL: ${scrubProxyCredentialsFromText(nextUrl)}`);
+                throw new Error(`Blocked insecure redirect: ${scrubProxyCredentialsFromText(nextUrl)}`);
               }
               currentUrl = nextUrl;
               continue;
@@ -959,39 +775,55 @@ export class PluginUpdater {
               await resp.body?.cancel().catch(() => {});
               throw new Error(`HTTP ${resp.status} (${resp.statusText || 'error'})`);
             }
-            const buf = Buffer.from(await resp.arrayBuffer());
-            if (buf.length > maxBytes) {
-              throw new Error(`Response exceeds safety limit (${buf.length} bytes > ${maxBytes} bytes).`);
-            }
-            if (selected) {
-              this.proxyPool.recordSuccess(selected.node.id, 0);
-            }
-            return buf.toString('utf8');
+            const out = await opts.onResponse(resp);
+            if (selected) this.proxyPool.recordSuccess(selected.node.id, 0);
+            return out;
           } finally {
             clearTimeout(timeoutId);
           }
         }
-        throw new Error('Too many HTTP redirects while fetching release metadata.');
+        throw new Error('Too many HTTP redirects.');
       } catch (err) {
-        if (selected && attempt + 1 < maxAttempts) {
-          this.proxyPool.recordFailure(selected.node.id, err instanceof Error ? err.message : String(err));
-          excludedNodeIds.add(selected.node.id);
+        opts.onError?.();
+        if (selected) excludedNodeIds.add(selected.node.id);
+        const canRetry =
+          attempt + 1 < maxAttempts &&
+          selected &&
+          (!opts.checkAlternate || this.proxyPool.hasHealthyAlternate(proxyConfig, excludedNodeIds));
+        if (canRetry && selected) {
+          if (!opts.checkAlternate) {
+            this.proxyPool.recordFailure(selected.node.id, err instanceof Error ? err.message : String(err));
+          }
           continue;
         }
-        throw new Error(scrubProxyCredentialsFromText(formatReadableNetworkError(err)));
+        throw new Error(
+          scrubProxyCredentialsFromText(
+            opts.checkAlternate && err instanceof Error ? err.message : formatReadableNetworkError(err)
+          )
+        );
       }
     }
+    throw new Error('Request failed after proxy failover.');
+  }
 
-    throw new Error('Failed to fetch release metadata after proxy failover.');
+  private fetchTextWithRedirects(initialUrl: string, maxBytes = 256 * 1024): Promise<string> {
+    return this.fetchWithRedirects(initialUrl, {
+      timeoutMs: 15_000,
+      accept: 'text/plain, */*',
+      onResponse: async (resp) => {
+        const buf = Buffer.from(await resp.arrayBuffer());
+        if (buf.length > maxBytes) throw new Error(`Response exceeds safety limit (${buf.length} > ${maxBytes} B).`);
+        return buf.toString('utf8');
+      },
+    });
   }
 
   private async fetchReleaseMetadataViaWebFallback(targetTag?: string): Promise<GithubReleasePayload> {
     let tagName = targetTag?.trim() || '';
-
     if (!tagName) {
       const latestWebUrl = `${this.webBaseUrl}/${this.repo}/releases/latest`;
       if (!isAllowedDownloadUrl(latestWebUrl, this.allowLocalhost)) {
-        throw new Error(`Blocked untrusted release URL: ${scrubProxyCredentialsFromText(latestWebUrl)}`);
+        throw new Error(`Blocked untrusted URL: ${scrubProxyCredentialsFromText(latestWebUrl)}`);
       }
       const proxyConfig = await this.resolveProxyConfig(latestWebUrl);
       const selected = proxyConfig.proxyEnabled ? this.proxyPool.selectNode(proxyConfig) : null;
@@ -1002,26 +834,20 @@ export class PluginUpdater {
           method: 'GET',
           redirect: 'manual',
           signal: controller.signal,
-          headers: {
-            'User-Agent': `agy-colab/${this.currentVersion}`,
-          },
+          headers: { 'User-Agent': `agy-colab/${this.currentVersion}` },
           ...(selected && !isLocalhostUrl(latestWebUrl) ? { dispatcher: selected.dispatcher } : {}),
         });
         const loc = resp.headers.get('location');
         await resp.body?.cancel().catch(() => {});
         if (resp.status < 300 || resp.status >= 400 || !loc) {
-          throw new Error(
-            `GitHub API rate limit reached and web fallback (${latestWebUrl}) returned HTTP ${resp.status}.`
-          );
+          throw new Error(`GitHub API rate limit and web fallback returned HTTP ${resp.status}.`);
         }
         const resolvedLoc = new URL(loc, latestWebUrl).href;
         if (!isAllowedDownloadUrl(resolvedLoc, this.allowLocalhost)) {
-          throw new Error(`Blocked untrusted release redirect: ${scrubProxyCredentialsFromText(resolvedLoc)}`);
+          throw new Error(`Blocked untrusted redirect: ${scrubProxyCredentialsFromText(resolvedLoc)}`);
         }
         const tagMatch = resolvedLoc.match(/\/releases\/tag\/([^/?#]+)$/);
-        if (!tagMatch) {
-          throw new Error('Unable to parse release tag from GitHub latest release redirect.');
-        }
+        if (!tagMatch) throw new Error('Unable to parse release tag from GitHub redirect.');
         tagName = decodeURIComponent(tagMatch[1]);
       } finally {
         clearTimeout(timeoutId);
@@ -1032,9 +858,7 @@ export class PluginUpdater {
     const sumsUrl = `${this.webBaseUrl}/${this.repo}/releases/download/${encodedTag}/SHA256SUMS.txt`;
     const sumsText = await this.fetchTextWithRedirects(sumsUrl, 256 * 1024);
     const sums = parseSha256Sums(sumsText);
-    if (sums.size === 0) {
-      throw new Error(`Release ${tagName} SHA256SUMS.txt contained no valid checksum entries.`);
-    }
+    if (sums.size === 0) throw new Error(`Release ${tagName} SHA256SUMS.txt had no valid entries.`);
 
     const assets: GithubReleaseAsset[] = [];
     for (const [fileName, sha] of sums.entries()) {
@@ -1045,11 +869,7 @@ export class PluginUpdater {
         digest: `sha256:${sha}`,
       });
     }
-    assets.push({
-      name: 'SHA256SUMS.txt',
-      browser_download_url: sumsUrl,
-      size: Buffer.byteLength(sumsText, 'utf8'),
-    });
+    assets.push({ name: 'SHA256SUMS.txt', browser_download_url: sumsUrl, size: Buffer.byteLength(sumsText, 'utf8') });
 
     return {
       tag_name: tagName,
@@ -1066,47 +886,26 @@ export class PluginUpdater {
     const url = cleanTag
       ? `${this.apiBaseUrl}/repos/${this.repo}/releases/tags/${encodeURIComponent(cleanTag)}`
       : `${this.apiBaseUrl}/repos/${this.repo}/releases/latest`;
-
     const headers: Record<string, string> = {
       Accept: 'application/vnd.github+json',
       'User-Agent': `agy-colab/${this.currentVersion}`,
       'X-GitHub-Api-Version': '2022-11-28',
     };
-    const ghToken = (
-      process.env.AGY_COLAB_GITHUB_TOKEN ||
-      process.env.GITHUB_TOKEN ||
-      process.env.GH_TOKEN ||
-      ''
-    ).trim();
-    if (ghToken && this.apiBaseUrl === DEFAULT_GITHUB_API_BASE) {
-      headers.Authorization = `Bearer ${ghToken}`;
-    }
+    const ghToken = (process.env.AGY_COLAB_GITHUB_TOKEN || process.env.GITHUB_TOKEN || process.env.GH_TOKEN || '').trim();
+    if (ghToken && this.apiBaseUrl === DEFAULT_GITHUB_API_BASE) headers.Authorization = `Bearer ${ghToken}`;
 
-    const proxyConfig = await this.resolveProxyConfig(url);
     const res = await httpRequest(url, {
       method: 'GET',
       timeoutMs: 12000,
       retries: 1,
-      proxyConfig,
+      proxyConfig: await this.resolveProxyConfig(url),
       proxyPool: this.proxyPool,
       fetchFn: this.fetchFn,
       headers,
     });
-
-    if (res.status === 404) {
-      throw new Error(
-        cleanTag
-          ? `GitHub Release tag "${cleanTag}" was not found in ${this.repo}.`
-          : `No published GitHub Release found in ${this.repo}.`
-      );
-    }
-    if (res.status === 403 || res.status === 429) {
-      return this.fetchReleaseMetadataViaWebFallback(cleanTag);
-    }
-    if (!res.ok) {
-      throw new Error(`GitHub Release API returned HTTP ${res.status} (${res.statusText || 'error'}).`);
-    }
-
+    if (res.status === 404) throw new Error(cleanTag ? `Release "${cleanTag}" not found.` : `No release found in ${this.repo}.`);
+    if (res.status === 403 || res.status === 429) return this.fetchReleaseMetadataViaWebFallback(cleanTag);
+    if (!res.ok) throw new Error(`GitHub API HTTP ${res.status} (${res.statusText || 'error'}).`);
     const parsed = JSON.parse(res.text) as GithubReleasePayload;
     if (!parsed || typeof parsed.tag_name !== 'string' || !parsed.tag_name.trim()) {
       throw new Error('Invalid GitHub Release response (missing tag_name).');
@@ -1114,126 +913,42 @@ export class PluginUpdater {
     return parsed;
   }
 
-  private async downloadBinaryToFile(
-    initialUrl: string,
-    destPath: string,
-    maxBytes = MAX_ARCHIVE_BYTES
-  ): Promise<number> {
-    if (!isAllowedDownloadUrl(initialUrl, this.allowLocalhost)) {
-      throw new Error(`Blocked untrusted download URL: ${scrubProxyCredentialsFromText(initialUrl)}`);
-    }
-
-    const proxyConfig = await this.resolveProxyConfig(initialUrl);
-    const excludedNodeIds = new Set<string>();
-    const maxAttempts = proxyConfig.proxyEnabled ? 2 : 1;
-
-    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-      let currentUrl = initialUrl;
-      const selected = proxyConfig.proxyEnabled
-        ? this.proxyPool.selectNode(proxyConfig, {
-            excludeNodeIds: excludedNodeIds.size > 0 ? excludedNodeIds : undefined,
-          })
-        : null;
-
-      try {
-        for (let hops = 0; hops <= 5; hops += 1) {
-          const controller = new AbortController();
-          const timeoutId = setTimeout(() => controller.abort(), 90_000);
-          try {
-            const init: UndiciRequestInit = {
-              method: 'GET',
-              redirect: 'manual',
-              signal: controller.signal,
-              headers: {
-                'User-Agent': `agy-colab/${this.currentVersion}`,
-                Accept: 'application/octet-stream',
-              },
-              ...(selected && !isLocalhostUrl(currentUrl) ? { dispatcher: selected.dispatcher } : {}),
-            };
-            const resp = await this.fetchFn(currentUrl, init);
-
-            if (resp.status >= 300 && resp.status < 400) {
-              const loc = resp.headers.get('location');
-              await resp.body?.cancel().catch(() => {});
-              if (!loc) {
-                throw new Error(`HTTP ${resp.status} redirect missing Location header.`);
-              }
-              const nextUrl = new URL(loc, currentUrl).href;
-              if (!isAllowedRedirectUrl(nextUrl, this.allowLocalhost)) {
-                throw new Error(`Blocked insecure redirect URL: ${scrubProxyCredentialsFromText(nextUrl)}`);
-              }
-              currentUrl = nextUrl;
-              continue;
-            }
-
-            if (!resp.ok) {
-              await resp.body?.cancel().catch(() => {});
-              throw new Error(`Download failed with HTTP ${resp.status} (${resp.statusText || 'error'}).`);
-            }
-
-            const contentLengthRaw = resp.headers.get('content-length');
-            if (contentLengthRaw) {
-              const declared = Number(contentLengthRaw);
-              if (Number.isFinite(declared) && declared > maxBytes) {
-                await resp.body?.cancel().catch(() => {});
-                throw new Error(
-                  `Release archive exceeds safety limit (${declared} bytes > ${maxBytes} bytes).`
-                );
-              }
-            }
-
-            if (!resp.body) {
-              const buf = Buffer.from(await resp.arrayBuffer());
-              if (buf.length > maxBytes) {
-                throw new Error(`Release archive exceeds safety limit (${buf.length} bytes).`);
-              }
-              fs.writeFileSync(destPath, buf);
-              return buf.length;
-            }
-
-            const reader = resp.body.getReader();
-            const fd = fs.openSync(destPath, 'w');
-            let totalBytes = 0;
-            try {
-              while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                if (!value) continue;
-                totalBytes += value.byteLength;
-                if (totalBytes > maxBytes) {
-                  throw new Error(`Release archive exceeds safety limit (> ${maxBytes} bytes).`);
-                }
-                fs.writeFileSync(fd, value);
-              }
-            } finally {
-              fs.closeSync(fd);
-            }
-            return totalBytes;
-          } finally {
-            clearTimeout(timeoutId);
+  private downloadBinaryToFile(initialUrl: string, destPath: string, maxBytes = MAX_ARCHIVE_BYTES): Promise<number> {
+    return this.fetchWithRedirects(initialUrl, {
+      timeoutMs: 90_000,
+      accept: 'application/octet-stream',
+      checkAlternate: true,
+      onError: () => removeEntrySafe(destPath),
+      onResponse: async (resp) => {
+        const declared = Number(resp.headers.get('content-length') || '');
+        if (Number.isFinite(declared) && declared > maxBytes) {
+          await resp.body?.cancel().catch(() => {});
+          throw new Error(`Archive exceeds safety limit (${declared} > ${maxBytes} B).`);
+        }
+        if (!resp.body) {
+          const buf = Buffer.from(await resp.arrayBuffer());
+          if (buf.length > maxBytes) throw new Error(`Archive exceeds safety limit (${buf.length} B).`);
+          fs.writeFileSync(destPath, buf);
+          return buf.length;
+        }
+        const reader = resp.body.getReader();
+        const fd = fs.openSync(destPath, 'w');
+        let totalBytes = 0;
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!value) continue;
+            totalBytes += value.byteLength;
+            if (totalBytes > maxBytes) throw new Error(`Archive exceeds safety limit (> ${maxBytes} B).`);
+            fs.writeFileSync(fd, value);
           }
+        } finally {
+          fs.closeSync(fd);
         }
-        throw new Error('Too many redirects while downloading release archive.');
-      } catch (err) {
-        removeEntrySafe(destPath);
-        if (selected) {
-          excludedNodeIds.add(selected.node.id);
-        }
-        if (
-          attempt + 1 < maxAttempts &&
-          selected &&
-          this.proxyPool.hasHealthyAlternate(proxyConfig, excludedNodeIds)
-        ) {
-          continue;
-        }
-        const safeMsg = scrubProxyCredentialsFromText(
-          err instanceof Error ? err.message : formatReadableNetworkError(err)
-        );
-        throw new Error(safeMsg);
-      }
-    }
-
-    throw new Error('Failed to download release archive.');
+        return totalBytes;
+      },
+    });
   }
 
   private async fetchChecksumMap(checksumAsset: GithubReleaseAsset): Promise<Map<string, string>> {
@@ -1243,28 +958,29 @@ export class PluginUpdater {
     const tmpFile = path.join(os.tmpdir(), `agy-colab-sums-${crypto.randomUUID()}.txt`);
     try {
       await this.downloadBinaryToFile(checksumAsset.browser_download_url, tmpFile, 256 * 1024);
-      const text = fs.readFileSync(tmpFile, 'utf8');
-      const map = parseSha256Sums(text);
-      if (map.size === 0) {
-        throw new Error('SHA256SUMS.txt contained no valid SHA-256 entries.');
-      }
+      const map = parseSha256Sums(fs.readFileSync(tmpFile, 'utf8'));
+      if (map.size === 0) throw new Error('SHA256SUMS.txt contained no valid SHA-256 entries.');
       return map;
     } finally {
       removeEntrySafe(tmpFile);
     }
   }
 
-  private buildCheckResult(
-    release: GithubReleasePayload | null,
-    fromCache: boolean,
-    error: string | null = null
-  ): UpdateCheckResult {
+  private buildCheckResult(release: GithubReleasePayload | null, fromCache: boolean, error: string | null = null): UpdateCheckResult {
     const modeInfo = detectInstallMode(this.pluginRoot);
-    const effectiveInstalled = this.appliedVersion || this.currentVersion;
+    const { diskVersion, diskBuildId } = this.getDiskState();
+    const versionDrifted = Boolean(diskVersion && diskVersion !== this.currentVersion);
+    const buildDrifted = Boolean(
+      this.serverBuildId &&
+        diskBuildId &&
+        diskBuildId !== this.serverBuildId &&
+        modeInfo.installMode === 'portable'
+    );
+    const restartRequired = Boolean(this.appliedVersion || versionDrifted || buildDrifted);
+    const appliedVersion = restartRequired ? this.appliedVersion || diskVersion || this.currentVersion : null;
+    const effectiveInstalled = appliedVersion || this.currentVersion;
     const latestVersion = release ? cleanVersionString(release.tag_name) : null;
-    const updateAvailable =
-      latestVersion !== null ? compareSemver(latestVersion, effectiveInstalled) > 0 : false;
-
+    const updateAvailable = latestVersion !== null && compareSemver(latestVersion, effectiveInstalled) > 0;
     const selected = release
       ? selectReleaseAsset(release.assets || [], this.platform)
       : { archiveAsset: null, archiveFormat: null, checksumAsset: null };
@@ -1281,8 +997,8 @@ export class PluginUpdater {
     if (canAutoUpdate && release && (!selected.archiveAsset || !selected.checksumAsset)) {
       canAutoUpdate = false;
       autoUpdateBlockedReason = !selected.archiveAsset
-        ? 'Release does not contain a compatible agy-colab archive asset.'
-        : 'Release is missing SHA256SUMS.txt required for verified updates.';
+        ? 'Release lacks a compatible agy-colab archive asset.'
+        : 'Release is missing SHA256SUMS.txt.';
     }
 
     return {
@@ -1302,40 +1018,40 @@ export class PluginUpdater {
       installMode: modeInfo.installMode,
       canAutoUpdate,
       autoUpdateBlockedReason,
-      appliedVersion: this.appliedVersion,
-      restartRequired: Boolean(this.appliedVersion),
+      appliedVersion,
+      restartRequired,
       checkedAt: new Date(this.nowFn()).toISOString(),
       fromCache,
       error,
+      ...(this.serverBuildId !== undefined ? { serverBuildId: this.serverBuildId } : {}),
+      diskVersion,
+      diskBuildId,
+      hotReloadSupported: this.hotReloadSupported,
+      pid: process.pid,
     };
   }
 
   async checkForUpdate(options?: { force?: boolean }): Promise<UpdateCheckResult> {
-    const force = Boolean(options?.force);
     const now = this.nowFn();
-
-    if (!force && this.cachedCheck && now - this.cachedCheck.cachedAtMs < UPDATE_CHECK_TTL_MS) {
+    if (!options?.force && this.cachedCheck && now - this.cachedCheck.cachedAtMs < UPDATE_CHECK_TTL_MS) {
       return this.buildCheckResult(this.cachedCheck.release, true, null);
     }
-
     try {
       const release = await this.fetchReleaseMetadata();
       const result = this.buildCheckResult(release, false, null);
       this.cachedCheck = { result, cachedAtMs: now, release };
       return result;
     } catch (err) {
-      const safeErr = scrubProxyCredentialsFromText(
-        err instanceof Error ? err.message : String(err || 'Unknown update check error')
+      return this.buildCheckResult(
+        null,
+        false,
+        scrubProxyCredentialsFromText(err instanceof Error ? err.message : String(err || 'Update check error'))
       );
-      return this.buildCheckResult(null, false, safeErr);
     }
   }
 
   async applyUpdate(options?: { targetTag?: string; force?: boolean }): Promise<UpdateApplyResult> {
-    if (this.inFlightApply) {
-      throw new Error('Another plugin update is already in progress.');
-    }
-
+    if (this.inFlightApply) throw new Error('Another plugin update is already in progress.');
     const job = this.runApplyUpdate(options).finally(() => {
       this.inFlightApply = null;
     });
@@ -1343,61 +1059,39 @@ export class PluginUpdater {
     return job;
   }
 
-  private async runApplyUpdate(options?: {
-    targetTag?: string;
-    force?: boolean;
-  }): Promise<UpdateApplyResult> {
+  private async runApplyUpdate(options?: { targetTag?: string; force?: boolean }): Promise<UpdateApplyResult> {
     const modeInfo = detectInstallMode(this.pluginRoot);
     if (!modeInfo.canAutoUpdate) {
-      throw new Error(modeInfo.autoUpdateBlockedReason || 'Auto-update is not permitted for this install mode.');
+      throw new Error(modeInfo.autoUpdateBlockedReason || 'Auto-update blocked for this install mode.');
     }
-
     if (this.racer?.isRunning()) {
       throw new Error('Cannot apply plugin update while an emergency GPU race is running. Stop the race first.');
     }
 
     const force = Boolean(options?.force);
-    const targetTag = options?.targetTag?.trim() || undefined;
-    const release = await this.fetchReleaseMetadata(targetTag);
+    const release = await this.fetchReleaseMetadata(options?.targetTag?.trim() || undefined);
     const targetVersion = cleanVersionString(release.tag_name);
     const effectiveInstalled = this.appliedVersion || this.currentVersion;
-
     if (!force && compareSemver(targetVersion, effectiveInstalled) <= 0) {
-      throw new Error(
-        `Already at version v${effectiveInstalled} (target release is ${release.tag_name}). Pass force=true to reinstall.`
-      );
+      throw new Error(`Already at v${effectiveInstalled} (target ${release.tag_name}). Pass force=true to reinstall.`);
     }
 
-    const { archiveAsset, archiveFormat, checksumAsset } = selectReleaseAsset(
-      release.assets || [],
-      this.platform
-    );
+    const { archiveAsset, archiveFormat, checksumAsset } = selectReleaseAsset(release.assets || [], this.platform);
     if (!archiveAsset || !archiveFormat) {
-      throw new Error(
-        `Release ${release.tag_name} does not provide a compatible portable archive for ${this.platform}.`
-      );
+      throw new Error(`Release ${release.tag_name} has no compatible archive for ${this.platform}.`);
     }
     if (!checksumAsset) {
-      throw new Error(
-        `Release ${release.tag_name} is missing SHA256SUMS.txt; refusing unverified update (fail-closed).`
-      );
+      throw new Error(`Release ${release.tag_name} is missing SHA256SUMS.txt (fail-closed).`);
     }
 
-    const checksumMap = await this.fetchChecksumMap(checksumAsset);
-    const expectedSha = checksumMap.get(archiveAsset.name);
+    const expectedSha = (await this.fetchChecksumMap(checksumAsset)).get(archiveAsset.name);
     if (!expectedSha) {
-      throw new Error(
-        `SHA256SUMS.txt does not contain a checksum entry for ${archiveAsset.name}; refusing unverified update.`
-      );
+      throw new Error(`SHA256SUMS.txt missing checksum for ${archiveAsset.name}.`);
     }
-
-    // If GitHub Release asset metadata also includes a sha256 digest, cross-check it as well
     if (typeof archiveAsset.digest === 'string' && archiveAsset.digest.startsWith('sha256:')) {
-      const apiDigest = archiveAsset.digest.slice('sha256:'.length).trim().toLowerCase();
+      const apiDigest = archiveAsset.digest.slice(7).trim().toLowerCase();
       if (apiDigest && apiDigest !== expectedSha) {
-        throw new Error(
-          `Checksum mismatch between GitHub asset digest and SHA256SUMS.txt for ${archiveAsset.name}.`
-        );
+        throw new Error(`Checksum mismatch between asset digest and SHA256SUMS.txt for ${archiveAsset.name}.`);
       }
     }
 
@@ -1405,14 +1099,11 @@ export class PluginUpdater {
     try {
       const archivePath = path.join(stagingDir, archiveAsset.name);
       const extractDir = path.join(stagingDir, 'extracted');
-
       await this.downloadBinaryToFile(archiveAsset.browser_download_url, archivePath, MAX_ARCHIVE_BYTES);
 
       const actualSha = sha256File(archivePath);
       if (actualSha !== expectedSha) {
-        throw new Error(
-          `SHA-256 verification failed for ${archiveAsset.name}: expected ${expectedSha}, got ${actualSha}.`
-        );
+        throw new Error(`SHA-256 verification failed for ${archiveAsset.name}: expected ${expectedSha}, got ${actualSha}.`);
       }
 
       extractArchiveSafely(archivePath, archiveFormat, extractDir, this.platform);
@@ -1425,11 +1116,7 @@ export class PluginUpdater {
       swapBundleWithRollback(bundleRoot, this.pluginRoot, validatedVersion, this.beforeEntryCopy);
 
       this.appliedVersion = validatedVersion;
-      this.cachedCheck = {
-        result: this.buildCheckResult(release, false, null),
-        cachedAtMs: this.nowFn(),
-        release,
-      };
+      this.cachedCheck = { result: this.buildCheckResult(release, false, null), cachedAtMs: this.nowFn(), release };
 
       return {
         updated: true,
@@ -1443,6 +1130,8 @@ export class PluginUpdater {
         previousInstallMode: modeInfo.installMode,
         restartRequired: true,
         appliedAt: new Date(this.nowFn()).toISOString(),
+        hotReloadSupported: this.hotReloadSupported,
+        hotReloadScheduled: false,
         message: `Updated agy-colab from v${this.currentVersion} to v${validatedVersion} (SHA-256 verified). Toggle agy-colab off/on in Antigravity Plugins Manager to load the new server.`,
       };
     } finally {

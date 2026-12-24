@@ -185,6 +185,9 @@ test('MCP stdio server initializes with MCP-App capabilities, serves ui:// resou
     assert.ok(byName.app_apply_update, 'app_apply_update must exist');
     assert.deepEqual(byName.app_apply_update._meta?.ui?.visibility, ['app']);
 
+    assert.ok(byName.app_reload_server, 'app_reload_server must exist');
+    assert.deepEqual(byName.app_reload_server._meta?.ui?.visibility, ['app']);
+
     assert.ok(byName.app_account_remove, 'app_account_remove must exist');
     assert.deepEqual(byName.app_account_remove._meta?.ui?.visibility, ['app']);
 
@@ -263,7 +266,7 @@ test('MCP stdio server initializes with MCP-App capabilities, serves ui:// resou
     const colabTools = toolsRes.tools.filter((t) => t.name.startsWith('colab_'));
     const appTools = toolsRes.tools.filter((t) => t.name.startsWith('app_'));
     assert.equal(colabTools.length, 18, `Expected 18 colab_* tools, got ${colabTools.length}`);
-    assert.equal(appTools.length, 33, `Expected 33 app_* tools, got ${appTools.length}`);
+    assert.equal(appTools.length, 34, `Expected 34 app_* tools, got ${appTools.length}`);
 
     // Verify app_test_race_notify stays app-only and no colab_* tool exposes notify test/config
     assert.ok(byName.app_test_race_notify, 'app_test_race_notify must exist');
@@ -583,6 +586,7 @@ test('Plain MCP stdio client hides all app_* tools with zero list_changed notifi
     for (const callSpec of [
       { name: 'app_get_dashboard', arguments: {} },
       { name: 'app_account_remove', arguments: { accountId: 'nonexistent' } },
+      { name: 'app_reload_server', arguments: {} },
     ]) {
       let rejected = false;
       try {

@@ -26,6 +26,7 @@ import { DashboardCache } from './state/dashboard-cache.js';
 import { PluginStore } from './state/store.js';
 import { registerAgentTools } from './tools/agent-tools.js';
 import { registerAppOnlyTools } from './tools/app-tools.js';
+import { runStdioSupervisor } from './stdio-supervisor.js';
 import {
   closeInProcessLoopbackUiServers,
   openLoopbackUiPanel,
@@ -149,9 +150,18 @@ async function main(): Promise<void> {
       await executor.trySilentAutoMountDrive(card.endpoint);
     },
   });
+  const isSupervised = process.env.AGY_COLAB_SUPERVISED === '1' && typeof process.send === 'function';
+  const requestHotReload = (reason: string): void => {
+    if (isSupervised) {
+      process.send?.({ type: 'agy-colab:hot-reload', reason });
+    }
+  };
   const updater = new PluginUpdater({
     pluginRoot: PLUGIN_ROOT,
     currentVersion: bootVersion,
+    serverBuildId: SERVER_BOOT_BUILD_ID,
+    hotReloadSupported: isSupervised,
+    onRequestHotReload: isSupervised ? requestHotReload : undefined,
     store,
     racer,
   });
@@ -189,6 +199,16 @@ async function main(): Promise<void> {
   process.stdin.once('close', () => {
     void gracefulShutdown('stdin:close');
   });
+  if (isSupervised) {
+    process.on('message', (msg: unknown) => {
+      if (msg && typeof msg === 'object' && (msg as { type?: unknown }).type === 'agy-colab:shutdown-for-reload') {
+        void gracefulShutdown('hot-reload');
+      }
+    });
+    process.once('disconnect', () => {
+      void gracefulShutdown('ipc:disconnect');
+    });
+  }
 
   const server = new McpServer(
     {
@@ -315,8 +335,16 @@ async function main(): Promise<void> {
 }
 
 if (isMainEntrypoint()) {
-  main().catch((err) => {
-    console.error('[agy-colab] Fatal error:', err);
-    process.exit(1);
-  });
+  const isWorker =
+    process.argv.includes('--mcp-worker') ||
+    process.env.AGY_COLAB_MCP_WORKER === '1' ||
+    process.env.AGY_COLAB_NO_SUPERVISOR === '1';
+  if (isWorker) {
+    main().catch((err) => {
+      console.error('[agy-colab] Fatal error:', err);
+      process.exit(1);
+    });
+  } else {
+    runStdioSupervisor(SERVER_ENTRY_PATH);
+  }
 }

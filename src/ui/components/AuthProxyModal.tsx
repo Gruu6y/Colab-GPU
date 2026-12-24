@@ -33,9 +33,12 @@ interface AuthProxyModalProps {
   updateInfo?: UpdateCheckResult | null;
   updateChecking?: boolean;
   updateApplying?: boolean;
+  updateReloading?: boolean;
+  hotReloadSucceededVersion?: string | null;
   isRaceRunning?: boolean;
   onCheckUpdate?: (force?: boolean) => Promise<void> | void;
   onApplyUpdate?: (opts?: { force?: boolean }) => Promise<void> | void;
+  onReloadServer?: (opts?: { force?: boolean }) => Promise<void> | void;
   onClose: () => void;
   onConfigUpdated: (next: PluginConfig) => void;
   onUpdateAccountNote: (accountId: string, note: string) => Promise<void> | void;
@@ -255,9 +258,12 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
   updateInfo = null,
   updateChecking = false,
   updateApplying = false,
+  updateReloading = false,
+  hotReloadSucceededVersion = null,
   isRaceRunning = false,
   onCheckUpdate,
   onApplyUpdate,
+  onReloadServer,
   onClose,
   onConfigUpdated,
   onUpdateAccountNote,
@@ -402,7 +408,7 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
     if (!open) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
-      if (busy || probingPool || updateApplying) return;
+      if (busy || probingPool || updateApplying || updateReloading) return;
       if (renamingId) {
         e.preventDefault();
         setRenamingId(null);
@@ -428,7 +434,7 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [open, busy, probingPool, updateApplying, renamingId, confirmDeleteId, forceDeletePrompt, forceFreezePrompt, onClose]);
+  }, [open, busy, probingPool, updateApplying, updateReloading, renamingId, confirmDeleteId, forceDeletePrompt, forceFreezePrompt, onClose]);
 
   const effectivePoolSnapshot = probedPool || proxyPoolStatus || null;
 
@@ -1067,7 +1073,7 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
     <div
       className="modal-backdrop"
       onClick={() => {
-        if (!busy && !probingPool && !updateApplying) onClose();
+        if (!busy && !probingPool && !updateApplying && !updateReloading) onClose();
       }}
     >
       <div
@@ -1083,7 +1089,7 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
           <button
             type="button"
             className="btn"
-            disabled={busy || probingPool || updateApplying}
+            disabled={busy || probingPool || updateApplying || updateReloading}
             onClick={onClose}
           >
             {pick('✕ 关闭', '✕ Close')}
@@ -2080,184 +2086,260 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
           </div>
         )}
 
-        {tab === 'update' && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div className="update-summary-card">
-              <div className="update-summary-head">
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                  <strong style={{ fontSize: 13.5 }}>
-                    {pick('Colab GPU (agy-colab)', 'Colab GPU (agy-colab)')}
-                  </strong>
-                  <span className="badge tabular">
-                    {isEn
-                      ? `Running v${updateInfo?.currentVersion || pluginVersion || '--'}`
-                      : `当前运行 v${updateInfo?.currentVersion || pluginVersion || '--'}`}
-                  </span>
-                  {updateInfo?.restartRequired && updateInfo.appliedVersion ? (
-                    <span className="badge ok tabular">
+        {tab === 'update' && (() => {
+          const pendingDiskVersion =
+            updateInfo?.appliedVersion || updateInfo?.diskVersion || updateInfo?.currentVersion || pluginVersion || '--';
+          const canHotReloadNow =
+            Boolean(updateInfo?.restartRequired) && updateInfo?.hotReloadSupported !== false;
+          const isWorkspaceInstall = /[\\/]\.agents[\\/]plugins[\\/]/i.test(
+            updateInfo?.installDir || ''
+          );
+          const showHotReloadConfirm =
+            !updateReloading && Boolean(hotReloadSucceededVersion) && !updateInfo?.restartRequired;
+
+          return (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div className="update-summary-card">
+                <div className="update-summary-head">
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <strong style={{ fontSize: 13.5 }}>
+                      {pick('Colab GPU (agy-colab)', 'Colab GPU (agy-colab)')}
+                    </strong>
+                    <span className="badge tabular">
                       {isEn
-                        ? `✓ Installed v${updateInfo.appliedVersion} · Reload Required`
-                        : `✓ 已安装 v${updateInfo.appliedVersion} · 待重载`}
+                        ? `Running v${updateInfo?.currentVersion || pluginVersion || '--'}`
+                        : `当前运行 v${updateInfo?.currentVersion || pluginVersion || '--'}`}
                     </span>
-                  ) : updateInfo?.updateAvailable && updateInfo.latestVersion ? (
-                    <span className="badge race tabular">
-                      {isEn
-                        ? `⬆ Update Ready: v${updateInfo.latestVersion}`
-                        : `⬆ 发现新版 v${updateInfo.latestVersion}`}
+                    {updateReloading ? (
+                      <span className="badge race tabular">
+                        {pick('⚡ 正在无感热切换 MCP 服务端…', '⚡ Hot-swapping MCP server…')}
+                      </span>
+                    ) : updateInfo?.restartRequired ? (
+                      <span className="badge ok tabular">
+                        {isEn
+                          ? `✓ Disk v${pendingDiskVersion} · ${canHotReloadNow ? 'Ready to Hot-Reload' : 'Reload Required'}`
+                          : `✓ 磁盘 v${pendingDiskVersion} · ${canHotReloadNow ? '可无感热重载' : '待重载'}`}
+                      </span>
+                    ) : showHotReloadConfirm ? (
+                      <span className="badge ok tabular">
+                        {isEn
+                          ? `✓ Hot-Reloaded v${hotReloadSucceededVersion}`
+                          : `✓ 已无感热切换 v${hotReloadSucceededVersion}`}
+                      </span>
+                    ) : updateInfo?.updateAvailable && updateInfo.latestVersion ? (
+                      <span className="badge race tabular">
+                        {isEn
+                          ? `⬆ Update Ready: v${updateInfo.latestVersion}`
+                          : `⬆ 发现新版 v${updateInfo.latestVersion}`}
+                      </span>
+                    ) : updateInfo && !updateInfo.error && updateInfo.latestVersion ? (
+                      <span className="badge ok">
+                        {pick('✓ 已是最新版本', '✓ Up to date')}
+                      </span>
+                    ) : null}
+                  </div>
+
+                  {updateInfo?.installMode && (
+                    <span className="badge">
+                      {formatInstallModeLabel(updateInfo.installMode, isEn)}
                     </span>
-                  ) : updateInfo && !updateInfo.error && updateInfo.latestVersion ? (
-                    <span className="badge ok">
-                      {pick('✓ 已是最新版本', '✓ Up to date')}
-                    </span>
-                  ) : null}
+                  )}
                 </div>
 
-                {updateInfo?.installMode && (
-                  <span className="badge">
-                    {formatInstallModeLabel(updateInfo.installMode, isEn)}
-                  </span>
-                )}
-              </div>
-
-              <div className="update-meta-grid tabular">
-                <div>
-                  <span className="update-meta-label">{pick('最新发行版', 'Latest Release')}</span>
-                  <span className="update-meta-value">
-                    {updateInfo?.latestVersion
-                      ? `v${updateInfo.latestVersion}${updateInfo.publishedAt ? ` (${updateInfo.publishedAt.slice(0, 10)})` : ''}`
-                      : updateChecking
-                        ? pick('检查中…', 'Checking…')
-                        : '--'}
-                  </span>
-                </div>
-                <div>
-                  <span className="update-meta-label">{pick('发行包 & 校验', 'Asset & Integrity')}</span>
-                  <span className="update-meta-value mono">
-                    {updateInfo?.assetName
-                      ? `${updateInfo.assetName} (${formatByteSize(updateInfo.assetSizeBytes)})${updateInfo.hasChecksum ? ' · SHA-256 ✓' : ''}`
-                      : '--'}
-                  </span>
-                </div>
-                {updateInfo?.installDir && (
-                  <div style={{ gridColumn: '1 / -1' }}>
-                    <span className="update-meta-label">{pick('安装目录', 'Install Directory')}</span>
-                    <span className="update-meta-value mono" title={updateInfo.installDir}>
-                      {updateInfo.installDir}
+                <div className="update-meta-grid tabular">
+                  <div>
+                    <span className="update-meta-label">{pick('最新发行版', 'Latest Release')}</span>
+                    <span className="update-meta-value">
+                      {updateInfo?.latestVersion
+                        ? `v${updateInfo.latestVersion}${updateInfo.publishedAt ? ` (${updateInfo.publishedAt.slice(0, 10)})` : ''}`
+                        : updateChecking
+                          ? pick('检查中…', 'Checking…')
+                          : '--'}
                     </span>
                   </div>
-                )}
+                  <div>
+                    <span className="update-meta-label">{pick('发行包 & 校验', 'Asset & Integrity')}</span>
+                    <span className="update-meta-value mono">
+                      {updateInfo?.assetName
+                        ? `${updateInfo.assetName} (${formatByteSize(updateInfo.assetSizeBytes)})${updateInfo.hasChecksum ? ' · SHA-256 ✓' : ''}`
+                        : '--'}
+                    </span>
+                  </div>
+                  {updateInfo?.installDir && (
+                    <div style={{ gridColumn: '1 / -1' }}>
+                      <span className="update-meta-label">{pick('安装目录', 'Install Directory')}</span>
+                      <span className="update-meta-value mono" title={updateInfo.installDir}>
+                        {updateInfo.installDir}
+                      </span>
+                    </div>
+                  )}
+                </div>
               </div>
-            </div>
 
-            {updateInfo?.restartRequired && updateInfo.appliedVersion && (
-              <div
-                className="badge ok"
-                style={{ padding: '8px 10px', borderRadius: 6, whiteSpace: 'normal', lineHeight: 1.5 }}
-                role="status"
-              >
-                {isLoopbackConsole
-                  ? isEn
-                    ? `v${updateInfo.appliedVersion} has been verified (SHA-256) and installed to disk. Restart your MCP host session (Codex / DSH) and refresh this page to activate. All accounts & settings in plugin_data are preserved.`
-                    : `v${updateInfo.appliedVersion} 已通过 SHA-256 校验并写入插件目录。重启当前宿主（Codex / DSH）MCP 会话并刷新此页面生效；plugin_data 中的账号凭据与配置均完整保留。`
-                  : isEn
-                    ? `v${updateInfo.appliedVersion} has been verified (SHA-256) and installed to disk. Toggle agy-colab off and back on in Antigravity Plugins Manager (or reload the window) to activate the new server. All accounts & settings in plugin_data are preserved.`
-                    : `v${updateInfo.appliedVersion} 已通过 SHA-256 校验并写入插件目录。请在 Antigravity Plugins Manager 中关闭再开启 agy-colab（或重载窗口）即可生效；plugin_data 中的账号凭据与配置均完整保留。`}
-              </div>
-            )}
-
-            {updateInfo?.error && (
-              <div
-                className="badge crit"
-                style={{ padding: '7px 10px', borderRadius: 6, whiteSpace: 'normal', lineHeight: 1.45 }}
-                role="alert"
-              >
-                {pick(`检查更新失败：${updateInfo.error}`, `Update check failed: ${updateInfo.error}`)}
-              </div>
-            )}
-
-            {updateInfo && !updateInfo.canAutoUpdate && updateInfo.autoUpdateBlockedReason && (
-              <div
-                className="badge run"
-                style={{ padding: '7px 10px', borderRadius: 6, whiteSpace: 'normal', lineHeight: 1.45 }}
-              >
-                {updateInfo.installMode === 'source-checkout'
-                  ? pick(
-                      '当前处于源码仓库目录模式（检测到 .git 或 src/），已锁定禁止覆盖源码。请使用 git pull && npm run build 更新，或通过便携版安装后启用面板一键更新。',
-                      updateInfo.autoUpdateBlockedReason
-                    )
-                  : updateInfo.autoUpdateBlockedReason}
-              </div>
-            )}
-
-            {isRaceRunning && updateInfo?.updateAvailable && updateInfo.canAutoUpdate && (
-              <div
-                className="badge run"
-                style={{ padding: '7px 10px', borderRadius: 6, whiteSpace: 'normal' }}
-              >
-                {pick(
-                  '当前有抢卡任务正在运行，请先停止抢卡后再执行一键更新。',
-                  'A GPU race is currently running. Stop the race before applying an update.'
-                )}
-              </div>
-            )}
-
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={updateChecking || updateApplying}
-                  onClick={() => void onCheckUpdate?.(true)}
+              {updateReloading && (
+                <div
+                  className="badge race"
+                  style={{ padding: '8px 10px', borderRadius: 6, whiteSpace: 'normal', lineHeight: 1.5 }}
+                  role="status"
                 >
-                  {updateChecking ? pick('检查中…', 'Checking…') : pick('↻ 立即检查更新', '↻ Check for Updates')}
-                </button>
-                {updateInfo?.releaseUrl && (
+                  {pick(
+                    '⚡ 正在无感热切换 MCP 服务端… 请稍候片刻（无需重启 Antigravity，plugin_data 账号与在用 GPU 保活完全保留）。',
+                    '⚡ Hot-swapping MCP server… Please wait a moment (zero Antigravity restart; all plugin_data accounts & active GPU keep-alive stay intact).'
+                  )}
+                </div>
+              )}
+
+              {showHotReloadConfirm && (
+                <div
+                  className="badge ok"
+                  style={{ padding: '8px 10px', borderRadius: 6, whiteSpace: 'normal', lineHeight: 1.5 }}
+                  role="status"
+                >
+                  {isEn
+                    ? `✓ MCP server hot-reloaded to v${hotReloadSucceededVersion} with zero Antigravity restart (all plugin_data accounts & active GPU keep-alive preserved; close and reopen this sidecar panel anytime to refresh frontend UI assets).`
+                    : `✓ MCP 服务端已无感热切换至 v${hotReloadSucceededVersion}（无需重启 Antigravity，plugin_data 账号与在用 GPU 保活完全保留；如需同步刷新右侧面板前端样式，关闭并重新打开面板即可）。`}
+                </div>
+              )}
+
+              {!updateReloading && updateInfo?.restartRequired && (
+                <div
+                  className="badge ok"
+                  style={{ padding: '8px 10px', borderRadius: 6, whiteSpace: 'normal', lineHeight: 1.5 }}
+                  role="status"
+                >
+                  {canHotReloadNow
+                    ? updateInfo.appliedVersion
+                      ? isEn
+                        ? `v${updateInfo.appliedVersion} has been verified (SHA-256) and installed to disk. Click "⚡ Hot-Reload Now" below to swap the MCP server live without restarting Antigravity (all plugin_data accounts & active GPU keep-alive preserved).`
+                        : `v${updateInfo.appliedVersion} 已通过 SHA-256 校验并写入插件目录。点击下方「⚡ 立即无感热重载」即可免重启 Antigravity 切换至新版服务端（plugin_data 账号与在用 GPU 保活完整保留）。`
+                      : isEn
+                        ? `A newer plugin build on disk (v${pendingDiskVersion}) differs from the running MCP worker. Click "⚡ Hot-Reload Now" below to activate it live with zero Antigravity restart.`
+                        : `检测到磁盘插件目录已更新至新构建（v${pendingDiskVersion}），与当前运行中的 MCP 服务端不一致。点击下方「⚡ 立即无感热重载」即可免重启 Antigravity 立即生效。`
+                    : isLoopbackConsole
+                      ? isEn
+                        ? `${updateInfo.appliedVersion ? `v${updateInfo.appliedVersion} has been verified (SHA-256) and installed to disk.` : `A newer plugin build (v${pendingDiskVersion}) is installed on disk.`} Restart your MCP host session (Codex / DSH) and refresh this page to activate. All accounts & settings in plugin_data are preserved.`
+                        : `${updateInfo.appliedVersion ? `v${updateInfo.appliedVersion} 已通过 SHA-256 校验并写入插件目录。` : `磁盘插件目录已更新至新构建（v${pendingDiskVersion}）。`}请重启当前宿主（Codex / DSH）MCP 会话并刷新此页面生效；plugin_data 中的账号凭据与配置均完整保留。`
+                      : isWorkspaceInstall
+                        ? isEn
+                          ? `${updateInfo.appliedVersion ? `v${updateInfo.appliedVersion} has been verified (SHA-256) and installed to disk.` : `A newer plugin build (v${pendingDiskVersion}) is installed on disk.`} This workspace plugin (.agents/plugins/agy-colab) was started without the zero-restart supervisor and requires one final Antigravity restart to activate zero-restart hot-reload for all future updates. All accounts & settings in plugin_data are preserved.`
+                          : `${updateInfo.appliedVersion ? `v${updateInfo.appliedVersion} 已通过 SHA-256 校验并写入插件目录。` : `磁盘插件目录已更新至新构建（v${pendingDiskVersion}）。`}当前工作区插件（.agents/plugins/agy-colab）由旧版非托管进程启动，本次需最后重启一次 Antigravity 以激活零重启热切换守护进程，此后所有更新均可免重启一键热重载；plugin_data 中的账号凭据与配置均完整保留。`
+                        : isEn
+                          ? `${updateInfo.appliedVersion ? `v${updateInfo.appliedVersion} has been verified (SHA-256) and installed to disk.` : `A newer plugin build (v${pendingDiskVersion}) is installed on disk.`} For global plugins (~/.gemini/config/plugins/agy-colab), toggle agy-colab off and back on in Antigravity Plugins Manager to activate; workspace plugins (.agents/plugins/agy-colab) running without the new supervisor require one final Antigravity restart to enable zero-restart hot-reload for all future updates. All accounts & settings in plugin_data are preserved.`
+                          : `${updateInfo.appliedVersion ? `v${updateInfo.appliedVersion} 已通过 SHA-256 校验并写入插件目录。` : `磁盘插件目录已更新至新构建（v${pendingDiskVersion}）。`}全局插件（~/.gemini/config/plugins/agy-colab）请在 Antigravity Plugins Manager 中关闭再开启 agy-colab 生效；工作区插件（.agents/plugins/agy-colab）若仍为旧版非托管进程，需最后重启一次 Antigravity 以激活后续零重启热重载。plugin_data 中的账号凭据与配置均完整保留。`}
+                </div>
+              )}
+
+              {updateInfo?.error && (
+                <div
+                  className="badge crit"
+                  style={{ padding: '7px 10px', borderRadius: 6, whiteSpace: 'normal', lineHeight: 1.45 }}
+                  role="alert"
+                >
+                  {pick(`检查更新失败：${updateInfo.error}`, `Update check failed: ${updateInfo.error}`)}
+                </div>
+              )}
+
+              {updateInfo && !updateInfo.canAutoUpdate && updateInfo.autoUpdateBlockedReason && (
+                <div
+                  className="badge run"
+                  style={{ padding: '7px 10px', borderRadius: 6, whiteSpace: 'normal', lineHeight: 1.45 }}
+                >
+                  {updateInfo.installMode === 'source-checkout'
+                    ? pick(
+                        '当前处于源码仓库目录模式（检测到 .git 或 src/），已锁定禁止覆盖源码。请使用 git pull && npm run build 更新，或通过便携版安装后启用面板一键更新。',
+                        updateInfo.autoUpdateBlockedReason
+                      )
+                    : updateInfo.autoUpdateBlockedReason}
+                </div>
+              )}
+
+              {isRaceRunning &&
+                (canHotReloadNow || (updateInfo?.updateAvailable && updateInfo.canAutoUpdate)) && (
+                  <div
+                    className="badge run"
+                    style={{ padding: '7px 10px', borderRadius: 6, whiteSpace: 'normal' }}
+                  >
+                    {canHotReloadNow
+                      ? pick(
+                          '当前有抢卡任务正在运行，请先停止抢卡后再执行无感热重载。',
+                          'A GPU race is currently running. Stop the race before hot-reloading the MCP server.'
+                        )
+                      : pick(
+                          '当前有抢卡任务正在运行，请先停止抢卡后再执行一键更新。',
+                          'A GPU race is currently running. Stop the race before applying an update.'
+                        )}
+                  </div>
+                )}
+
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                   <button
                     type="button"
                     className="btn"
-                    disabled={updateApplying}
-                    onClick={() => void mcpClient.openExternalUrl(updateInfo.releaseUrl!)}
+                    disabled={updateChecking || updateApplying || updateReloading}
+                    onClick={() => void onCheckUpdate?.(true)}
                   >
-                    {pick('GitHub Release ↗', 'View Release ↗')}
+                    {updateChecking ? pick('检查中…', 'Checking…') : pick('↻ 立即检查更新', '↻ Check for Updates')}
                   </button>
+                  {updateInfo?.releaseUrl && (
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={updateApplying || updateReloading}
+                      onClick={() => void mcpClient.openExternalUrl(updateInfo.releaseUrl!)}
+                    >
+                      {pick('GitHub Release ↗', 'View Release ↗')}
+                    </button>
+                  )}
+                </div>
+
+                {(updateReloading || canHotReloadNow) ? (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={updateChecking || updateApplying || updateReloading || isRaceRunning}
+                    onClick={() => void onReloadServer?.()}
+                  >
+                    {updateReloading
+                      ? pick('⚡ 正在无感热切换 MCP 服务端…', '⚡ Hot-swapping MCP server…')
+                      : pick('⚡ 立即无感热重载', '⚡ Hot-Reload Now')}
+                  </button>
+                ) : updateInfo?.updateAvailable && updateInfo.canAutoUpdate && !updateInfo.restartRequired ? (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={updateChecking || updateApplying || updateReloading || isRaceRunning}
+                    onClick={() => void onApplyUpdate?.()}
+                  >
+                    {updateApplying
+                      ? pick('正在下载并校验更新…', 'Downloading & Verifying…')
+                      : isEn
+                        ? `⬇ Update to v${updateInfo.latestVersion}`
+                        : `⬇ 一键更新到 v${updateInfo.latestVersion}`}
+                  </button>
+                ) : null}
+              </div>
+
+              {updateInfo?.releaseNotes && (
+                <div className="field">
+                  <label>
+                    {isEn
+                      ? `Release Notes (${updateInfo.releaseTag || updateInfo.latestVersion})`
+                      : `版本更新说明（${updateInfo.releaseTag || updateInfo.latestVersion}）`}
+                  </label>
+                  <pre className="update-notes-box">{updateInfo.releaseNotes}</pre>
+                </div>
+              )}
+
+              <div className="field-hint">
+                {pick(
+                  '安全说明：更新仅从 GitHub Releases 下载便携包并强制校验 SHA256SUMS.txt，替换失败自动回滚，全程不修改 ~/.gemini/antigravity/plugin_data/agy-colab 中的账号、余额账本与代理配置。',
+                  'Safety: Updates download verified portable bundles from GitHub Releases with mandatory SHA256SUMS.txt checks and automatic rollback on error. Accounts, ledger, and settings in plugin_data are never touched.'
                 )}
               </div>
-
-              {updateInfo?.updateAvailable && updateInfo.canAutoUpdate && !updateInfo.restartRequired && (
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={updateChecking || updateApplying || isRaceRunning}
-                  onClick={() => void onApplyUpdate?.()}
-                >
-                  {updateApplying
-                    ? pick('正在下载并校验更新…', 'Downloading & Verifying…')
-                    : isEn
-                      ? `⬇ Update to v${updateInfo.latestVersion}`
-                      : `⬇ 一键更新到 v${updateInfo.latestVersion}`}
-                </button>
-              )}
             </div>
-
-            {updateInfo?.releaseNotes && (
-              <div className="field">
-                <label>
-                  {isEn
-                    ? `Release Notes (${updateInfo.releaseTag || updateInfo.latestVersion})`
-                    : `版本更新说明（${updateInfo.releaseTag || updateInfo.latestVersion}）`}
-                </label>
-                <pre className="update-notes-box">{updateInfo.releaseNotes}</pre>
-              </div>
-            )}
-
-            <div className="field-hint">
-              {pick(
-                '安全说明：更新仅从 GitHub Releases 下载便携包并强制校验 SHA256SUMS.txt，替换失败自动回滚，全程不修改 ~/.gemini/antigravity/plugin_data/agy-colab 中的账号、余额账本与代理配置。',
-                'Safety: Updates download verified portable bundles from GitHub Releases with mandatory SHA256SUMS.txt checks and automatic rollback on error. Accounts, ledger, and settings in plugin_data are never touched.'
-              )}
-            </div>
-          </div>
-        )}
+          );
+        })()}
       </div>
     </div>
   );
