@@ -59,7 +59,6 @@ export interface AccountDashboardView {
   label: string;
   email: string;
   note: string;
-  tierTag?: string;
   autoMountDrive?: boolean;
   frozen?: boolean;
   frozenAt?: string;
@@ -547,7 +546,6 @@ async function overlayLocalDashboardState(params: {
         label: meta.label,
         email: meta.email,
         note: typeof meta.note === 'string' ? meta.note : '',
-        tierTag: meta.tierTag,
         autoMountDrive: Boolean(meta.autoMountDrive),
         frozen: true,
         ...(meta.frozenAt ? { frozenAt: meta.frozenAt } : {}),
@@ -576,7 +574,6 @@ async function overlayLocalDashboardState(params: {
       label: meta.label,
       email: meta.email,
       note: typeof meta.note === 'string' ? meta.note : '',
-      tierTag: meta.tierTag,
       autoMountDrive: Boolean(meta.autoMountDrive),
       frozen: false,
       activeGpuCount,
@@ -713,7 +710,6 @@ export async function buildLiveDashboard(
           label: meta.label,
           email: meta.email,
           note: typeof meta.note === 'string' ? meta.note : '',
-          tierTag: meta.tierTag,
           autoMountDrive: Boolean(meta.autoMountDrive),
           frozen: true,
           ...(meta.frozenAt ? { frozenAt: meta.frozenAt } : {}),
@@ -762,13 +758,13 @@ export async function buildLiveDashboard(
       };
 
       if (reusableIdleCcu) {
-        [assignmentsSettled] = await Promise.allSettled([api.listAssignments(meta.id)]);
+        [assignmentsSettled, subscriptionSettled, runtimeSpecsSettled] = await Promise.allSettled([
+          api.listAssignments(meta.id),
+          hasGetSubscription ? apiExt.getSubscription!(meta.id) : Promise.resolve(null),
+          hasListRuntimeSpecs ? apiExt.listRuntimeSpecs!(meta.id) : Promise.resolve(null),
+        ]);
         if (assignmentsSettled.status === 'fulfilled' && assignmentsSettled.value.length > 0) {
-          [ccuResult, subscriptionSettled, runtimeSpecsSettled] = await Promise.allSettled([
-            api.getCcuInfo(meta.id),
-            hasGetSubscription ? apiExt.getSubscription!(meta.id) : Promise.resolve(null),
-            hasListRuntimeSpecs ? apiExt.listRuntimeSpecs!(meta.id) : Promise.resolve(null),
-          ]);
+          [ccuResult] = await Promise.allSettled([api.getCcuInfo(meta.id)]);
         } else {
           ccuResult = { status: 'fulfilled', value: reusableIdleCcu };
           ccuReusedFromCache = true;
@@ -987,6 +983,10 @@ export async function buildLiveDashboard(
           : await store.getAccountExpiringBatch(meta.id);
 
       const prevAccount = prevAccountById.get(meta.id);
+      const prevLiveAccount =
+        prevAccount && !prevAccount.frozen && prevAccount.syncState !== 'frozen'
+          ? prevAccount
+          : undefined;
       const freshDetectedTier =
         subscriptionSettled.status === 'fulfilled'
           ? normalizeDetectedTier(subscriptionSettled.value)
@@ -995,22 +995,21 @@ export async function buildLiveDashboard(
         runtimeSpecsSettled.status === 'fulfilled'
           ? extractEligibleAcceleratorsFromSpecs(runtimeSpecsSettled.value)
           : {};
-      const resolvedDetectedTier = freshDetectedTier ?? prevAccount?.detectedTier;
+      const resolvedDetectedTier = freshDetectedTier ?? prevLiveAccount?.detectedTier;
       const resolvedEligibleGpus =
         (ccu?.eligibleGpus && ccu.eligibleGpus.length > 0 ? ccu.eligibleGpus : undefined) ??
         specEligible.eligibleGpus ??
-        prevAccount?.eligibleGpus;
+        prevLiveAccount?.eligibleGpus;
       const resolvedEligibleTpus =
         (ccu?.eligibleTpus && ccu.eligibleTpus.length > 0 ? ccu.eligibleTpus : undefined) ??
         specEligible.eligibleTpus ??
-        prevAccount?.eligibleTpus;
+        prevLiveAccount?.eligibleTpus;
 
       const accountView: AccountDashboardView = {
         id: meta.id,
         label: meta.label,
         email: meta.email,
         note: typeof meta.note === 'string' ? meta.note : '',
-        tierTag: meta.tierTag,
         autoMountDrive: Boolean(meta.autoMountDrive),
         frozen: false,
         activeGpuCount,

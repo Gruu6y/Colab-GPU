@@ -987,7 +987,8 @@ test('buildLiveDashboard detects pure OAuth ghost GPUs, separates readyCount/inU
     assert.equal(snap1.protocolVersion, 3);
     assert.equal(snap1.serverBuildId, 'build-v3-test');
     assert.ok(snap1.proxyPoolStatus);
-    assert.equal(snap1.accounts[0].tierTag, 'Pro+');
+    assert.equal(snap1.accounts[0].tierTag, undefined, 'AccountDashboardView must not emit legacy tierTag');
+    assert.equal('tierTag' in snap1.accounts[0], false);
     assert.equal(snap1.accounts[0].rateLimited412, true);
 
     const ghostRt = snap1.runtimes.find((r) => r.endpoint === 'ep-ghost-oauth');
@@ -2465,7 +2466,8 @@ test('Zero-outbound localOnly overlay, 3s cooldown overlay, and selective cache 
     const localAcct = localSnap.accounts.find((a) => a.id === 'acct-local');
     assert.equal(localAcct.label, 'Renamed Pro+');
     assert.equal(localAcct.note, 'updated-local-note');
-    assert.equal(localAcct.tierTag, 'Pro+');
+    assert.equal(localAcct.tierTag, undefined, 'localOnly overlay must not emit legacy tierTag');
+    assert.equal('tierTag' in localAcct, false);
     assert.equal(localAcct.autoMountDrive, true);
     assert.equal(localAcct.ccu.currentBalance, 512.5, 'cached remote CCU must be preserved');
     assert.ok(localAcct.expiringBatch, 'fresh balance batch must appear on localOnly overlay');

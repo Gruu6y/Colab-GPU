@@ -142,8 +142,7 @@ export const AccountStrip = React.memo(function AccountStrip({
             const isEditing = editingId === acct.id;
             const exp = acct.expiringBatch;
             const unknownTxt = pick('未知', 'Unknown');
-            const displayTier = acct.tierTag || acct.detectedTier;
-            const isAutoDetectedTier = !acct.tierTag && Boolean(acct.detectedTier);
+            const displayTier = !isFrozen ? acct.detectedTier : undefined;
 
             return (
               <div
@@ -170,14 +169,10 @@ export const AccountStrip = React.memo(function AccountStrip({
                         <span
                           className={displayTier === 'Free' ? 'badge' : 'badge race'}
                           style={{ flexShrink: 0 }}
-                          title={
-                            isAutoDetectedTier
-                              ? pick(
-                                  '由 Colab Public API 自动检测的订阅等级',
-                                  'Subscription tier auto-detected via Colab Public API'
-                                )
-                              : undefined
-                          }
+                          title={pick(
+                            '由 Colab Public API 自动检测的订阅等级',
+                            'Subscription tier auto-detected via Colab Public API'
+                          )}
                         >
                           {displayTier}
                         </span>
