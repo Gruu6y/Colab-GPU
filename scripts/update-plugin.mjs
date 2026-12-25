@@ -295,11 +295,21 @@ function inspectZipEntriesSafe(archivePath, extractDir) {
   }
 }
 
+function resolveTarCommand() {
+  if (process.platform === 'win32') {
+    const systemRoot = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
+    const systemTar = path.join(systemRoot, 'System32', 'tar.exe');
+    if (fs.existsSync(systemTar)) return systemTar;
+  }
+  return 'tar';
+}
+
 export function extractArchiveSafely(archivePath, archiveFormat, extractDir, platform = process.platform) {
   fs.mkdirSync(extractDir, { recursive: true });
 
   if (archiveFormat === 'tar.gz') {
-    const listed = execFileSync('tar', ['-tzf', archivePath], {
+    const tarBin = resolveTarCommand();
+    const listed = execFileSync(tarBin, ['-tzf', archivePath], {
       encoding: 'utf8',
       maxBuffer: 20 * 1024 * 1024,
     });
@@ -310,7 +320,7 @@ export function extractArchiveSafely(archivePath, archiveFormat, extractDir, pla
     if (entries.length === 0) throw new Error('Release archive (.tar.gz) is empty.');
     for (const entry of entries) validateArchiveEntryPath(entry, extractDir);
 
-    const verbose = execFileSync('tar', ['-tvzf', archivePath], {
+    const verbose = execFileSync(tarBin, ['-tvzf', archivePath], {
       encoding: 'utf8',
       maxBuffer: 20 * 1024 * 1024,
     });
@@ -321,7 +331,7 @@ export function extractArchiveSafely(archivePath, archiveFormat, extractDir, pla
       }
     }
 
-    execFileSync('tar', ['-xzf', archivePath, '-C', extractDir], {
+    execFileSync(tarBin, ['-xzf', archivePath, '-C', extractDir], {
       stdio: 'pipe',
       maxBuffer: 10 * 1024 * 1024,
     });

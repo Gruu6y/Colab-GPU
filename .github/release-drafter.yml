@@ -58,7 +58,15 @@ version-resolver:
       - 'type/bug'
       - 'bug'
       - 'type/docs'
+      - 'documentation'
       - 'type/chore'
+      - 'chore'
+      - 'area/racer-colab'
+      - 'area/proxy-pool'
+      - 'area/state-watchdog'
+      - 'area/mcp-tools'
+      - 'area/ui'
+      - 'area/skill'
   default: patch
 
 template: |

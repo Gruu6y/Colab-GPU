@@ -2,11 +2,13 @@ area/ui:
   - changed-files:
       - any-glob-to-any-file:
           - 'src/ui/**'
+          - 'src/server/ui/**'
 
 area/racer-colab:
   - changed-files:
       - any-glob-to-any-file:
           - 'src/server/colab/**'
+          - 'src/server/cli/**'
 
 area/proxy-pool:
   - changed-files:
@@ -22,7 +24,17 @@ area/mcp-tools:
   - changed-files:
       - any-glob-to-any-file:
           - 'src/server/index.ts'
+          - 'src/server/stdio-supervisor.ts'
           - 'src/server/tools/**'
+          - 'src/server/updater/**'
+
+area/harness:
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'scripts/install-plugin.mjs'
+          - 'scripts/package-release.mjs'
+          - 'tests/multi-harness.test.mjs'
+          - '.github/ISSUE_TEMPLATE/harness_request.yml'
 
 area/skill:
   - changed-files:
@@ -31,21 +43,33 @@ area/skill:
 
 type/docs:
   - changed-files:
-      - any-glob-to-any-file:
+      - any-glob-to-all-files:
           - '*.md'
           - 'docs/**'
           - '.github/**/*.md'
           - 'CITATION.cff'
+          - 'LICENSE'
+          - 'NOTICE'
+          - 'THIRD_PARTY_NOTICES.md'
 
 type/chore:
-  - changed-files:
-      - any-glob-to-any-file:
-          - '.github/**'
-          - 'scripts/**'
-          - 'tests/**'
-          - 'package.json'
-          - 'package-lock.json'
-          - 'plugin.json'
-          - 'mcp_config.json'
-          - '.gitattributes'
-          - '.gitignore'
+  - all:
+      - changed-files:
+          - any-glob-to-any-file:
+              - '.github/workflows/**'
+              - '.github/*.yml'
+              - '.github/ISSUE_TEMPLATE/**'
+              - '.github/DISCUSSION_TEMPLATE/**'
+              - 'scripts/**'
+              - 'tests/**'
+              - 'package.json'
+              - 'package-lock.json'
+              - 'plugin.json'
+              - 'mcp_config.json'
+              - 'tsconfig*.json'
+              - 'vite.config.ts'
+              - '.gitattributes'
+              - '.gitignore'
+          - all-globs-to-all-files:
+              - '!src/**'
+              - '!skills/**'

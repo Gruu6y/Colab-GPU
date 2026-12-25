@@ -7,27 +7,53 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to verify & publish (defaults to ref_name)'
-        required: false
+        description: 'Existing release git tag to verify & publish (e.g. v1.3.8)'
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
   verify:
-    name: Verify Release Readiness
+    name: Verify & Package Release Artifact
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      tag_name: ${{ steps.target.outputs.tag_name }}
+      tag_sha: ${{ steps.target.outputs.tag_sha }}
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Resolve and checkout exact release tag commit
+        id: target
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          RAW_TAG="${INPUT_TAG:-${REF_NAME}}"
+          TAG_NAME="${RAW_TAG#refs/tags/}"
+          if [[ ! "${TAG_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid SemVer release tag '${TAG_NAME}' (expected vX.Y.Z)."
+            exit 1
+          fi
+          git fetch --no-tags --force origin "refs/tags/${TAG_NAME}:refs/tags/${TAG_NAME}"
+          git checkout --detach "refs/tags/${TAG_NAME}"
+          TAG_SHA="$(git rev-parse "refs/tags/${TAG_NAME}^{commit}")"
+          echo "Verified tag ${TAG_NAME} -> ${TAG_SHA}"
+          echo "tag_name=${TAG_NAME}" >> "${GITHUB_OUTPUT}"
+          echo "tag_sha=${TAG_SHA}" >> "${GITHUB_OUTPUT}"
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -38,57 +64,53 @@ jobs:
       - name: Verify single version SSOT & tag parity
         shell: bash
         env:
-          TARGET_TAG: ${{ inputs.tag || github.ref_name }}
-        run: |
-          if [[ "${TARGET_TAG}" == v* ]]; then
-            node scripts/check-version.mjs --tag "${TARGET_TAG}"
-          else
-            npm run version:check
-          fi
+          TAG_NAME: ${{ steps.target.outputs.tag_name }}
+        run: node scripts/check-version.mjs --tag "${TAG_NAME}"
 
       - name: Run typecheck, build, gates & tests
+        env:
+          AGY_REQUIRE_DIST: '1'
         run: |
           npm run typecheck
           npm run build
           npm run test:gates
           npm test
 
-  publish:
-    name: Package & Publish GitHub Release
-    needs: verify
-    if: github.event.repository.private == false
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Setup Node.js 22
-        uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: npm
-
-      - name: Install dependencies & build
-        run: |
-          npm ci
-          npm run build
-          npm run package:release
-
-      - name: Verify portable bundle checksums
+      - name: Package portable bundles, verify checksums & smoke-test installer
         shell: bash
+        env:
+          TAG_NAME: ${{ steps.target.outputs.tag_name }}
         run: |
+          set -euo pipefail
+          npm run package:release
           (cd release && sha256sum -c SHA256SUMS.txt)
           cat release/SHA256SUMS.txt
+
+          SMOKE_DIR="${RUNNER_TEMP}/agy-colab-release-smoke"
+          rm -rf "${SMOKE_DIR}"
+          mkdir -p "${SMOKE_DIR}/extract"
+          tar -xzf "release/agy-colab-${TAG_NAME}.tar.gz" -C "${SMOKE_DIR}/extract"
+          node "${SMOKE_DIR}/extract/agy-colab/install-portable.mjs" \
+            --target "${SMOKE_DIR}/installed" \
+            --harness all \
+            --codex-home "${SMOKE_DIR}/codex" \
+            --dsh-home "${SMOKE_DIR}/dsh"
+          test -f "${SMOKE_DIR}/installed/plugin.json"
+          test -f "${SMOKE_DIR}/installed/dist/server.mjs"
+          test -f "${SMOKE_DIR}/installed/dist/colab-run.mjs"
+          test -f "${SMOKE_DIR}/installed/dist/task-ping.mjs"
+          test -f "${SMOKE_DIR}/installed/dist/ui/index.html"
+          test -f "${SMOKE_DIR}/codex/config.toml"
+          test -f "${SMOKE_DIR}/dsh/profiles/default/cordis.patch.yml"
+          rm -rf "${SMOKE_DIR}"
 
       - name: Generate release notes from CHANGELOG.md
         shell: bash
         env:
-          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+          TAG_NAME: ${{ steps.target.outputs.tag_name }}
           REPO_SLUG: ${{ github.repository }}
         run: |
+          set -euo pipefail
           VERSION="${TAG_NAME#v}"
           SECTION_BODY="$(awk -v ver="${VERSION}" '
             {
@@ -116,18 +138,68 @@ jobs:
               "${TAG_NAME}" "${REPO_SLUG}"
             printf '**Full Changelog**: [CHANGELOG.md](https://github.com/%s/blob/%s/CHANGELOG.md) · [Commits (%s)](https://github.com/%s/commits/%s)\n' \
               "${REPO_SLUG}" "${TAG_NAME}" "${TAG_NAME}" "${REPO_SLUG}" "${TAG_NAME}"
-          } > release-notes.md
+          } > release/release-notes.md
+
+      - name: Upload verified release bundles
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-bundles-${{ steps.target.outputs.tag_name }}
+          path: |
+            release/agy-colab-*.zip
+            release/agy-colab-*.tar.gz
+            release/SHA256SUMS.txt
+            release/release-notes.md
+          if-no-files-found: error
+          retention-days: 5
+
+  publish:
+    name: Attest & Publish GitHub Release
+    needs: verify
+    if: github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Download verified release bundles
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-bundles-${{ needs.verify.outputs.tag_name }}
+          path: release
+
+      - name: Re-verify bundle SHA-256 checksums before publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd release && sha256sum -c SHA256SUMS.txt)
+          test -f release/release-notes.md
+
+      - name: Attest build provenance for release artifacts
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            release/agy-colab-*.zip
+            release/agy-colab-*.tar.gz
+            release/SHA256SUMS.txt
 
       - name: Create or Update GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+          TAG_NAME: ${{ needs.verify.outputs.tag_name }}
+          COMMIT_SHA: ${{ needs.verify.outputs.tag_sha }}
           REPO_SLUG: ${{ github.repository }}
-          COMMIT_SHA: ${{ github.sha }}
         run: |
+          set -euo pipefail
           shopt -s nullglob
           ASSETS=(release/agy-colab-*.zip release/agy-colab-*.tar.gz release/SHA256SUMS.txt)
+          if [ "${#ASSETS[@]}" -ne 3 ]; then
+            echo "::error::Expected exactly 3 release assets (.zip, .tar.gz, SHA256SUMS.txt), found ${#ASSETS[@]}."
+            exit 1
+          fi
           PRERELEASE_CREATE_ARGS=()
           PRERELEASE_EDIT_ARGS=(--prerelease=false --draft=false --latest)
           if [[ "${TAG_NAME#v}" == *-* ]]; then
@@ -143,7 +215,7 @@ jobs:
               --repo "${REPO_SLUG}" \
               --target "${COMMIT_SHA}" \
               --title "Colab GPU ${TAG_NAME}" \
-              --notes-file release-notes.md \
+              --notes-file release/release-notes.md \
               "${PRERELEASE_EDIT_ARGS[@]}"
           else
             gh release create "${TAG_NAME}" \
@@ -151,6 +223,6 @@ jobs:
               --target "${COMMIT_SHA}" \
               "${ASSETS[@]}" \
               --title "Colab GPU ${TAG_NAME}" \
-              --notes-file release-notes.md \
+              --notes-file release/release-notes.md \
               "${PRERELEASE_CREATE_ARGS[@]}"
           fi

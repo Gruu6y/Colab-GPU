@@ -37,4 +37,5 @@ No `L0` or `L1` module may import `L3` tools or `src/ui/`. No `src/ui/` file may
 2. `Gate 2` — Manifest, MCP config, SKILL frontmatter & `assets/` byte budget (`< 256 KiB`)
 3. `Gate 3` — Zero Demo residuals in `src/` & `skills/`
 4. `Gate 4` — Zero `innerHTML` / `dangerouslySetInnerHTML` XSS sinks and zero secret / local path leaks
-5. `Gate 5` — Built MCP bundle budgets (`dist/ui/index.html < 2 MiB`, `dist/server.mjs < 1 MiB`, `dist/colab-run.mjs < 512 KiB`) & `__AGY_DISK_BUILD_ID__` handshake
+5. `Gate 5` — Built MCP bundle budgets (`dist/ui/index.html < 2 MiB`, `dist/server.mjs < 1 MiB`, `dist/colab-run.mjs < 512 KiB`, `dist/task-ping.mjs < 256 KiB`, fail-closed under `AGY_REQUIRE_DIST=1`) & `__AGY_DISK_BUILD_ID__` handshake
+6. `Gate 6` — GitHub Actions CI/CD supply-chain & workflow invariants (40-char SHA action pinning, explicit per-job `timeout-minutes`, read-only top-level `permissions`, zero `pull_request_target` / `macos-latest` arm64 starvation / `run:` template injection, and `labeler.yml` ↔ `release-drafter.yml` parity)

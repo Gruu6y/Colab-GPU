@@ -632,8 +632,17 @@ function sha256File(filePath) {
   return hash.digest('hex');
 }
 
+function resolveTarCommand() {
+  if (process.platform === 'win32') {
+    const systemRoot = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
+    const systemTar = path.join(systemRoot, 'System32', 'tar.exe');
+    if (fs.existsSync(systemTar)) return systemTar;
+  }
+  return 'tar';
+}
+
 function createTarGz(stageParentDir, folderName, outFile) {
-  execFileSync('tar', ['-czf', outFile, '-C', stageParentDir, folderName], {
+  execFileSync(resolveTarCommand(), ['-czf', outFile, '-C', stageParentDir, folderName], {
     stdio: 'inherit',
   });
 }

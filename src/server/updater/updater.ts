@@ -393,6 +393,15 @@ function inspectZipEntriesSafe(archivePath: string, extractDir: string): void {
   }
 }
 
+function resolveTarCommand(): string {
+  if (process.platform === 'win32') {
+    const systemRoot = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
+    const systemTar = path.join(systemRoot, 'System32', 'tar.exe');
+    if (fs.existsSync(systemTar)) return systemTar;
+  }
+  return 'tar';
+}
+
 export function extractArchiveSafely(
   archivePath: string,
   archiveFormat: 'zip' | 'tar.gz',
@@ -403,21 +412,22 @@ export function extractArchiveSafely(
   const maxBuffer = 20 * 1024 * 1024;
 
   if (archiveFormat === 'tar.gz') {
-    const entries = execFileSync('tar', ['-tzf', archivePath], { encoding: 'utf8', maxBuffer })
+    const tarBin = resolveTarCommand();
+    const entries = execFileSync(tarBin, ['-tzf', archivePath], { encoding: 'utf8', maxBuffer })
       .split(/\r?\n/)
       .map((l) => l.trim())
       .filter(Boolean);
     if (!entries.length) throw new Error('Release .tar.gz archive is empty.');
     for (const entry of entries) validateArchiveEntryPath(entry, extractDir);
 
-    const verbose = execFileSync('tar', ['-tvzf', archivePath], { encoding: 'utf8', maxBuffer });
+    const verbose = execFileSync(tarBin, ['-tvzf', archivePath], { encoding: 'utf8', maxBuffer });
     for (const rawLine of verbose.split(/\r?\n/)) {
       const t = rawLine.trim();
       if (t && (t.startsWith('l') || t.startsWith('h'))) {
         throw new Error(`Archive contains forbidden link entry: ${t}`);
       }
     }
-    execFileSync('tar', ['-xzf', archivePath, '-C', extractDir], { stdio: 'pipe', maxBuffer });
+    execFileSync(tarBin, ['-xzf', archivePath, '-C', extractDir], { stdio: 'pipe', maxBuffer });
     assertNoSymlinksRecursive(extractDir);
     return;
   }

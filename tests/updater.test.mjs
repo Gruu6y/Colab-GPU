@@ -107,7 +107,12 @@ function buildReleaseArchives(bundleParentDir, version, outDir) {
   const tarPath = path.join(outDir, tarName);
   const zipPath = path.join(outDir, zipName);
 
-  execFileSync('tar', ['-czf', tarPath, '-C', bundleParentDir, 'agy-colab'], { stdio: 'pipe' });
+  const tarBin =
+    process.platform === 'win32' &&
+    fs.existsSync(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe'))
+      ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe')
+      : 'tar';
+  execFileSync(tarBin, ['-czf', tarPath, '-C', bundleParentDir, 'agy-colab'], { stdio: 'pipe' });
 
   if (process.platform === 'win32') {
     const escapedSrc = stageDir.replace(/'/g, "''");
