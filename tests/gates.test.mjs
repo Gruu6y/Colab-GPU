@@ -336,9 +336,17 @@ test('Gate 6: GitHub Actions workflows enforce SHA pinning, timeouts, least-priv
     }
   }
 
-  // 7. Labeler <-> Release Drafter label parity
+  // 7. Labeler <-> Release Drafter v8 schema & label parity
   const labelerYml = fs.readFileSync(path.join(repoRoot, '.github', 'labeler.yml'), 'utf8');
   const drafterYml = fs.readFileSync(path.join(repoRoot, '.github', 'release-drafter.yml'), 'utf8');
+  assert.ok(
+    drafterYml.includes('$CHANGE_TITLE') && !/\$(?:TITLE|NUMBER)\b/.test(drafterYml),
+    '.github/release-drafter.yml must use release-drafter v8 $CHANGE_* variables (not removed v7 $TITLE/$NUMBER)'
+  );
+  assert.ok(
+    !/^exclude-labels:|^version-resolver:/m.test(drafterYml),
+    '.github/release-drafter.yml must use v8 categories[].when / semver-increment instead of deprecated v7 top-level keys'
+  );
   const labelerLabels = [...labelerYml.matchAll(/^([A-Za-z0-9_/-]+):\s*$/gm)].map((m) => m[1]);
   assert.ok(labelerLabels.length >= 8, 'Expected area/* and type/* rules in .github/labeler.yml');
   for (const label of labelerLabels) {
