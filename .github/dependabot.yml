@@ -22,7 +22,7 @@ updates:
       interval: "weekly"
       day: "monday"
       time: "03:15"
-    open-pull-requests-limit: 3
+    open-pull-requests-limit: 1
     labels:
       - "type/chore"
     commit-message:
@@ -32,3 +32,7 @@ updates:
         update-types:
           - "minor"
           - "patch"
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-major"
