@@ -525,11 +525,16 @@ async function run(): Promise<number> {
         const stat = fs.statSync(resolvedLocal);
         const tmpTar = path.join(os.tmpdir(), `agy-colab-upload-${process.pid}-${Date.now()}.tar.gz`);
         const remoteTar = `/tmp/_agy_upload_${process.pid}_${Date.now()}.tar.gz`;
+        const winSystemTar =
+          process.platform === 'win32'
+            ? path.join(process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows', 'System32', 'tar.exe')
+            : '';
+        const tarBin = winSystemTar && fs.existsSync(winSystemTar) ? winSystemTar : 'tar';
         try {
           if (stat.isDirectory()) {
-            execFileSync('tar', ['-czf', tmpTar, '-C', resolvedLocal, '.'], { stdio: 'pipe' });
+            execFileSync(tarBin, ['-czf', tmpTar, '-C', resolvedLocal, '.'], { stdio: 'pipe' });
           } else {
-            execFileSync('tar', ['-czf', tmpTar, '-C', path.dirname(resolvedLocal), path.basename(resolvedLocal)], {
+            execFileSync(tarBin, ['-czf', tmpTar, '-C', path.dirname(resolvedLocal), path.basename(resolvedLocal)], {
               stdio: 'pipe',
             });
           }
