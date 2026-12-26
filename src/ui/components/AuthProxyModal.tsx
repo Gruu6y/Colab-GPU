@@ -541,12 +541,12 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
       setErrMsg(
         isLoopbackConsole
           ? pick(
-              '本地控制台会话未连接，请通过 colab_open_panel 或终端运行 colab-run.mjs ui 重新打开后再扫描本机 ~/.colab-accounts',
-              'Local console session disconnected; re-open via colab_open_panel or run colab-run.mjs ui before scanning local ~/.colab-accounts'
+              '本地控制台会话未连接，请通过 colab_open_panel 或终端运行 colab-run.mjs ui 重新打开后再扫描本机 ADC 凭证',
+              'Local console session disconnected; re-open via colab_open_panel or run colab-run.mjs ui before scanning local ADC credentials'
             )
           : pick(
-              '尚未连接到 Antigravity 宿主，连接后可自动扫描本机 ~/.colab-accounts',
-              'Not connected to Antigravity host; connect first to scan local ~/.colab-accounts'
+              '尚未连接到 Antigravity 宿主，连接后可自动扫描本机 ADC 凭证',
+              'Not connected to Antigravity host; connect first to scan local ADC credentials'
             )
       );
       return;
@@ -1216,7 +1216,7 @@ export const AuthProxyModal: React.FC<AuthProxyModalProps> = ({
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
               <span style={{ fontSize: 12, color: 'var(--text-2)' }}>
                 {pick('扫描 ', 'Scanning ')}
-                <span className="mono">~/.colab-accounts</span> / <span className="mono">~/.colab-cinema</span>
+                <span className="mono">~/.config/gcloud</span> / <span className="mono">~/.colab-accounts</span> / <span className="mono">~/.colab-cinema</span>
               </span>
               <button type="button" className="btn" onClick={() => void scanLegacy()} disabled={busy}>
                 {pick('重新扫描', 'Rescan')}
