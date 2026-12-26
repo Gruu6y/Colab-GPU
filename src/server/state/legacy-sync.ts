@@ -246,6 +246,114 @@ export interface DiscoveredLegacyAccount {
   isReserved: boolean;
 }
 
+const ADC_CANDIDATE_FILENAMES = [
+  'adc_credentials.json',
+  'application_default_credentials.json',
+  'adc.json',
+] as const;
+
+function resolveStandardColabCliSessionsPath(homeDir = os.homedir()): string {
+  const xdgConfigHome = process.env.XDG_CONFIG_HOME?.trim();
+  const baseConfigDir = xdgConfigHome ? path.resolve(xdgConfigHome) : path.join(homeDir, '.config');
+  return path.join(baseConfigDir, 'colab-cli', 'sessions.json');
+}
+
+function getStandardGcloudDirs(homeDir = os.homedir()): string[] {
+  const dirs: string[] = [];
+  const envCfg = process.env.CLOUDSDK_CONFIG?.trim();
+  if (envCfg) {
+    dirs.push(path.resolve(envCfg));
+  }
+  const appData = process.env.APPDATA?.trim();
+  if (process.platform === 'win32' && appData) {
+    dirs.push(path.join(path.resolve(appData), 'gcloud'));
+  }
+  const xdgConfigHome = process.env.XDG_CONFIG_HOME?.trim();
+  if (xdgConfigHome) {
+    dirs.push(path.join(path.resolve(xdgConfigHome), 'gcloud'));
+  }
+  dirs.push(path.join(homeDir, '.config', 'gcloud'));
+  return Array.from(new Set(dirs.map((d) => path.resolve(d))));
+}
+
+function resolveAdcFileInDir(dirPath: string): string | null {
+  for (const filename of ADC_CANDIDATE_FILENAMES) {
+    const candidate = path.join(dirPath, filename);
+    if (fs.existsSync(candidate)) {
+      try {
+        if (fs.statSync(candidate).isFile()) return candidate;
+      } catch {
+        // ignore stat errors
+      }
+    }
+  }
+  return null;
+}
+
+function readValidAuthorizedUserAdc(
+  adcPath: string
+): (Partial<AccountCredentials> & { account?: string }) | null {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(adcPath, 'utf8')) as Partial<AccountCredentials> & {
+      account?: string;
+    };
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (parsed.type && parsed.type !== 'authorized_user') return null;
+    if (
+      typeof parsed.client_id !== 'string' ||
+      !parsed.client_id.trim() ||
+      typeof parsed.client_secret !== 'string' ||
+      !parsed.client_secret.trim() ||
+      typeof parsed.refresh_token !== 'string' ||
+      !parsed.refresh_token.trim()
+    ) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function deriveAdcIdentityHint(
+  resolvedDir: string,
+  adcPath: string,
+  rawCreds?: { account?: string; quota_project_id?: string } | null,
+  homeDir = os.homedir()
+): { idHint: string; defaultSessionsPath: string; isStandardGcloud: boolean } {
+  const baseFile = path.basename(adcPath).toLowerCase();
+  const dirBase = path.basename(resolvedDir);
+  const parentBase = path.basename(path.dirname(resolvedDir)).toLowerCase();
+  const isGcloudRoot = baseFile === 'application_default_credentials.json';
+  const isGcloudLegacyCred = baseFile === 'adc.json' && parentBase === 'legacy_credentials';
+
+  const accountField = typeof rawCreds?.account === 'string' ? rawCreds.account.trim() : '';
+  if (isGcloudRoot) {
+    const quotaProj =
+      typeof rawCreds?.quota_project_id === 'string' ? rawCreds.quota_project_id.trim() : '';
+    const hint = accountField || (quotaProj ? `gcloud-adc (${quotaProj})` : 'gcloud-adc');
+    return {
+      idHint: hint,
+      defaultSessionsPath: resolveStandardColabCliSessionsPath(homeDir),
+      isStandardGcloud: true,
+    };
+  }
+
+  if (isGcloudLegacyCred) {
+    return {
+      idHint: accountField || dirBase,
+      defaultSessionsPath: path.join(resolvedDir, 'sessions.json'),
+      isStandardGcloud: true,
+    };
+  }
+
+  return {
+    idHint: dirBase,
+    defaultSessionsPath: path.join(resolvedDir, 'sessions.json'),
+    isStandardGcloud: false,
+  };
+}
+
 export function scanLegacyAccounts(
   existingAccounts: AccountMeta[],
   homeDir = os.homedir()
@@ -260,6 +368,46 @@ export function scanLegacyAccounts(
   );
   const discovered: DiscoveredLegacyAccount[] = [];
   const seenDirs = new Set<string>();
+  const seenAdcPaths = new Set<string>();
+  const seenRefreshTokens = new Set<string>();
+
+  function pushAdcCandidate(
+    resolvedDir: string,
+    adcPath: string,
+    sessionsCandidatePath: string,
+    isReserved: boolean,
+    requireValidAuthorizedUser: boolean
+  ): void {
+    const normalizedAdc = path.resolve(adcPath).toLowerCase();
+    if (seenAdcPaths.has(normalizedAdc)) return;
+
+    const parsedCreds = readValidAuthorizedUserAdc(adcPath);
+    if (requireValidAuthorizedUser && !parsedCreds) return;
+
+    const refreshKey = parsedCreds?.refresh_token?.trim();
+    if (refreshKey && seenRefreshTokens.has(refreshKey)) {
+      return;
+    }
+
+    seenAdcPaths.add(normalizedAdc);
+    if (refreshKey) {
+      seenRefreshTokens.add(refreshKey);
+    }
+
+    const hasSessions = fs.existsSync(sessionsCandidatePath);
+    const sessionMap = hasSessions ? readLegacySessionMap(sessionsCandidatePath) : {};
+    const { idHint } = deriveAdcIdentityHint(resolvedDir, adcPath, parsedCreds, homeDir);
+
+    discovered.push({
+      idHint,
+      dirPath: resolvedDir,
+      adcPath,
+      sessionsPath: hasSessions ? sessionsCandidatePath : null,
+      activeSessionNames: Object.values(sessionMap).map((s) => s.name),
+      alreadyImported: importedAdcPaths.has(normalizedAdc),
+      isReserved,
+    });
+  }
 
   function visitDir(dirPath: string, depth: number, isReserved: boolean): void {
     const resolved = path.resolve(dirPath);
@@ -268,18 +416,7 @@ export function scanLegacyAccounts(
 
     const adcPath = path.join(resolved, 'adc_credentials.json');
     if (fs.existsSync(adcPath)) {
-      const sessionsFile = path.join(resolved, 'sessions.json');
-      const hasSessions = fs.existsSync(sessionsFile);
-      const sessionMap = hasSessions ? readLegacySessionMap(sessionsFile) : {};
-      discovered.push({
-        idHint: path.basename(resolved),
-        dirPath: resolved,
-        adcPath,
-        sessionsPath: hasSessions ? sessionsFile : null,
-        activeSessionNames: Object.values(sessionMap).map((s) => s.name),
-        alreadyImported: importedAdcPaths.has(path.resolve(adcPath).toLowerCase()),
-        isReserved,
-      });
+      pushAdcCandidate(resolved, adcPath, path.join(resolved, 'sessions.json'), isReserved, false);
       return;
     }
 
@@ -301,6 +438,32 @@ export function scanLegacyAccounts(
 
   for (const root of roots) {
     visitDir(root, 0, false);
+  }
+
+  const colabCliSessionsPath = resolveStandardColabCliSessionsPath(homeDir);
+  for (const gcloudDir of getStandardGcloudDirs(homeDir)) {
+    if (!fs.existsSync(gcloudDir)) continue;
+    const mainAdc = path.join(gcloudDir, 'application_default_credentials.json');
+    if (fs.existsSync(mainAdc)) {
+      pushAdcCandidate(gcloudDir, mainAdc, colabCliSessionsPath, false, true);
+    }
+
+    const legacyCredsRoot = path.join(gcloudDir, 'legacy_credentials');
+    if (fs.existsSync(legacyCredsRoot)) {
+      try {
+        const entries = fs.readdirSync(legacyCredsRoot, { withFileTypes: true });
+        for (const entry of entries) {
+          if (!entry.isDirectory()) continue;
+          const acctDir = path.join(legacyCredsRoot, entry.name);
+          const legacyAdc = path.join(acctDir, 'adc.json');
+          if (fs.existsSync(legacyAdc)) {
+            pushAdcCandidate(acctDir, legacyAdc, path.join(acctDir, 'sessions.json'), false, true);
+          }
+        }
+      } catch {
+        // ignore unreadable legacy_credentials
+      }
+    }
   }
 
   return discovered;
@@ -357,28 +520,56 @@ export function readLegacySessionMap(sessionsPath?: string | null): Record<strin
 export async function importLegacyAccount(
   store: PluginStore,
   auth: AuthManager,
-  opts: { dirPath: string; label?: string; note?: string }
+  opts: { dirPath: string; label?: string; note?: string; homeDir?: string }
 ): Promise<AccountMeta> {
   const resolvedDir = path.resolve(opts.dirPath);
-  const adcPath = path.join(resolvedDir, 'adc_credentials.json');
-  if (!fs.existsSync(adcPath)) {
-    throw new Error(`未找到凭证文件: ${adcPath}`);
+  const adcPath = resolveAdcFileInDir(resolvedDir);
+  if (!adcPath) {
+    throw new Error(`未找到凭证文件: ${path.join(resolvedDir, 'adc_credentials.json')}`);
   }
 
-  const rawCreds = JSON.parse(fs.readFileSync(adcPath, 'utf8')) as Partial<AccountCredentials>;
+  const rawCreds = JSON.parse(fs.readFileSync(adcPath, 'utf8')) as Partial<AccountCredentials> & {
+    account?: string;
+  };
+  if (rawCreds.type && rawCreds.type !== 'authorized_user') {
+    throw new Error(`不支持的 ADC 凭证类型 (${rawCreds.type})，仅支持 authorized_user: ${adcPath}`);
+  }
   if (!rawCreds.client_id || !rawCreds.client_secret || !rawCreds.refresh_token) {
     throw new Error(`凭证文件缺少必要字段 (client_id / client_secret / refresh_token): ${adcPath}`);
   }
 
-  const sessionsPath = path.join(resolvedDir, 'sessions.json');
-  const existing = await store.listAccounts();
-  const baseId = sanitizeId(path.basename(resolvedDir));
-  const reused = existing.find(
-    (a) =>
-      a.id === baseId ||
-      (a.legacyAdcPath && path.resolve(a.legacyAdcPath).toLowerCase() === path.resolve(adcPath).toLowerCase())
+  const { idHint, defaultSessionsPath, isStandardGcloud } = deriveAdcIdentityHint(
+    resolvedDir,
+    adcPath,
+    rawCreds,
+    opts.homeDir
   );
-  const id = reused ? reused.id : baseId;
+  const localSessionsPath = path.join(resolvedDir, 'sessions.json');
+  const sessionsPath =
+    isStandardGcloud && !fs.existsSync(localSessionsPath) ? defaultSessionsPath : localSessionsPath;
+  const existing = await store.listAccounts();
+  const baseId = sanitizeId(isStandardGcloud ? idHint : path.basename(resolvedDir));
+  const normalizedAdcPath = path.resolve(adcPath).toLowerCase();
+  const reusedByAdc = existing.find(
+    (a) => a.legacyAdcPath && path.resolve(a.legacyAdcPath).toLowerCase() === normalizedAdcPath
+  );
+  const reusedById = !reusedByAdc
+    ? existing.find(
+        (a) =>
+          a.id === baseId &&
+          (!a.legacyAdcPath || path.resolve(a.legacyAdcPath).toLowerCase() === normalizedAdcPath)
+      )
+    : undefined;
+  const reused = reusedByAdc ?? reusedById;
+  let id = reused ? reused.id : baseId;
+  if (!reused) {
+    const takenIds = new Set(existing.map((a) => a.id));
+    let suffix = 2;
+    while (takenIds.has(id)) {
+      id = `${baseId}-${suffix}`;
+      suffix += 1;
+    }
+  }
   const existingCreds = await store.getAccountCredentials(id);
   const existingQuotaProjectId =
     typeof existingCreds?.quota_project_id === 'string' && existingCreds.quota_project_id.trim()
@@ -402,10 +593,17 @@ export async function importLegacyAccount(
     ...(preserveApiEnabled ? { colab_api_enabled: existingCreds!.colab_api_enabled } : {}),
   };
 
+  const accountEmailHint =
+    typeof rawCreds.account === 'string' && rawCreds.account.includes('@')
+      ? rawCreds.account.trim()
+      : idHint.includes('@')
+        ? idHint
+        : '';
+  const defaultLabel = isStandardGcloud ? idHint : path.basename(resolvedDir);
   const meta: AccountMeta = {
     id,
-    label: opts.label?.trim() || reused?.label || path.basename(resolvedDir),
-    email: reused?.email || `${path.basename(resolvedDir)} (ADC)`,
+    label: opts.label?.trim() || reused?.label || defaultLabel,
+    email: reused?.email || accountEmailHint || `${defaultLabel} (ADC)`,
     note: opts.note?.trim() || reused?.note || '',
     ...(reused?.tierTag ? { tierTag: reused.tierTag } : {}),
     source: 'imported',
@@ -422,7 +620,11 @@ export async function importLegacyAccount(
     const config = await store.getConfig();
     const resolvedEmail = await auth.fetchUserEmail(token, config, meta.id);
     if (resolvedEmail) {
-      return (await store.updateAccountMeta(meta.id, { email: resolvedEmail })) || meta;
+      const patch: { email: string; label?: string } = { email: resolvedEmail };
+      if (!opts.label?.trim() && !reused?.label && meta.label.startsWith('gcloud-adc')) {
+        patch.label = resolvedEmail;
+      }
+      return (await store.updateAccountMeta(meta.id, patch)) || meta;
     }
   } catch {
     // keep fallback email

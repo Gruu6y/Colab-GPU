@@ -906,3 +906,143 @@ test('Bug #1 & #4 regression: pruneMissingLeases eligibleUpdatedAt guard, async 
     fs.rmSync(tmpData, { recursive: true, force: true });
   }
 });
+
+test('scanLegacyAccounts and importLegacyAccount discover and import standard gcloud ADC and legacy_credentials cleanly', async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-colab-gcloud-adc-'));
+  const prevCloudSdkConfig = process.env.CLOUDSDK_CONFIG;
+  const prevXdgConfigHome = process.env.XDG_CONFIG_HOME;
+  try {
+    delete process.env.CLOUDSDK_CONFIG;
+    delete process.env.XDG_CONFIG_HOME;
+
+    const gcloudDir = path.join(tmpHome, '.config', 'gcloud');
+    const colabCliDir = path.join(tmpHome, '.config', 'colab-cli');
+    const legacyAliceDir = path.join(gcloudDir, 'legacy_credentials', 'alice@example.com');
+    const legacyDupDir = path.join(gcloudDir, 'legacy_credentials', 'primary@example.com');
+    const legacySvcDir = path.join(gcloudDir, 'legacy_credentials', 'svc@example.iam.gserviceaccount.com');
+    fs.mkdirSync(gcloudDir, { recursive: true });
+    fs.mkdirSync(colabCliDir, { recursive: true });
+    fs.mkdirSync(legacyAliceDir, { recursive: true });
+    fs.mkdirSync(legacyDupDir, { recursive: true });
+    fs.mkdirSync(legacySvcDir, { recursive: true });
+
+    // 1. Primary gcloud ADC linked to ~/.config/colab-cli/sessions.json
+    fs.writeFileSync(
+      path.join(gcloudDir, 'application_default_credentials.json'),
+      JSON.stringify({
+        type: 'authorized_user',
+        client_id: 'cid-gcloud-main',
+        client_secret: 'csec-gcloud-main',
+        refresh_token: 'rtok-gcloud-primary',
+        quota_project_id: 'gen-lang-client-123456',
+      }),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(colabCliDir, 'sessions.json'),
+      JSON.stringify({
+        'g4-work': {
+          name: 'g4-work',
+          endpoint: 'gpu-g4-s-example',
+          accelerator: 'G4',
+        },
+      }),
+      'utf8'
+    );
+
+    // 2. Duplicate refresh_token in legacy_credentials -> must be deduplicated
+    fs.writeFileSync(
+      path.join(legacyDupDir, 'adc.json'),
+      JSON.stringify({
+        account: 'primary@example.com',
+        type: 'authorized_user',
+        client_id: 'cid-gcloud-main',
+        client_secret: 'csec-gcloud-main',
+        refresh_token: 'rtok-gcloud-primary',
+      }),
+      'utf8'
+    );
+
+    // 3. Second distinct account under legacy_credentials
+    fs.writeFileSync(
+      path.join(legacyAliceDir, 'adc.json'),
+      JSON.stringify({
+        account: 'alice@example.com',
+        type: 'authorized_user',
+        client_id: 'cid-alice',
+        client_secret: 'csec-alice',
+        refresh_token: 'rtok-alice-distinct',
+      }),
+      'utf8'
+    );
+
+    // 4. Non-authorized_user service account credential -> must be skipped
+    fs.writeFileSync(
+      path.join(legacySvcDir, 'adc.json'),
+      JSON.stringify({
+        type: 'service_account',
+        client_email: 'svc@example.iam.gserviceaccount.com',
+        private_key: 'fake',
+      }),
+      'utf8'
+    );
+
+    const store = new storeMod.PluginStore(path.join(tmpHome, 'plugin_data'));
+    const discovered = legacyMod.scanLegacyAccounts([], tmpHome);
+    assert.equal(discovered.length, 2);
+
+    const mainCand = discovered.find((d) => d.adcPath.endsWith('application_default_credentials.json'));
+    const aliceCand = discovered.find((d) => d.idHint === 'alice@example.com');
+    assert.ok(mainCand, 'Expected main gcloud application_default_credentials.json candidate');
+    assert.equal(mainCand.idHint, 'gcloud-adc (gen-lang-client-123456)');
+    assert.deepEqual(mainCand.activeSessionNames, ['g4-work']);
+    assert.equal(mainCand.sessionsPath, path.join(colabCliDir, 'sessions.json'));
+
+    assert.ok(aliceCand, 'Expected secondary legacy_credentials/alice@example.com/adc.json candidate');
+    assert.equal(aliceCand.alreadyImported, false);
+
+    // Import primary gcloud ADC and verify email resolution upgrades generic gcloud-adc label
+    const fakeOnlineAuth = {
+      async getAccessToken() {
+        return 'fake-access-token';
+      },
+      async fetchUserEmail() {
+        return 'primary@example.com';
+      },
+    };
+    const importedMain = await legacyMod.importLegacyAccount(store, fakeOnlineAuth, {
+      dirPath: mainCand.dirPath,
+      homeDir: tmpHome,
+    });
+    assert.equal(importedMain.email, 'primary@example.com');
+    assert.equal(importedMain.label, 'primary@example.com');
+    assert.equal(importedMain.legacySessionsPath, path.join(colabCliDir, 'sessions.json'));
+    const mainCreds = await store.getAccountCredentials(importedMain.id);
+    assert.equal(mainCreds?.quota_project_id, 'gen-lang-client-123456');
+
+    // Import secondary account offline and verify distinct account ID & email hint
+    const fakeOfflineAuth = {
+      async getAccessToken() {
+        throw new Error('offline');
+      },
+      async fetchUserEmail() {
+        return null;
+      },
+    };
+    const importedAlice = await legacyMod.importLegacyAccount(store, fakeOfflineAuth, {
+      dirPath: aliceCand.dirPath,
+      homeDir: tmpHome,
+    });
+    assert.notEqual(importedAlice.id, importedMain.id);
+    assert.equal(importedAlice.email, 'alice@example.com');
+
+    const rescanned = legacyMod.scanLegacyAccounts(await store.listAccounts(), tmpHome);
+    assert.equal(rescanned.every((d) => d.alreadyImported), true);
+  } finally {
+    if (prevCloudSdkConfig === undefined) delete process.env.CLOUDSDK_CONFIG;
+    else process.env.CLOUDSDK_CONFIG = prevCloudSdkConfig;
+    if (prevXdgConfigHome === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = prevXdgConfigHome;
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
