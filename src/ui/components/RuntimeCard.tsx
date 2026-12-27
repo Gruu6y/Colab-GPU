@@ -14,7 +14,21 @@ interface RuntimeCardProps {
   onRefreshLog?: (endpoint: string) => void;
   onRestartKernel?: (runtime: RuntimeView) => void;
   onMountDrive?: (runtime: RuntimeView) => void;
+  onOpenTunnelPorts?: (
+    runtime: RuntimeView,
+    ports: Array<{ remotePort: number; localPort?: number; label?: string }>,
+    force?: boolean
+  ) => Promise<void> | void;
+  onCloseTunnelPorts?: (runtime: RuntimeView, ports?: number[]) => Promise<void> | void;
+  onOpenTunnelUrl?: (url: string) => Promise<void> | void;
 }
+
+const TUNNEL_PRESETS = [
+  { port: 8000, label: 'vLLM' },
+  { port: 8188, label: 'ComfyUI' },
+  { port: 6006, label: 'TensorBoard' },
+  { port: 7860, label: 'Gradio' },
+] as const;
 
 const SNOOZE_CHOICES = [
   { minutes: 30, label: '30m' },
@@ -121,6 +135,9 @@ export const RuntimeCard = React.memo(function RuntimeCard({
   onRefreshLog,
   onRestartKernel,
   onMountDrive,
+  onOpenTunnelPorts,
+  onCloseTunnelPorts,
+  onOpenTunnelUrl,
 }: RuntimeCardProps) {
   const { isEn, pick } = useI18n();
   const [showLogs, setShowLogs] = useState<boolean>(
@@ -131,6 +148,12 @@ export const RuntimeCard = React.memo(function RuntimeCard({
   const [leaseBusy, setLeaseBusy] = useState<boolean>(false);
   const [snoozeMinutes, setSnoozeMinutes] = useState<number>(60);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [showTunnelPanel, setShowTunnelPanel] = useState<boolean>(false);
+  const [tunnelBusy, setTunnelBusy] = useState<boolean>(false);
+  const [customRemotePort, setCustomRemotePort] = useState<string>('');
+  const [customLocalPort, setCustomLocalPort] = useState<string>('');
+  const [tunnelErr, setTunnelErr] = useState<string | null>(null);
+  const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
 
   const snoozeDeadlineMs = runtime.snoozeUntil ? Date.parse(runtime.snoozeUntil) : NaN;
   const isSnoozeCountdownActive = Number.isFinite(snoozeDeadlineMs) && snoozeDeadlineMs > nowMs;
@@ -220,7 +243,77 @@ export const RuntimeCard = React.memo(function RuntimeCard({
     }
   };
 
-  const hasSecondaryActions = Boolean(onMountDrive || onRefreshLog || onRestartKernel);
+  const hasSecondaryActions = Boolean(
+    onMountDrive || onOpenTunnelPorts || onRefreshLog || onRestartKernel
+  );
+
+  const activeTunnel = runtime.tunnels && runtime.tunnels.ports.length > 0 ? runtime.tunnels : null;
+  const tunnelHas429 = Boolean(
+    (activeTunnel?.lastError && /429|already-active-session/i.test(activeTunnel.lastError)) ||
+      (tunnelErr && /429|already-active-session/i.test(tunnelErr))
+  );
+
+  const handleOpenPorts = async (
+    ports: Array<{ remotePort: number; localPort?: number; label?: string }>,
+    force = false
+  ) => {
+    if (!onOpenTunnelPorts || tunnelBusy) return;
+    setTunnelErr(null);
+    setTunnelBusy(true);
+    try {
+      await onOpenTunnelPorts(runtime, ports, force);
+    } catch (err) {
+      setTunnelErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTunnelBusy(false);
+    }
+  };
+
+  const handleClosePorts = async (ports?: number[]) => {
+    if (!onCloseTunnelPorts || tunnelBusy) return;
+    setTunnelErr(null);
+    setTunnelBusy(true);
+    try {
+      await onCloseTunnelPorts(runtime, ports);
+    } catch (err) {
+      setTunnelErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTunnelBusy(false);
+    }
+  };
+
+  const handleSubmitCustomPort = async () => {
+    const rp = Number(customRemotePort.trim());
+    if (!Number.isInteger(rp) || rp < 1 || rp > 65535) {
+      setTunnelErr(pick('请输入有效的容器端口（1–65535）', 'Enter a valid remote port (1–65535)'));
+      return;
+    }
+    const rawLocal = customLocalPort.trim();
+    let lp: number | undefined;
+    if (rawLocal) {
+      const parsedLp = Number(rawLocal);
+      if (!Number.isInteger(parsedLp) || parsedLp < 1 || parsedLp > 65535) {
+        setTunnelErr(pick('请输入有效的本机端口（1–65535）', 'Enter a valid local port (1–65535)'));
+        return;
+      }
+      lp = parsedLp;
+    }
+    await handleOpenPorts([{ remotePort: rp, ...(lp !== undefined ? { localPort: lp } : {}) }]);
+    setCustomRemotePort('');
+    setCustomLocalPort('');
+  };
+
+  const handleCopyTunnelUrl = async (url: string) => {
+    try {
+      await navigator.clipboard?.writeText(url);
+      setCopiedUrl(url);
+      window.setTimeout(() => {
+        setCopiedUrl((prev) => (prev === url ? null : prev));
+      }, 1500);
+    } catch {
+      // ignore clipboard restrictions
+    }
+  };
 
   return (
     <article className={`rt-card ${runtime.isGhost ? 'ghost' : isUnconfirmedIdle ? 'idle-burn' : ''}`}>
@@ -761,6 +854,214 @@ export const RuntimeCard = React.memo(function RuntimeCard({
         </div>
       )}
 
+      {/* Active Local Port-Forwarding Pills & Inline Controls */}
+      {(activeTunnel || showTunnelPanel) && (
+        <div
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 6,
+            padding: '7px 9px',
+            borderRadius: 8,
+            background: 'var(--bg-subtle, rgba(127,127,127,0.06))',
+            border: '1px solid var(--border-subtle, rgba(127,127,127,0.16))',
+          }}
+        >
+          {activeTunnel && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+              <span
+                className={`badge ${
+                  activeTunnel.status === 'active'
+                    ? 'ok'
+                    : activeTunnel.status === 'error'
+                      ? 'crit'
+                      : 'run'
+                }`}
+                title={
+                  activeTunnel.lastError ||
+                  pick(
+                    '基于 Colab /colab/ssh WebSocket + OpenSSH 仅绑定 127.0.0.1',
+                    'Bound strictly to 127.0.0.1 over /colab/ssh WebSocket + OpenSSH'
+                  )
+                }
+              >
+                {activeTunnel.status === 'active'
+                  ? pick('⇄ 转发就绪', '⇄ Tunnel Active')
+                  : activeTunnel.status === 'error'
+                    ? pick('⇄ 转发异常', '⇄ Tunnel Error')
+                    : pick('⇄ 重连中…', '⇄ Connecting…')}
+              </span>
+              {activeTunnel.ports.map((p) => (
+                <span
+                  key={`${p.localPort}-${p.remotePort}`}
+                  className="badge mono tabular"
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                  title={
+                    p.remoteListening === false
+                      ? pick(
+                          `${p.url} → 容器:${p.remotePort}（容器内服务尚未监听）`,
+                          `${p.url} → container:${p.remotePort} (remote service not listening yet)`
+                        )
+                      : `${p.url} → :${p.remotePort}`
+                  }
+                >
+                  <button
+                    type="button"
+                    style={{
+                      background: 'none',
+                      border: 'none',
+                      padding: 0,
+                      color: 'inherit',
+                      cursor: 'pointer',
+                      font: 'inherit',
+                    }}
+                    onClick={() => void handleCopyTunnelUrl(p.url)}
+                    title={pick('点击复制本机地址', 'Click to copy local URL')}
+                  >
+                    {copiedUrl === p.url
+                      ? pick('已复制', 'Copied')
+                      : `:${p.localPort}${p.localPort !== p.remotePort ? `→${p.remotePort}` : ''}${p.label ? ` ${p.label}` : ''}`}
+                  </button>
+                  {onOpenTunnelUrl && (
+                    <button
+                      type="button"
+                      style={{
+                        background: 'none',
+                        border: 'none',
+                        padding: '0 2px',
+                        color: 'inherit',
+                        cursor: 'pointer',
+                        fontSize: 11,
+                      }}
+                      onClick={() => void onOpenTunnelUrl(p.url)}
+                      title={pick(`打开 ${p.url}`, `Open ${p.url}`)}
+                    >
+                      ↗
+                    </button>
+                  )}
+                  {onCloseTunnelPorts && (
+                    <button
+                      type="button"
+                      disabled={tunnelBusy}
+                      style={{
+                        background: 'none',
+                        border: 'none',
+                        padding: '0 2px',
+                        color: 'inherit',
+                        cursor: 'pointer',
+                        fontSize: 11,
+                        opacity: 0.75,
+                      }}
+                      onClick={() => void handleClosePorts([p.localPort])}
+                      title={pick('关闭此端口转发', 'Close this port forward')}
+                    >
+                      ×
+                    </button>
+                  )}
+                </span>
+              ))}
+              {onCloseTunnelPorts && activeTunnel.ports.length > 1 && (
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ height: 22, padding: '0 6px', fontSize: 11 }}
+                  disabled={tunnelBusy}
+                  onClick={() => void handleClosePorts()}
+                >
+                  {pick('全部关闭', 'Close All')}
+                </button>
+              )}
+            </div>
+          )}
+
+          {(activeTunnel?.lastError || tunnelErr) && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 11.5, color: 'var(--st-crit)' }}>
+              <span>⚠ {tunnelErr || activeTunnel?.lastError}</span>
+              {tunnelHas429 && onOpenTunnelPorts && activeTunnel && (
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ height: 22, padding: '0 7px', fontSize: 11 }}
+                  disabled={tunnelBusy}
+                  onClick={() =>
+                    void handleOpenPorts(
+                      activeTunnel.ports.map((p) => ({
+                        remotePort: p.remotePort,
+                        localPort: p.localPort,
+                        label: p.label,
+                      })),
+                      true
+                    )
+                  }
+                >
+                  {pick('强制接管 (429)', 'Force Takeover (429)')}
+                </button>
+              )}
+            </div>
+          )}
+
+          {showTunnelPanel && onOpenTunnelPorts && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                <span style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
+                  {pick('快捷预设：', 'Presets:')}
+                </span>
+                {TUNNEL_PRESETS.map((preset) => {
+                  const alreadyOpen = Boolean(
+                    activeTunnel?.ports.some((p) => p.remotePort === preset.port)
+                  );
+                  return (
+                    <button
+                      key={preset.port}
+                      type="button"
+                      className="btn"
+                      style={{ height: 23, padding: '0 7px', fontSize: 11 }}
+                      disabled={tunnelBusy || alreadyOpen}
+                      onClick={() =>
+                        void handleOpenPorts([{ remotePort: preset.port, label: preset.label }])
+                      }
+                    >
+                      +{preset.port} {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                <input
+                  type="number"
+                  min={1}
+                  max={65535}
+                  value={customRemotePort}
+                  onChange={(e) => setCustomRemotePort(e.target.value)}
+                  placeholder={pick('容器端口 (如 8000)', 'Remote port (8000)')}
+                  style={{ width: 126, height: 25, fontSize: 11.5, padding: '0 6px' }}
+                  disabled={tunnelBusy}
+                />
+                <input
+                  type="number"
+                  min={1}
+                  max={65535}
+                  value={customLocalPort}
+                  onChange={(e) => setCustomLocalPort(e.target.value)}
+                  placeholder={pick('本机端口 (可选)', 'Local port (opt)')}
+                  style={{ width: 118, height: 25, fontSize: 11.5, padding: '0 6px' }}
+                  disabled={tunnelBusy}
+                />
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  style={{ height: 25, padding: '0 9px', fontSize: 11.5 }}
+                  disabled={tunnelBusy || !customRemotePort.trim()}
+                  onClick={() => void handleSubmitCustomPort()}
+                >
+                  {tunnelBusy ? pick('连接中…', 'Opening…') : pick('开启转发', 'Forward')}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Action Footer */}
       <div className="rt-actions" style={hasSecondaryActions ? undefined : { justifyContent: 'flex-end' }}>
         {hasSecondaryActions && (
@@ -785,6 +1086,26 @@ export const RuntimeCard = React.memo(function RuntimeCard({
                 {runtime.driveMounted
                   ? pick('📁 Drive 已挂', '📁 Drive Ready')
                   : pick('📁 挂载 Drive', '📁 Mount Drive')}
+              </button>
+            )}
+            {onOpenTunnelPorts && (
+              <button
+                type="button"
+                className="btn"
+                title={pick(
+                  '将容器内 vLLM / ComfyUI / TensorBoard / Gradio 等端口映射回本机 127.0.0.1',
+                  'Forward container ports (vLLM / ComfyUI / TensorBoard / Gradio) to local 127.0.0.1'
+                )}
+                onClick={() => {
+                  setTunnelErr(null);
+                  setShowTunnelPanel((v) => !v);
+                }}
+              >
+                {activeTunnel
+                  ? isEn
+                    ? `⇄ Ports (${activeTunnel.ports.length})`
+                    : `⇄ 端口 (${activeTunnel.ports.length})`
+                  : pick('⇄ +端口', '⇄ +Port')}
               </button>
             )}
             {onRefreshLog && (

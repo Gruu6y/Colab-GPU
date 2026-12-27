@@ -13,6 +13,7 @@ import {
   formatShapeLabel,
   type RuntimeResourcesSnapshot,
 } from '../colab/runtime.js';
+import { formatEndpointTunnelView, type TunnelEndpointPublicView } from '../colab/tunnel.js';
 import { globalProxyPool, type ProxyPoolSnapshot } from '../net/proxy-pool.js';
 import type { ExpiringBatchSummary } from '../state/balance-ledger.js';
 import { DashboardCache, type AccountSyncState, type IdleReason } from '../state/dashboard-cache.js';
@@ -121,6 +122,7 @@ export interface RuntimeDashboardView {
   driveMountedAt?: string | null;
   driveAutoMountStatus?: DriveAutoMountStatus | null;
   driveAutoMountNote?: string | null;
+  tunnels?: TunnelEndpointPublicView | null;
 }
 
 export interface DashboardAlert {
@@ -362,6 +364,36 @@ function summarizeDashboard(
   };
 }
 
+function applyTunnelStatus(
+  runtimes: RuntimeDashboardView[],
+  store: PluginStore
+): RuntimeDashboardView[] {
+  const storeAny = store as Partial<PluginStore>;
+  if (typeof storeAny.readTunnelStateSync !== 'function') return runtimes;
+  let state;
+  try {
+    state = storeAny.readTunnelStateSync();
+  } catch {
+    return runtimes;
+  }
+  const byEndpoint = state?.endpoints;
+  if (!byEndpoint) return runtimes;
+  return runtimes.map((rt) => {
+    const epState = byEndpoint[rt.endpoint];
+    if (!epState || epState.ports.length === 0) {
+      if (rt.tunnels) {
+        const { tunnels: _prev, ...rest } = rt;
+        return rest;
+      }
+      return rt;
+    }
+    return {
+      ...rt,
+      tunnels: formatEndpointTunnelView(epState),
+    };
+  });
+}
+
 function applyKeepAliveStatus(
   runtimes: RuntimeDashboardView[],
   keepAlive?: KeepAliveManager
@@ -531,7 +563,10 @@ async function overlayLocalDashboardState(params: {
     runtimeCountByAccountId.set(meta.id, (runtimeCountByAccountId.get(meta.id) ?? 0) + 1);
   }
 
-  const runtimesWithKeepAlive = applyKeepAliveStatus(retainedRuntimes, options?.keepAlive);
+  const runtimesWithKeepAlive = applyTunnelStatus(
+    applyKeepAliveStatus(retainedRuntimes, options?.keepAlive),
+    store
+  );
 
   const cachedAccountById = new Map<string, AccountDashboardView>(
     base.accounts.map((a) => [a.id, a])
@@ -1070,7 +1105,10 @@ export async function buildLiveDashboard(
     store.listTasks(),
     store.getHubPublicState(),
   ]);
-  const runtimesWithKeepAlive = applyKeepAliveStatus(base.runtimes, options?.keepAlive);
+  const runtimesWithKeepAlive = applyTunnelStatus(
+    applyKeepAliveStatus(base.runtimes, options?.keepAlive),
+    store
+  );
 
   return {
     ...base,

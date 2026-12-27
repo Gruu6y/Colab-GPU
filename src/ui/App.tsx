@@ -2288,6 +2288,58 @@ export const App: React.FC = () => {
     [fetchLive, recordInteraction, showToast]
   );
 
+  const handleOpenTunnelPorts = useCallback(
+    async (
+      runtime: RuntimeView,
+      ports: Array<{ remotePort: number; localPort?: number; label?: string }>,
+      force = false
+    ) => {
+      recordInteraction();
+      const res = await mcpClient.manageTunnel({
+        action: 'open',
+        endpoint: runtime.endpoint,
+        ports,
+        force,
+      });
+      showToast(res.message);
+      if (hostConnectedRef.current) {
+        void fetchLive({ silent: true, localOnly: true });
+      }
+    },
+    [fetchLive, recordInteraction, showToast]
+  );
+
+  const handleCloseTunnelPorts = useCallback(
+    async (runtime: RuntimeView, ports?: number[]) => {
+      recordInteraction();
+      const res = await mcpClient.manageTunnel({
+        action: 'close',
+        endpoint: runtime.endpoint,
+        ...(ports && ports.length > 0 ? { ports } : {}),
+      });
+      showToast(res.message);
+      if (hostConnectedRef.current) {
+        void fetchLive({ silent: true, localOnly: true });
+      }
+    },
+    [fetchLive, recordInteraction, showToast]
+  );
+
+  const handleOpenTunnelUrl = useCallback(
+    async (url: string) => {
+      recordInteraction();
+      const opened = await mcpClient.openExternalUrl(url);
+      if (!opened) {
+        showToast(
+          isEnRef.current
+            ? `Open in browser: ${url}`
+            : `请在浏览器打开：${url}`
+        );
+      }
+    },
+    [recordInteraction, showToast]
+  );
+
   const visibleRuntimes = useMemo(
     () =>
       selectedAccountId
@@ -2686,6 +2738,9 @@ export const App: React.FC = () => {
                     onToggleKeepAlive={handleToggleKeepAlive}
                     onToggleKeepConfirmed={handleToggleKeepConfirmed}
                     onMountDrive={setDriveMountRuntime}
+                    onOpenTunnelPorts={handleOpenTunnelPorts}
+                    onCloseTunnelPorts={handleCloseTunnelPorts}
+                    onOpenTunnelUrl={handleOpenTunnelUrl}
                   />
                 ))}
               </div>

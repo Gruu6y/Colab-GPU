@@ -167,6 +167,44 @@ export interface RuntimeView {
   driveMountedAt?: string | null;
   driveAutoMountStatus?: DriveAutoMountStatus | null;
   driveAutoMountNote?: string | null;
+  tunnels?: RuntimeTunnelView | null;
+}
+
+export type TunnelEndpointStatus = 'starting' | 'active' | 'reconnecting' | 'error' | 'stopped';
+
+export interface RuntimeTunnelPortView {
+  remotePort: number;
+  localPort: number;
+  label?: string;
+  url: string;
+  remoteListening?: boolean;
+}
+
+export interface RuntimeTunnelView {
+  endpoint: string;
+  accountId: string;
+  status: TunnelEndpointStatus;
+  ports: RuntimeTunnelPortView[];
+  sshPid: number | null;
+  reconnectCount: number;
+  lastConnectedAt: string | null;
+  lastError: string | null;
+  updatedAt: string;
+}
+
+export interface TunnelOperationResult {
+  ok: boolean;
+  action: 'open' | 'close' | 'list' | 'stop_daemon';
+  endpoint?: string;
+  status?: TunnelEndpointStatus;
+  ports?: RuntimeTunnelPortView[];
+  endpoints?: RuntimeTunnelView[];
+  daemonRunning: boolean;
+  daemonPid: number | null;
+  sshdListening?: boolean;
+  forceClearedCount?: number;
+  message: string;
+  error?: string;
 }
 
 export interface DashboardAlert {

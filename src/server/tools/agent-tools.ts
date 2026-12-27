@@ -9,6 +9,13 @@ import type { KeepAliveManager } from '../colab/keepalive.js';
 import type { RaceJobSnapshot, RaceManager } from '../colab/racer.js';
 import { extractRegionFromProxyUrl, formatShapeLabel } from '../colab/runtime.js';
 import type { RuntimeExecutor } from '../colab/runtime-exec.js';
+import {
+  closeTunnelEndpoint,
+  closeTunnelPorts,
+  listTunnels,
+  openTunnelPorts,
+  type TunnelPortInput,
+} from '../colab/tunnel.js';
 import { scrubProxyCredentialsFromText, scrubSecretsFromText } from '../net/proxy-pool.js';
 import type { DashboardCache } from '../state/dashboard-cache.js';
 import {
@@ -912,9 +919,13 @@ export function registerAgentTools(
               : r.driveAutoMountStatus === 'auth_required'
                 ? ' [Drive:auth_required]'
                 : '';
+          const tunnelTag =
+            r.tunnels && r.tunnels.ports.length > 0
+              ? ` [Tunnel:${r.tunnels.ports.map((p) => (p.localPort === p.remotePort ? String(p.localPort) : `${p.localPort}->${p.remotePort}`)).join(',')}(${r.tunnels.status})]`
+              : '';
           const dirPart = legacyDir ? ` | COLAB_CLI_CONFIG_DIR=${legacyDir}` : '';
           lines.push(
-            `  * ${r.sessionName} (${r.accelerator} ${r.machineShape}, ${r.region}) [${r.accountLabel}] | endpoint=${r.endpoint} -> ${vram}${statusTag}${driveTag}${r.isGhost ? ' [GHOST]' : ''}${dirPart}`
+            `  * ${r.sessionName} (${r.accelerator} ${r.machineShape}, ${r.region}) [${r.accountLabel}] | endpoint=${r.endpoint} -> ${vram}${statusTag}${driveTag}${tunnelTag}${r.isGhost ? ' [GHOST]' : ''}${dirPart}`
           );
         }
         const readyCount = filteredRuntimes.filter((r) => r.leaseState === 'ready').length;
@@ -1355,6 +1366,7 @@ export function registerAgentTools(
         : await api.stopAndVerify(accountId, args.endpoint);
       if (stopped.stopped) {
         keepAlive?.untrackEndpoint(args.endpoint);
+        await closeTunnelEndpoint(store, args.endpoint);
         await store.removeLease(args.endpoint);
         await store.removeRuntimeSession(args.endpoint);
         const meta = await store.getAccountMeta(accountId);
@@ -2378,6 +2390,93 @@ export function registerAgentTools(
         const cleanText = scrubSecretsFromText(lines.join('\n'), secrets);
         return {
           content: [{ type: 'text', text: cleanText }],
+          structuredContent: res as unknown as Record<string, unknown>,
+        };
+      } catch (err) {
+        throw new Error(scrubSecretsFromText(err instanceof Error ? err.message : String(err), secrets));
+      }
+    }
+  );
+
+  const tunnelPortArgSchema = z.union([
+    z.number().int().min(1).max(65535),
+    z.object({
+      remotePort: z.number().int().min(1).max(65535),
+      localPort: z.number().int().min(1).max(65535).optional(),
+      label: z.string().max(40).optional(),
+    }),
+  ]);
+
+  server.registerTool(
+    'colab_tunnel',
+    {
+      title: 'Manage Colab Local Port Forwarding',
+      description:
+        'Open, list, or close native local port forwards (strictly bound to 127.0.0.1) to services running inside a claimed Colab GPU container (e.g. vLLM/SGLang 8000, ComfyUI 8188, TensorBoard 6006, Gradio 7860) over Colab /colab/ssh WebSocket + OpenSSH multiplexing. Preserves Authorization headers, real-time SSE streaming, WebSockets, and 1-IP-per-account proxy affinity; survives MCP hot-reloads via detached singleton tunnel daemon and auto-tears down on card stop. Pass force=true to clear stale sshd child sessions if Colab returns HTTP 429 already-active-session.',
+      inputSchema: {
+        action: z.enum(['open', 'close', 'list']).describe('Tunnel action: open | close | list'),
+        endpoint: z
+          .string()
+          .optional()
+          .describe('Target runtime endpoint (required for open and close; optional filter for list)'),
+        ports: z
+          .array(tunnelPortArgSchema)
+          .min(1)
+          .max(16)
+          .optional()
+          .describe('Ports to forward or close, e.g. [8000, 8188] or [{ remotePort: 8000, localPort: 18000, label: "vLLM" }]'),
+        force: z
+          .boolean()
+          .optional()
+          .describe('When opening, terminate stale child sshd sessions inside the container to recover from Colab /colab/ssh 1-slot 429 lock'),
+      },
+    },
+    async (args) => {
+      const secrets = await store.listHubSecretValues().catch(() => []);
+      try {
+        if (args.action === 'list') {
+          const res = await listTunnels(store, args.endpoint);
+          return {
+            content: [{ type: 'text', text: scrubSecretsFromText(res.message, secrets) }],
+            structuredContent: res as unknown as Record<string, unknown>,
+          };
+        }
+
+        const endpoint = args.endpoint?.trim();
+        if (!endpoint) {
+          throw new Error(`colab_tunnel action="${args.action}" 需要传入 endpoint 参数`);
+        }
+
+        if (args.action === 'close') {
+          const res = await closeTunnelPorts(store, {
+            endpoint,
+            ...(args.ports ? { ports: args.ports as TunnelPortInput[] } : {}),
+          });
+          cache?.invalidateAll();
+          return {
+            content: [{ type: 'text', text: scrubSecretsFromText(res.message, secrets) }],
+            structuredContent: res as unknown as Record<string, unknown>,
+          };
+        }
+
+        if (!args.ports || args.ports.length === 0) {
+          throw new Error('colab_tunnel action="open" 至少需要指定一个 ports（例如 [8000]）');
+        }
+        const res = await openTunnelPorts(
+          {
+            store,
+            executor,
+            colabRunScriptPath,
+          },
+          {
+            endpoint,
+            ports: args.ports as TunnelPortInput[],
+            force: args.force,
+          }
+        );
+        cache?.invalidateAll();
+        return {
+          content: [{ type: 'text', text: scrubSecretsFromText(res.message, secrets) }],
           structuredContent: res as unknown as Record<string, unknown>,
         };
       } catch (err) {

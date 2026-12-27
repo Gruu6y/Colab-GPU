@@ -16,6 +16,14 @@ import {
   stopKeepAliveDaemon,
 } from '../colab/keepalive-daemon.js';
 import { RuntimeExecutor, normalizeRemoteLinuxPath } from '../colab/runtime-exec.js';
+import {
+  closeTunnelPorts,
+  listTunnels,
+  openTunnelPorts,
+  runSshProxyBridge,
+  runTunnelDaemonLoop,
+  stopTunnelDaemon,
+} from '../colab/tunnel.js';
 import { ProgressSignalTracker, type ProgressSnapshot } from '../colab/progress-signal.js';
 import { scrubSecretsFromText } from '../net/proxy-pool.js';
 import { PluginStore, resolveDataDir } from '../state/store.js';
@@ -72,6 +80,8 @@ function printHelp(): void {
     '  hf-pull     --endpoint <ep> --repo <org/model> [--local-dir </content/models/...>] [--revision <rev>]',
     '              [--allow <glob>] [--ignore <glob>] [--hf-profile <sel>] [--bg] [--job <id>] [--task-id <id>] [--json]',
     '  drive-mount --endpoint <ep> [--path </content/drive>] [--force] [--timeout <sec>] [--no-open] [--no-wait] [--task-id <id>] [--json]',
+    '  tunnel      <open|close|list|stop> [--endpoint <ep>] [--port <port|local:remote>] [--force] [--json]',
+    '  ssh-proxy   --endpoint <ep>  (internal OpenSSH ProxyCommand over /colab/ssh WebSocket)',
     '  keepalive   [--status | --start | --stop | --once | --daemon] [--force] [--json]',
     '  ui          [--port <port>] [--daemon] [--foreground] [--stop] [--status] [--no-open] [--idle-timeout <sec>] [--json]',
     '',
@@ -320,6 +330,28 @@ function validateCliCommandArgs(cmd: string, parsed: ParsedArgs): void {
       return;
     case 'keepalive':
       return;
+    case 'ssh-proxy':
+      requireFlag(parsed, 'endpoint');
+      return;
+    case 'tunnel': {
+      if (boolFlag(parsed, 'daemon')) return;
+      const action = (parsed.positionals[1] || 'list').trim().toLowerCase();
+      if (action !== 'open' && action !== 'close' && action !== 'list' && action !== 'stop') {
+        throw new Error(`未知 tunnel 子操作: ${action}，支持 open|close|list|stop`);
+      }
+      if (action === 'open') {
+        requireFlag(parsed, 'endpoint');
+        const rawPorts = (parsed.multi.get('port') ?? []).flatMap((v) =>
+          v.split(',').map((s) => s.trim()).filter(Boolean)
+        );
+        if (rawPorts.length === 0) {
+          throw new Error('tunnel open 需要至少一个 --port 参数（例如 --port 8000 或 --port 18000:8000）');
+        }
+      } else if (action === 'close') {
+        requireFlag(parsed, 'endpoint');
+      }
+      return;
+    }
     case 'ui': {
       const rawPort = strFlag(parsed, 'port');
       if (rawPort !== undefined) {
@@ -849,6 +881,52 @@ async function run(): Promise<number> {
           res
         );
         return 1;
+      }
+
+      case 'ssh-proxy':
+        return await runSshProxyBridge({ store, executor, endpoint: requireFlag(parsed, 'endpoint') });
+
+      case 'tunnel': {
+        if (boolFlag(parsed, 'daemon')) {
+          const res = await runTunnelDaemonLoop({
+            store,
+            colabRunScriptPath: CLI_SCRIPT_PATH,
+            pluginVersion: resolvePluginVersionOnDisk(CLI_PLUGIN_ROOT),
+          });
+          await outputResult(jsonMode, secrets, `Tunnel daemon exited (${res.exitReason}, ticks=${res.ticks})`, res);
+          return 0;
+        }
+        const action = (parsed.positionals[1] || 'list').trim().toLowerCase();
+        const rawPorts = (parsed.multi.get('port') ?? []).flatMap((v) => v.split(',').map((s) => s.trim()).filter(Boolean));
+        if (action === 'open') {
+          const res = await openTunnelPorts(
+            { store, executor, colabRunScriptPath: CLI_SCRIPT_PATH, pluginVersion: resolvePluginVersionOnDisk(CLI_PLUGIN_ROOT) },
+            { endpoint: requireFlag(parsed, 'endpoint'), ports: rawPorts, force: boolFlag(parsed, 'force') }
+          );
+          await outputResult(jsonMode, secrets, res.message, res);
+          return res.ok ? 0 : 1;
+        }
+        if (action === 'close' || (action === 'stop' && strFlag(parsed, 'endpoint')?.trim())) {
+          const res = await closeTunnelPorts(store, {
+            endpoint: requireFlag(parsed, 'endpoint'),
+            ...(action === 'close' && rawPorts.length > 0 ? { ports: rawPorts } : {}),
+          });
+          await outputResult(jsonMode, secrets, res.message, res);
+          return res.ok ? 0 : 1;
+        }
+        if (action === 'stop') {
+          const stopRes = await stopTunnelDaemon({ store });
+          await outputResult(
+            jsonMode,
+            secrets,
+            stopRes.alreadyStopped ? 'Tunnel daemon is not running.' : `Stopped tunnel daemon (pid=${stopRes.previousPid ?? 'unknown'}).`,
+            stopRes
+          );
+          return stopRes.stopped ? 0 : 1;
+        }
+        const res = await listTunnels(store, strFlag(parsed, 'endpoint')?.trim());
+        await outputResult(jsonMode, secrets, res.message, res);
+        return 0;
       }
 
       case 'keepalive': {

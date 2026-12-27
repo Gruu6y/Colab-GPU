@@ -490,7 +490,8 @@ export async function startLoopbackUiServer(
     updater,
     keepAlive,
     executor,
-    notifier
+    notifier,
+    options.colabRunScriptPath
   );
 
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();

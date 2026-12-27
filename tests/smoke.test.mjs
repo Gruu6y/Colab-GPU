@@ -237,13 +237,14 @@ test('MCP stdio server initializes with MCP-App capabilities, serves ui:// resou
       assert.deepEqual(byName[raceAppTool]._meta?.ui?.visibility, ['app']);
     }
 
-    // Verify v1.3.2 data-plane colab_* tools & UI-only app_hub_* / app_drive_mount_* tools
+    // Verify v1.3.2+ data-plane colab_* tools & UI-only app_hub_* / app_drive_mount_* / app_tunnel_* tools
     for (const execTool of [
       'colab_exec',
       'colab_exec_logs',
       'colab_files',
       'colab_kernel',
       'colab_mount_drive',
+      'colab_tunnel',
     ]) {
       assert.ok(byName[execTool], `${execTool} must exist`);
       assert.equal(byName[execTool]._meta?.ui?.visibility, undefined, `${execTool} must be model-visible`);
@@ -258,6 +259,7 @@ test('MCP stdio server initializes with MCP-App capabilities, serves ui:// resou
       'app_drive_mount_start',
       'app_drive_mount_confirm',
       'app_drive_mount_cancel',
+      'app_tunnel_manage',
     ]) {
       assert.ok(byName[hubTool], `${hubTool} must exist`);
       assert.deepEqual(byName[hubTool]._meta?.ui?.visibility, ['app'], `${hubTool} must stay app-only`);
@@ -265,8 +267,8 @@ test('MCP stdio server initializes with MCP-App capabilities, serves ui:// resou
 
     const colabTools = toolsRes.tools.filter((t) => t.name.startsWith('colab_'));
     const appTools = toolsRes.tools.filter((t) => t.name.startsWith('app_'));
-    assert.equal(colabTools.length, 18, `Expected 18 colab_* tools, got ${colabTools.length}`);
-    assert.equal(appTools.length, 34, `Expected 34 app_* tools, got ${appTools.length}`);
+    assert.equal(colabTools.length, 19, `Expected 19 colab_* tools, got ${colabTools.length}`);
+    assert.equal(appTools.length, 35, `Expected 35 app_* tools, got ${appTools.length}`);
 
     // Verify app_test_race_notify stays app-only and no colab_* tool exposes notify test/config
     assert.ok(byName.app_test_race_notify, 'app_test_race_notify must exist');
@@ -567,9 +569,9 @@ test('Plain MCP stdio client hides all app_* tools with zero list_changed notifi
     const colabTools = toolsRes.tools.filter((t) => t.name.startsWith('colab_'));
     const appTools = toolsRes.tools.filter((t) => t.name.startsWith('app_'));
 
-    assert.equal(colabTools.length, 18, `Expected exactly 18 colab_* tools, got ${colabTools.length}`);
+    assert.equal(colabTools.length, 19, `Expected exactly 19 colab_* tools, got ${colabTools.length}`);
     assert.equal(appTools.length, 0, `Expected 0 app_* tools for plain MCP client, got ${appTools.length}`);
-    assert.equal(toolsRes.tools.length, 18, 'Plain MCP client tools/list must expose only the 18 colab_* tools');
+    assert.equal(toolsRes.tools.length, 19, 'Plain MCP client tools/list must expose only the 19 colab_* tools');
 
     // Allow a brief tick to verify zero unsolicited notifications/tools/list_changed arrive
     await new Promise((resolve) => setTimeout(resolve, 60));
@@ -587,6 +589,7 @@ test('Plain MCP stdio client hides all app_* tools with zero list_changed notifi
       { name: 'app_get_dashboard', arguments: {} },
       { name: 'app_account_remove', arguments: { accountId: 'nonexistent' } },
       { name: 'app_reload_server', arguments: {} },
+      { name: 'app_tunnel_manage', arguments: { action: 'list' } },
     ]) {
       let rejected = false;
       try {

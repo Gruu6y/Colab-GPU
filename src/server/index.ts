@@ -293,7 +293,8 @@ async function main(): Promise<void> {
     updater,
     keepAlive,
     executor,
-    notifier
+    notifier,
+    colabRunScriptPath
   );
 
   for (const appTool of appOnlyTools) {

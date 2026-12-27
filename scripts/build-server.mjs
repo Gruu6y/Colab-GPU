@@ -44,6 +44,7 @@ async function main() {
     minify: true,
     treeShaking: true,
     legalComments: 'none',
+    charset: 'utf8',
   };
 
   await Promise.all(

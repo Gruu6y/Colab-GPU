@@ -21,6 +21,7 @@ import {
   type RuntimeKernelSummary,
   type RuntimeResourcesSnapshot,
 } from './runtime.js';
+import { closeTunnelEndpoint } from './tunnel.js';
 
 export const KEEP_ALIVE_INTERVAL_MS = 60_000;
 export const KEEP_ALIVE_TICK_MS = 10_000;
@@ -1592,6 +1593,7 @@ export class KeepAliveManager {
         );
         if (current.consecutiveNotFound >= this.notFoundLimit) {
           this.entries.delete(endpoint);
+          void closeTunnelEndpoint(this.store, endpoint).catch(() => {});
         }
       } else if (signal?.aborted && result.status === 0) {
         // Shutdown abort should not be recorded as a failure.

@@ -1,3 +1,5 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { registerAppTool } from '@modelcontextprotocol/ext-apps/server';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
@@ -9,6 +11,14 @@ import { createRaceNotifier, type RaceNotifier } from '../colab/notifier.js';
 import { verifyHfToken, type VerifyHfTokenResult } from '../colab/hub.js';
 import type { RaceJobSnapshot, RaceManager } from '../colab/racer.js';
 import type { RuntimeExecutor } from '../colab/runtime-exec.js';
+import {
+  closeTunnelEndpoint,
+  closeTunnelPorts,
+  listTunnels,
+  openTunnelPorts,
+  stopTunnelDaemon,
+  type TunnelPortInput,
+} from '../colab/tunnel.js';
 import { testProxyConnectivity } from '../net/http.js';
 import {
   globalProxyPool,
@@ -88,6 +98,8 @@ const ok = (text: string, data: unknown) => ({
   structuredContent: data as Record<string, unknown>,
 });
 
+const DEFAULT_APP_COLAB_RUN_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), 'colab-run.mjs');
+
 export function registerAppOnlyTools(
   server: McpServer,
   appUri: string,
@@ -100,7 +112,8 @@ export function registerAppOnlyTools(
   updater?: PluginUpdater,
   keepAlive?: KeepAliveManager,
   executor?: RuntimeExecutor,
-  notifier?: RaceNotifier
+  notifier?: RaceNotifier,
+  colabRunScriptPath = DEFAULT_APP_COLAB_RUN_PATH
 ): void {
   const appMeta = {
     ui: {
@@ -403,6 +416,7 @@ export function registerAppOnlyTools(
       : await api.stopAndVerify(args.accountId, args.endpoint);
     if (result.stopped) {
       keepAlive?.untrackEndpoint(args.endpoint);
+      await closeTunnelEndpoint(store, args.endpoint);
       await store.removeLease(args.endpoint);
       await store.removeRuntimeSession(args.endpoint);
       const meta = await store.getAccountMeta(args.accountId);
@@ -863,6 +877,74 @@ export function registerAppOnlyTools(
 
   reg('app_drive_mount_cancel', 'Cancel Drive Mount', { authSessionId: zReqStr }, (a) =>
     runDriveMount((e) => e.cancelDriveMount(a.authSessionId))
+  );
+
+  const appTunnelPortSchema = z.union([
+    z.number().int().min(1).max(65535),
+    z.object({
+      remotePort: z.number().int().min(1).max(65535),
+      localPort: z.number().int().min(1).max(65535).optional(),
+      label: z.string().max(40).optional(),
+    }),
+  ]);
+
+  reg(
+    'app_tunnel_manage',
+    'Manage Local Port Forwarding Tunnels',
+    {
+      action: z.enum(['open', 'close', 'list', 'stop_daemon']),
+      endpoint: zOptStr,
+      ports: z.array(appTunnelPortSchema).max(16).optional(),
+      force: zOptBool,
+    },
+    async (args) => {
+      const secrets = await store.listHubSecretValues().catch(() => []);
+      try {
+        if (args.action === 'stop_daemon') {
+          const stopRes = await stopTunnelDaemon({ store });
+          cache?.invalidateAll();
+          return ok(
+            stopRes.alreadyStopped
+              ? '后台端口转发守护进程未运行'
+              : `已停止后台端口转发守护进程 (pid=${stopRes.previousPid ?? 'unknown'})`,
+            stopRes
+          );
+        }
+        if (args.action === 'list') {
+          const res = await listTunnels(store, args.endpoint);
+          return ok(scrubSecretsFromText(res.message, secrets), res);
+        }
+        const endpoint = args.endpoint?.trim();
+        if (!endpoint) throw new Error('endpoint 不能为空');
+        if (args.action === 'close') {
+          const res = await closeTunnelPorts(store, {
+            endpoint,
+            ...(args.ports ? { ports: args.ports as TunnelPortInput[] } : {}),
+          });
+          cache?.invalidateAll();
+          return ok(scrubSecretsFromText(res.message, secrets), res);
+        }
+        if (!args.ports || args.ports.length === 0) {
+          throw new Error('请至少指定一个转发端口');
+        }
+        const res = await openTunnelPorts(
+          {
+            store,
+            executor,
+            colabRunScriptPath,
+          },
+          {
+            endpoint,
+            ports: args.ports as TunnelPortInput[],
+            force: args.force,
+          }
+        );
+        cache?.invalidateAll();
+        return ok(scrubSecretsFromText(res.message, secrets), res);
+      } catch (err) {
+        throw new Error(scrubSecretsFromText(err instanceof Error ? err.message : String(err), secrets));
+      }
+    }
   );
 
   reg(

@@ -88,6 +88,47 @@ export interface PersistedKeepAliveState {
   updatedAt: string;
 }
 
+export interface TunnelPortMapping {
+  remotePort: number;
+  localPort: number;
+  label?: string;
+}
+
+export type TunnelEndpointStatus = 'starting' | 'active' | 'reconnecting' | 'error' | 'stopped';
+
+export interface PersistedTunnelDaemonInfo {
+  pid: number;
+  instanceId: string;
+  startedAt: string;
+  updatedAt: string;
+  pluginVersion?: string;
+  platform: NodeJS.Platform;
+}
+
+export interface PersistedTunnelEndpointState {
+  endpoint: string;
+  accountId: string;
+  ports: TunnelPortMapping[];
+  status: TunnelEndpointStatus;
+  sshPid: number | null;
+  controlSocketPath: string | null;
+  desiredGeneration: number;
+  appliedGeneration: number;
+  reconnectCount: number;
+  lastConnectedAt: string | null;
+  lastError: string | null;
+  remoteListening?: Record<string, boolean>;
+  updatedAt: string;
+}
+
+export interface PersistedTunnelState {
+  version: 1;
+  daemon: PersistedTunnelDaemonInfo | null;
+  stopRequestedAt: string | null;
+  endpoints: Record<string, PersistedTunnelEndpointState>;
+  updatedAt: string;
+}
+
 export interface AccountMeta {
   id: string;
   label: string;
@@ -1016,6 +1057,7 @@ export class PluginStore {
   readonly runtimeSessionsPath: string;
   readonly hubSecretsPath: string;
   readonly keepAliveStatePath: string;
+  readonly tunnelsPath: string;
   readonly locksDir: string;
   private initPromise: Promise<void> | null = null;
   private readonly domainLocks = new Map<string, Promise<void>>();
@@ -1032,6 +1074,7 @@ export class PluginStore {
     this.runtimeSessionsPath = path.join(dataDir, 'runtime-sessions.json');
     this.hubSecretsPath = path.join(dataDir, 'hub-secrets.json');
     this.keepAliveStatePath = path.join(dataDir, 'keepalive-state.json');
+    this.tunnelsPath = path.join(dataDir, 'tunnels.json');
     this.locksDir = path.join(dataDir, '.locks');
   }
 
@@ -2573,6 +2616,137 @@ export class PluginStore {
   async withKeepAliveSpawnLock<T>(fn: () => Promise<T>): Promise<T> {
     await this.ensureInitialized();
     return this.withDomainLock('keepalive-spawn', fn);
+  }
+
+  // ---- Native SSH Local Port-Forwarding Tunnel State ----
+
+  private normalizeTunnelStateRaw(raw: Partial<PersistedTunnelState> | null | undefined): PersistedTunnelState {
+    const empty: PersistedTunnelState = { version: 1, daemon: null, stopRequestedAt: null, endpoints: {}, updatedAt: '' };
+    if (!raw || typeof raw !== 'object') return empty;
+    const str = (v: unknown) => (typeof v === 'string' ? v : '');
+    const posInt = (v: unknown) => (typeof v === 'number' && Number.isInteger(v) && v > 0 ? v : null);
+    const nonNegInt = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0);
+
+    const dr = raw.daemon && typeof raw.daemon === 'object' ? raw.daemon : null;
+    const dPid = posInt(dr?.pid);
+    const dId = str(dr?.instanceId).trim();
+    const dVer = str(dr?.pluginVersion).trim();
+    const daemon: PersistedTunnelDaemonInfo | null =
+      dr && dPid && dId
+        ? {
+            pid: dPid,
+            instanceId: dId,
+            startedAt: str(dr.startedAt),
+            updatedAt: str(dr.updatedAt),
+            ...(dVer ? { pluginVersion: dVer } : {}),
+            platform: (str(dr.platform) || process.platform) as NodeJS.Platform,
+          }
+        : null;
+
+    const validStatuses = new Set<TunnelEndpointStatus>(['starting', 'active', 'reconnecting', 'error', 'stopped']);
+    const endpoints: Record<string, PersistedTunnelEndpointState> = {};
+    if (raw.endpoints && typeof raw.endpoints === 'object') {
+      for (const [epKey, val] of Object.entries(raw.endpoints)) {
+        const cleanEp = epKey.trim();
+        if (!cleanEp || !val || typeof val !== 'object') continue;
+        const ports: TunnelPortMapping[] = [];
+        const seenLocal = new Set<number>();
+        if (Array.isArray(val.ports)) {
+          for (const item of val.ports) {
+            if (!item || typeof item !== 'object') continue;
+            const rp = Number(item.remotePort);
+            const lp = Number(item.localPort);
+            if (!Number.isInteger(rp) || rp < 1 || rp > 65535 || !Number.isInteger(lp) || lp < 1 || lp > 65535 || seenLocal.has(lp)) continue;
+            seenLocal.add(lp);
+            const lbl = str(item.label).trim().slice(0, 40);
+            ports.push({ remotePort: rp, localPort: lp, ...(lbl ? { label: lbl } : {}) });
+          }
+        }
+        const rawStatus = str(val.status) as TunnelEndpointStatus;
+        const remoteListening: Record<string, boolean> = {};
+        if (val.remoteListening && typeof val.remoteListening === 'object') {
+          for (const [k, b] of Object.entries(val.remoteListening)) {
+            if (/^\d+$/.test(k) && typeof b === 'boolean') remoteListening[k] = b;
+          }
+        }
+        const sock = str(val.controlSocketPath).trim();
+        const errText = str(val.lastError).trim();
+        endpoints[cleanEp] = {
+          endpoint: cleanEp,
+          accountId: str(val.accountId).trim(),
+          ports,
+          status: validStatuses.has(rawStatus) ? rawStatus : 'stopped',
+          sshPid: posInt(val.sshPid),
+          controlSocketPath: sock || null,
+          desiredGeneration: nonNegInt(val.desiredGeneration),
+          appliedGeneration: nonNegInt(val.appliedGeneration),
+          reconnectCount: nonNegInt(val.reconnectCount),
+          lastConnectedAt: typeof val.lastConnectedAt === 'string' ? val.lastConnectedAt : null,
+          lastError: errText ? scrubProxyCredentialsFromText(errText).slice(0, 300) : null,
+          ...(Object.keys(remoteListening).length > 0 ? { remoteListening } : {}),
+          updatedAt: str(val.updatedAt),
+        };
+      }
+    }
+
+    return {
+      version: 1,
+      daemon,
+      stopRequestedAt: typeof raw.stopRequestedAt === 'string' ? raw.stopRequestedAt : null,
+      endpoints,
+      updatedAt: str(raw.updatedAt),
+    };
+  }
+
+  readTunnelStateSync(): PersistedTunnelState {
+    const raw = readJsonSafe<Partial<PersistedTunnelState>>(this.tunnelsPath);
+    return this.normalizeTunnelStateRaw(raw);
+  }
+
+  async readTunnelState(): Promise<PersistedTunnelState> {
+    await this.ensureInitialized();
+    return this.readTunnelStateSync();
+  }
+
+  async mutateTunnelState<T>(
+    mutator: (
+      current: PersistedTunnelState
+    ) => { next: PersistedTunnelState; result: T } | Promise<{ next: PersistedTunnelState; result: T }>
+  ): Promise<T> {
+    await this.ensureInitialized();
+    return this.withDomainLock('tunnels', async () => {
+      const raw = readJsonSafe<Partial<PersistedTunnelState>>(this.tunnelsPath, { bypassCache: true });
+      const current = this.normalizeTunnelStateRaw(raw);
+      const { next, result } = await mutator(current);
+      const sanitized = this.normalizeTunnelStateRaw(next);
+      writeJsonAtomic(this.tunnelsPath, sanitized, { mode: 0o600 });
+      return result;
+    });
+  }
+
+  async withTunnelSpawnLock<T>(fn: () => Promise<T>): Promise<T> {
+    await this.ensureInitialized();
+    return this.withDomainLock('tunnels-spawn', fn);
+  }
+
+  async removeTunnelEndpoint(endpoint: string): Promise<boolean> {
+    const cleanEp = endpoint.trim();
+    if (!cleanEp || !fs.existsSync(this.tunnelsPath)) return false;
+    return this.mutateTunnelState((current) => {
+      if (!(cleanEp in current.endpoints)) {
+        return { next: current, result: false };
+      }
+      const nextEndpoints = { ...current.endpoints };
+      delete nextEndpoints[cleanEp];
+      return {
+        next: {
+          ...current,
+          endpoints: nextEndpoints,
+          updatedAt: new Date().toISOString(),
+        },
+        result: true,
+      };
+    });
   }
 
   async pruneKeepAliveEndpointsForAccount(accountId: string): Promise<void> {

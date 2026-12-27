@@ -17,6 +17,7 @@ import type {
   ProxyPoolSnapshot,
   ProxyPoolStrategy,
   ReloadServerResult,
+  TunnelOperationResult,
   UpdateApplyResult,
   UpdateCheckResult,
 } from '../types';
@@ -758,6 +759,33 @@ class McpBridgeClient {
           message: 'Cancelled',
           durationMs: 0,
         };
+      }
+      throw err;
+    }
+  }
+
+  async manageTunnel(input: {
+    action: 'open' | 'close' | 'list';
+    endpoint?: string;
+    ports?: Array<number | string | { remotePort: number; localPort?: number; label?: string }>;
+    force?: boolean;
+  }): Promise<TunnelOperationResult> {
+    try {
+      return await this.callTool<TunnelOperationResult>(
+        'app_tunnel_manage',
+        input as Record<string, unknown>
+      );
+    } catch (err) {
+      if (isUnknownToolError(err)) {
+        throw new Error(
+          this.isLoopbackConsole()
+            ? getCurrentLocale() === 'en'
+              ? 'Backend server not yet reloaded (SSH port forwarding unavailable). Restart your MCP host session (Codex / DSH) and refresh this page.'
+              : '后端进程尚未重载（暂不支持原生端口转发），请重启当前宿主（Codex / DSH）MCP 会话并刷新此页面后重试'
+            : getCurrentLocale() === 'en'
+              ? 'Backend server not yet reloaded (SSH port forwarding unavailable). Toggle agy-colab off/on in Plugins Manager.'
+              : '后端进程尚未重载（暂不支持原生端口转发），请在 Plugins Manager 重载 agy-colab 后重试'
+        );
       }
       throw err;
     }
