@@ -231,7 +231,23 @@ function quotePosixShellArg(arg: string): string {
 function quoteWindowsArg(arg: string): string {
   if (!arg) return '""';
   if (!/[\s"&|<>^()]/.test(arg)) return arg;
-  return `"${arg.replace(/"/g, '\\"')}"`;
+  let out = '"';
+  let bs = 0;
+  for (const ch of arg) {
+    if (ch === '\\') {
+      bs += 1;
+    } else if (ch === '"') {
+      out += '\\'.repeat(bs * 2 + 1) + '"';
+      bs = 0;
+    } else {
+      if (bs > 0) {
+        out += '\\'.repeat(bs);
+        bs = 0;
+      }
+      out += ch;
+    }
+  }
+  return `${out}${'\\'.repeat(bs * 2)}"`;
 }
 
 export function buildSshProxyCommand(opts: {
@@ -1047,13 +1063,7 @@ export async function ensureTunnelDaemon(options: {
   }
   const { store, colabRunScriptPath } = options;
   if (!colabRunScriptPath || !fs.existsSync(colabRunScriptPath)) {
-    return {
-      started: false,
-      alreadyRunning: false,
-      pid: null,
-      reason: 'script_missing',
-      error: `colab-run script not found: ${colabRunScriptPath}`,
-    };
+    return { started: false, alreadyRunning: false, pid: null, reason: 'script_missing', error: `missing: ${colabRunScriptPath}` };
   }
 
   const nowFn = options.nowFn ?? (() => Date.now());
@@ -1062,30 +1072,13 @@ export async function ensureTunnelDaemon(options: {
 
   return store.withTunnelSpawnLock(async () => {
     const status = await getTunnelDaemonStatus(store, { nowFn, isPidAliveFn });
-    const versionMismatch = Boolean(
-      options.pluginVersion &&
-        status.pluginVersion &&
-        status.pluginVersion !== options.pluginVersion
-    );
-    if (status.running && !versionMismatch && !options.force) {
-      return {
-        started: false,
-        alreadyRunning: true,
-        pid: status.pid,
-        reason: 'already_running',
-      };
+    const verMismatch = Boolean(options.pluginVersion && status.pluginVersion && status.pluginVersion !== options.pluginVersion);
+    if (status.running && !verMismatch && !options.force) {
+      return { started: false, alreadyRunning: true, pid: status.pid, reason: 'already_running' };
     }
-
     if (status.pid && isPidAliveFn(status.pid)) {
-      await stopTunnelDaemon({
-        store,
-        timeoutMs: 2_000,
-        preserveEndpoints: true,
-        nowFn,
-        isPidAliveFn,
-      }).catch(() => {});
+      await stopTunnelDaemon({ store, timeoutMs: 2_000, preserveEndpoints: true, nowFn, isPidAliveFn }).catch(() => {});
     }
-
     try {
       const child = spawnFn(
         process.execPath,
@@ -1095,15 +1088,10 @@ export async function ensureTunnelDaemon(options: {
           stdio: 'ignore',
           windowsHide: true,
           shell: false,
-          env: {
-            ...process.env,
-            AGY_COLAB_DATA_DIR: store.dataDir,
-            AGY_COLAB_TUNNEL_DAEMON: '1',
-          },
+          env: { ...process.env, AGY_COLAB_DATA_DIR: store.dataDir, AGY_COLAB_TUNNEL_DAEMON: '1' },
         }
       );
       child.unref();
-
       const pid = typeof child.pid === 'number' && child.pid > 0 ? child.pid : null;
       if (pid) {
         const nowIso = new Date(nowFn()).toISOString();

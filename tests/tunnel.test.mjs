@@ -263,11 +263,15 @@ test('URL, ControlPath, ProxyCommand, and OpenSSH argv builders enforce loopback
     nodePath: 'C:\\Program Files\\nodejs\\node.exe',
     colabRunScriptPath: 'C:\\Users\\Alice Smith\\plugin\\dist\\colab-run.mjs',
     endpoint: 'm-s-abc123',
-    dataDir: 'C:\\Users\\Alice Smith\\.gemini\\plugin_data\\agy-colab',
+    dataDir: 'C:\\Users\\Alice Smith\\.gemini\\plugin_data\\agy-colab\\',
     platform: 'win32',
   });
   assert.ok(winProxyCmd.startsWith('"C:\\Program Files\\nodejs\\node.exe" '));
   assert.ok(winProxyCmd.includes('"C:\\Users\\Alice Smith\\plugin\\dist\\colab-run.mjs" ssh-proxy --endpoint m-s-abc123'));
+  assert.ok(
+    winProxyCmd.endsWith('"C:\\Users\\Alice Smith\\.gemini\\plugin_data\\agy-colab\\\\"'),
+    'Windows CommandLineToArgvW must double trailing backslash before closing quote'
+  );
 
   const posixProxyCmd = tunnelMod.buildSshProxyCommand({
     nodePath: '/usr/local/bin/node',
